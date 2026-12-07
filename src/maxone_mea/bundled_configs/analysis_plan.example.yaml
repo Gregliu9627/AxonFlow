@@ -1,0 +1,26 @@
+# Confirmatory analysis plan. Edit before looking at effect sizes.
+#
+# label_column selects which events column defines the comparison levels
+# (default: phase). reference/comparison below MUST be values that actually
+# appear in that column, e.g. the phases emitted for a wash-in protocol
+# (baseline_<VEHICLE>, drug_<DRUG>, washout_after_<DRUG>). A label that never occurs
+# is reported in contrast_diagnostics as "label_not_in_data" and the contrast is
+# skipped loudly, not silently.
+label_column: phase
+
+# "auto" uses subject_id when one subject contributes multiple slices and uses
+# experimental_unit_id otherwise. Set explicitly only when the design warrants it.
+inference_unit: auto
+
+# Paired Wilcoxon needs at least 6 non-zero pairs before it can ever reach a
+# two-sided p < 0.05; smaller n stays descriptive (effect size + direction).
+minimum_n_for_test: 6
+
+# Placeholder levels — replace with your real label_column values.
+contrasts:
+  - name: treatment_vs_baseline
+    reference: baseline
+    comparison: treatment
+  - name: washout_vs_treatment
+    reference: treatment
+    comparison: washout

@@ -1,0 +1,680 @@
+project:
+  random_seed: 20260715
+  hash_mode: fast
+
+# "auto" accepts MaxWell H5, NWB, or a serialized SpikeInterface extractor.
+# For other systems use a SpikeInterface reader name (for example mcsraw,
+# biocam, openephys) and provide reader_kwargs when required.
+input:
+  reader: auto
+  reader_kwargs: {}
+
+# Generic analyses read a reviewed events.csv. These values only define the
+# buffer excluded around condition/stimulation transitions.
+events:
+  transition_exclude_before_s: 1.0
+  transition_exclude_after_s: 1.0
+
+qc:
+  chunk_duration_s: 0.5
+  n_uniform_chunks: 12
+  include_condition_midpoints: true
+  # ADC rails are vendor/dtype specific. Null disables saturation detection;
+  # a production profile should set verified native-count limits.
+  adc_min_count: null
+  adc_max_count: null
+  noisy_log_rms_robust_z: 6.0
+  noisy_mad_ratio_support: 1.5
+  noisy_mad_ratio_max: 4.0
+  dead_mad_ratio_min: 0.25
+  dead_log_rms_robust_z: -6.0
+  flat_fraction_max: 0.98
+  saturation_fraction_max: 0.0001
+
+artifact_scan:
+  scan_chunk_duration_s: 5.0
+  metric_bin_s: 0.01
+  channel_count: 96
+  voltage_threshold_sigma: 10.0
+  channel_occupancy_threshold: 0.25
+  common_median_threshold_sigma: 12.0
+  # Time-local noise diagnostics relative to each channel's sampled QC RMS.
+  rms_review_ratio: 3.0
+  local_saturation_min_s: 0.005
+  saturation_occupancy_threshold: 0.10
+  # Analog front-end flat-top clipping (>8 MAD and clamped |dx|<=0 count for >=1.5 ms).
+  flat_top_min_s: 0.0015
+  flat_top_amplitude_sigma: 8.0
+  flat_top_max_step_count: 0.0
+  burst_hf_occupancy_min: 0.10
+  # Closed-loop two-stage QC: demote individual channels whose local rail/clip
+  # time exceeds 0.5% or whose noise-drift windows exceed 25%, preventing one
+  # unstable electrode from zeroing healthy channels across the array.
+  closed_loop_channel_demotion: true
+  max_channel_local_bad_fraction: 0.005
+  max_channel_noise_window_fraction: 0.25
+  stim_exempt_before_s: 0.001
+  stim_exempt_after_s: 0.005
+  # scan-artifacts refuses to run while `saturation` is a hard-mask reason and
+  # these limits are null: an unconfigured limit would silently disable the
+  # only default hard mask. Set verified native-count rails (MaxOne profile
+  # uses 0/1023) or remove `saturation` from the reasons below.
+  adc_min_count: null
+  adc_max_count: null
+  # Synchronous events may be biological network bursts. Only verified hard
+  # failures are blanked; review candidate bins before expanding this list.
+  hard_mask_candidate_reasons:
+    - saturation
+  merge_gap_s: 0.05
+  pad_before_s: 0.01
+  pad_after_s: 0.02
+  include_condition_transitions: true
+
+preprocessing:
+  require_channel_geometry: true
+  freq_min_hz: 300.0
+  freq_max_hz: 6000.0
+  filter_direction: forward-backward
+  common_reference: median
+  common_reference_scope: global
+  silence_artifacts: true
+  silence_mode: zeros
+  silence_taper_ms: 3.0
+  local_mask_scope: per_channel
+  stim_blank_before_ms: 0.2
+  stim_blank_after_ms: 1.5
+  kilosort_native_preprocessing: true
+  center_before_native_sorter: true
+  centering_seed: 20260715
+  native_sorter_dtype: int16
+
+drift_audit:
+  window_s: 60.0
+  min_valid_window_s: 10.0
+  max_sampled_seconds_per_window: 15.0
+  max_audit_channels: 128
+  reference_windows: 2
+  mua_decline_ratio_warn: 0.70
+  amplitude_decay_ratio_warn: 0.86
+  mad_drift_tolerance: 0.25
+  xy_shift_warn_um: 15.0
+
+sorting:
+  # Kilosort4 is the production sorter; it produces the SUA every downstream
+  # stage consumes. The comparison sorters below are OPT-IN sensitivity
+  # evidence (run only by the `sort-comparisons` stage, never by `sort` /
+  # `sort-prepared`): agreement across independent algorithms is how a unit
+  # yield is shown not to be one sorter's artifact. They never replace the
+  # primary sorting and are not merged into it.
+  primary_sorter: kilosort4
+  comparison_sorters:
+    - mountainsort5
+    - spykingcircus2
+  sorter_params:
+    kilosort4:
+      nblocks: 1
+      do_correction: false
+      highpass_cutoff: 300
+      do_CAR: true
+      nearest_chans: 16
+      whitening_range: 64
+      max_channel_distance: 70
+      torch_device: auto
+    # Comparison sorters receive the declared external AP band-pass + common
+    # median reference, so their own built-in filters must stay off or the
+    # signal is filtered twice (band edges squared). The pipeline enforces this
+    # automatically; declaring it here keeps the config self-documenting.
+    mountainsort5:
+      filter: false
+    spykingcircus2:
+      apply_preprocessing: false
+    simple: {}
+  n_jobs: 8
+  chunk_duration: 5s
+  progress_bar: true
+
+postprocessing:
+  n_jobs: 8
+  chunk_duration: 5s
+  sparsity_radius_um: 70.0
+  sparsity_spikes_per_unit: 100
+  random_spikes_per_unit: 500
+  waveform_ms_before: 1.0
+  waveform_ms_after: 2.0
+  # These extensions make stability/isolation metrics available. They increase
+  # postprocessing time and disk use but avoid calling units SUA from SNR/ISI
+  # alone.
+  compute_spike_locations: true
+  spike_location_method: center_of_mass
+  compute_principal_components: true
+  principal_components_n_components: 3
+  principal_components_mode: by_channel_local
+  principal_components_whiten: true
+  compute_template_similarity: true
+  quality_metric_seed: 20260715
+  # Valid-time companion metrics (isi_violations_ratio_valid_time,
+  # snr_valid_noise, presence_ratio_valid_time) recompute duration-based
+  # denominators on artifact-free time only. The noise MAD is sampled from
+  # seeded chunks drawn entirely outside the bad-interval mask.
+  valid_noise_num_chunks: 20
+  valid_noise_chunk_duration_s: 1.0
+  # Matches SpikeInterface's presence_ratio bin; bins with less than half
+  # their span valid are excluded from the corrected denominator.
+  presence_ratio_bin_duration_s: 60.0
+  duplicate_template_max_lag_ms: 0.2
+  duplicate_detection:
+    enabled: true
+    template_similarity_min: 0.95
+    # Compared against the coincidence fraction of the SMALLER spike train, so
+    # a low-count unit fully contained in a larger one is flagged (candidates
+    # are marked for review, never auto-merged).
+    coincidence_fraction_min: 0.50
+    coincidence_tolerance_ms: 0.2
+    # A coincidence fraction estimated from a few spikes in a few seconds of
+    # shared valid time is noise, and BOTH mistakes it can make are expensive:
+    # a spurious "duplicate" deletes a real neuron, a missed one leaves a
+    # doubled unit in the cohort. Pairs below these floors are reported as
+    # UNKNOWN (not evaluable), never as clean.
+    duplicate_min_overlap_s: 60.0
+    duplicate_min_pair_spikes: 50
+    # Two units recorded on electrodes this far apart cannot be the same
+    # neuron's template split in two, so they are not screened as duplicates.
+    duplicate_neighbor_radius_um: 50.0
+
+# Starting profiles, not universal biological truth. Calibrate against manually
+# reviewed waveforms and a second sorter or ground-truth/synthetic benchmark.
+#
+# isi_violations_ratio is SpikeInterface's implementation of Hill's
+# CONTAMINATION RATIO, violations * T / (2 * N^2 * t_ref) — an estimate of the
+# fraction of contaminating spikes — NOT the fraction of violating ISIs. On
+# this scale community starting points are ~0.2-0.5; a single chance violation
+# in a low-rate unit over a long recording easily yields a ratio of several.
+# The previous thresholds (lenient 0.05 / strict 0.01) were on the wrong scale
+# and effectively demanded zero violations. The values below remain policy
+# starting points to calibrate per study, not universal truths.
+curation:
+  lenient:
+    num_spikes_min: 100
+    snr_min: 3.0
+    isi_violations_ratio_max: 0.5
+  strict:
+    num_spikes_min: 500
+    snr_min: 5.0
+    isi_violations_ratio_max: 0.1
+    amplitude_cutoff_max: 0.15
+  # Orthogonal high-confidence sensitivity tier. These are conservative
+  # starting points, not universal truths. The primary strict/lenient labels are
+  # retained so pharmacology-induced silencing is not silently selected away.
+  enhanced_strict:
+    num_spikes_min: 500
+    snr_min: 5.0
+    # Hill contamination-ratio scale, matching strict (see the note above);
+    # the previous 0.01 effectively demanded zero violations here too.
+    isi_violations_ratio_max: 0.1
+    amplitude_cutoff_max: 0.15
+    amplitude_cv_range_max: 0.50
+    presence_ratio_min: 0.80
+    drift_ptp_max: 50.0
+    isolation_distance_min: 20.0
+    l_ratio_max: 0.20
+    nn_hit_rate_min: 0.90
+    nn_miss_rate_max: 0.10
+
+features:
+  burst_isi_s: 0.1
+  min_spikes_for_isi: 5
+
+# Vendor (MaxLab online-detection) MUA export. The exporter refuses recordings
+# whose dropped frames fall outside the bad-interval mask, because dropped
+# frames shift vendor spike times against the recomputed clock.
+vendor_mua:
+  # Escape hatch only: export although frame drops occur in unmasked time.
+  allow_unmasked_frame_drops: false
+
+# Spatial waveform map: one representative waveform drawn at each electrode
+# position that recorded it. Glyphs are shape-normalized (equal drawn height)
+# so weak electrodes stay visible; amplitude is carried by colour alone and the
+# real value is kept in the source-data table. Amplitudes stay in native ADC
+# counts unless the raw header supplies a verified LSB.
+array_waveform_map:
+  # MUA view: electrodes below this spike count in the declared window are not
+  # averaged, because a handful of threshold crossings does not define a shape.
+  min_spikes_per_channel: 100
+  # Snippets per electrode, spread across the window rather than taken from its
+  # start: activity is not stationary across a pharmacology phase.
+  max_spikes_per_channel: 24
+  glyph_width_um: 125.0
+  glyph_height_um: 86.0
+  colormap: viridis
+  formats: [png, svg, pdf]
+  dpi: 300
+
+waveform_clustering:
+  # Primary view balances interpolation-based scalar morphology against the
+  # first three gain-normalized template PCs. If the PCA block is unavailable,
+  # the scalar morphology-only view is the declared fallback.
+  waveform_upsample_factor: 10
+  primary_feature_set: shape_plus_waveform_pca
+  primary_feature_set_fallbacks:
+    - shape
+    - legacy_shape
+  feature_sets:
+    shape:
+      - trough_to_peak_ms_upsampled
+      - negative_half_width_ms_upsampled
+      - peak_to_trough_ratio_upsampled
+      - repolarization_slope_per_ms
+    shape_plus_waveform_pca:
+      - trough_to_peak_ms_upsampled
+      - negative_half_width_ms_upsampled
+      - peak_to_trough_ratio_upsampled
+      - repolarization_slope_per_ms
+      - waveform_pc1
+      - waveform_pc2
+      - waveform_pc3
+    waveform_pca:
+      - waveform_pc1
+      - waveform_pc2
+      - waveform_pc3
+      - waveform_pc4
+      - waveform_pc5
+    # Compatibility-only fallback for waveform tables created before the
+    # interpolation-based metrics were added. Rerun postprocess when possible.
+    legacy_shape:
+      - trough_to_peak_ms
+      - half_width_ms
+      - repolarization_slope_per_ms
+    shape_plus_spatial:
+      - trough_to_peak_ms_upsampled
+      - negative_half_width_ms_upsampled
+      - peak_to_trough_ratio_upsampled
+      - repolarization_slope_per_ms
+      - spatial_spread_um
+      - footprint_channel_count_20pct
+  feature_set_blocks:
+    shape_plus_waveform_pca:
+      morphology:
+        - trough_to_peak_ms_upsampled
+        - negative_half_width_ms_upsampled
+        - peak_to_trough_ratio_upsampled
+        - repolarization_slope_per_ms
+      template_pca:
+        - waveform_pc1
+        - waveform_pc2
+        - waveform_pc3
+  # Backward-compatible alias used when feature_sets is omitted by an override.
+  features:
+    - trough_to_peak_ms_upsampled
+    - negative_half_width_ms_upsampled
+    - peak_to_trough_ratio_upsampled
+    - repolarization_slope_per_ms
+  primary_fit_quality_tiers:
+    - SUA_strict
+  fallback_fit_quality_tiers:
+    - SUA_strict
+    - SUA_lenient
+  assignment_quality_tiers:
+    - SUA_strict
+    - SUA_lenient
+  scaler: robust
+  max_clusters: 6
+  min_units_per_candidate_cluster: 10
+  min_cluster_fraction: 0.05
+  minimum_assignment_probability: 0.80
+  minimum_silhouette: 0.25
+  minimum_bic_improvement_vs_k1: 10.0
+  minimum_subsample_ari: 0.80
+  minimum_leave_one_group_out_ari: 0.75
+  minimum_method_agreement_ari: 0.75
+  minimum_groups_per_cluster: 2
+  maximum_single_group_fraction: 0.80
+  minimum_assigned_fraction: 0.80
+  require_method_consensus: true
+  stability_group_columns:
+    - animal_id
+    - subject_id
+    - donor_id
+    - recording_id
+  gmm_covariance_types:
+    - full
+    - tied
+    - diag
+    - spherical
+  gmm_reg_covar: 1.0e-6
+  bootstrap_repeats: 100
+  run_hdbscan: true
+  hdbscan_min_samples: 5
+  # A duplicate-candidate pair is, by construction, two copies of ONE neuron's
+  # template: the two rows sit essentially on top of each other in waveform
+  # feature space and co-cluster no matter what the population looks like. Left
+  # in the fit they inflate exactly the statistics used to decide k - within-
+  # cluster tightness, silhouette, subsample and leave-one-out stability - so
+  # the split they create confirms itself. The failure is invisible in every
+  # output table (nothing looks wrong; the cluster simply looks unusually
+  # clean), which is why the default is to exclude them from the FIT. They keep
+  # their quality tiers and are still assigned by the fitted model, so nothing
+  # is deleted from the cohort - only their vote on k is withdrawn.
+  exclude_duplicate_candidates: true
+  # Report-only 1-D marginal modality (bimodality coefficient, Hartigan dip
+  # where available) for the selected model's feature set. Written next to the
+  # marginal histograms; read by NO acceptance gate, because k is decided
+  # multivariately and that is the strictly stronger test.
+  report_feature_modality_diagnostics: true
+  random_seed: 20260715
+
+activity_patterns:
+  rate_floor_hz: 0.001
+  response_threshold_abs_log2fc: 0.5
+  recovery_tolerance_abs_log2fc: 0.5
+  baseline_silent_spike_max: 4
+  minimum_total_phase_spikes: 15
+  require_credible_direction: true
+  credible_interval_level: 0.95
+  sensitivity_rate_floors_hz: [0.0001, 0.001, 0.01]
+  sensitivity_thresholds_abs_log2fc: [0.32, 0.5, 1.0]
+
+# Independent A phenotypes. Feature extraction is hard-gated to the exact
+# reviewed baseline label supplied on the command line; treatment, washout, and
+# delayed intervals can never enter this model.
+baseline_activity_clustering:
+  min_baseline_spikes: 100
+  min_gap_safe_isi_pairs: 50
+  # Units with fewer autocorrelogram spike pairs in the 2-100 ms window than
+  # this are excluded (reason acg_pairs) instead of receiving an undefined ACG
+  # feature.
+  min_acg_pairs: 1
+  min_burst_spikes: 3
+  baseline_stationarity_windows: 4
+  rate_floor_hz: 0.001
+  max_clusters: 5
+  min_units_per_candidate_cluster: 10
+  min_cluster_fraction: 0.05
+  minimum_assignment_probability: 0.80
+  minimum_silhouette: 0.25
+  minimum_bic_improvement_vs_k1: 10.0
+  minimum_subsample_ari: 0.80
+  minimum_leave_one_group_out_ari: 0.75
+  minimum_method_agreement_ari: 0.75
+  minimum_groups_per_cluster: 2
+  maximum_single_group_fraction: 0.80
+  minimum_assigned_fraction: 0.80
+  require_method_consensus: true
+  # Candidate covariance families. The engine ALWAYS also fits a full k=1 null
+  # and benchmarks every candidate against the best cross-family k=1 BIC, so a
+  # correlated single continuum cannot be split just because the candidate grid
+  # cannot express correlation.
+  gmm_covariance_types:
+    - diag
+    - full
+  gmm_reg_covar: 1.0e-6
+  bootstrap_repeats: 100
+  run_hdbscan: true
+  hdbscan_min_samples: 5
+  stability_group_columns:
+    - subject_id
+    - experimental_unit_id
+    - recording_id
+  random_seed: 20260715
+
+# Two-level taxonomy: waveform stratum (level 1, consumed VERBATIM from the W
+# view and never refitted) x baseline activity fitted INSIDE each stratum
+# (level 2). Activity patterns are only comparable within a putative waveform
+# class, so a flat all-unit activity fit can mix waveform classes into one
+# "phenotype" and quietly turn the A view into a noisy proxy for the W view.
+# Everything below inherits baseline_activity_clustering's eligibility gates and
+# acceptance thresholds; only the nesting knobs live here.
+hierarchical_taxonomy:
+  # Depth must be EARNED. Nesting multiplies reported taxa while dividing the
+  # units supporting each one, so a stratum is subdivided only if it can support
+  # a split on its own.
+  #
+  # 24 units: with level2_min_cluster_floor = 4, a two-cluster split of 24 units
+  # must put at least 4 in the smaller leaf (16.7%), which is the smallest split
+  # this pipeline's stability gates (80% subsample refits, leave-one-subject-out)
+  # can actually reproduce. Below ~24 the smaller leaf routinely loses its
+  # minimum size in an 80% subsample, so the ARI gate fails for arithmetic
+  # reasons rather than biological ones and the fit becomes a coin flip.
+  min_stratum_units: 24
+  # 3 independent subjects: with 2, leave-one-subject-out has a single
+  # informative fold and a split driven entirely by one slice's idiosyncrasy
+  # (one bad electrode region, one unusually bursty culture) passes every gate.
+  # 3 is the smallest number at which "the split survives dropping any one
+  # animal" is a statement about more than one animal. For HD-MEA slice work,
+  # where one slice = one experimental unit and 4-8 slices per condition is a
+  # normal design, demanding more than 3 would leave most strata unsplittable.
+  min_stratum_subjects: 3
+  # Minimum admissible leaf size = max(floor, ceil(fraction * n_stratum)). The
+  # floor keeps a small stratum splittable; the fraction stops a large stratum
+  # from being "split" into one big leaf plus a sliver that is really the tail
+  # of one distribution.
+  level2_min_cluster_floor: 4
+  level2_min_cluster_fraction: 0.08
+  # Fewer candidates than the flat A view (5): the population being partitioned
+  # is already ONE waveform stratum, so the number of activity phenotypes
+  # plausibly hiding inside it is smaller than the number plausibly present in
+  # the whole cohort.
+  level2_max_clusters: 3
+  # ADVISORY, not gating. Within a stratum n is small and an independently
+  # fitted K-means/Ward partner disagrees with a GMM for reasons of sample size
+  # alone; gating on that would force-split or force-collapse. The agreement
+  # ARI, the partner model id and consensus_partner_status are still computed
+  # and reported for every level-2 candidate.
+  level2_require_method_consensus: false
+  random_seed: 20260715
+
+cluster_downstream:
+  # Fixed labels only: this stage never refits or renames W/A/P/E phenotypes.
+  permutations: 2000
+  minimum_trajectory_bin_coverage: 0.80
+  # Network phenotype stratification is opt-in and requires an explicit view.
+  network_view: none
+  random_seed: 20260715
+
+group:
+  # If a subject contributes multiple slices/recordings, inference automatically
+  # aggregates to subject_id. Otherwise experimental_unit_id is retained.
+  inference_unit: auto
+  minimum_n_for_test: 6
+
+# Disease-associated and pharmacologically reversible phenotype signatures.
+# Biological group/phase names live in a reviewed signature plan rather than
+# here because they are study-specific.
+phenotype_signatures:
+  unit_feature_columns:
+    - firing_rate_hz
+    - isi_cv
+    - cv2
+    - burst_isi_fraction
+  mua_feature_columns:
+    - firing_rate_hz
+  # Null discovers every absolute and relative band-power column in a supplied
+  # eligible LFP table. Ineligible 300-Hz-HPF recordings must not be supplied.
+  lfp_feature_columns: null
+  endpoint_exclude_columns:
+    - valid_duration_s
+    - descriptive_threshold
+  feature_missing_fraction_max: 0.20
+  minimum_inference_units_per_group: 4
+  minimum_training_units_per_group: 6
+  fdr_alpha: 0.10
+  equivalence_margin_sd: 0.50
+  require_equivalence: false
+  # Alpha for the TOST equivalence test (reversal toward the healthy baseline
+  # within equivalence_margin_sd).
+  tost_alpha: 0.05
+  # When true, a reversible feature must additionally show a significant
+  # within-disease drug effect (not only the disease-vs-healthy reversal).
+  require_within_disease_drug_effect: false
+  # A reversible depression-associated feature must change more strongly in
+  # disease than in healthy tissue under the same intervention.
+  require_disease_specificity: true
+  maximum_healthy_effect_fraction: 0.50
+  minimum_reversal_fraction: 0.50
+  minimum_bootstrap_reversal_probability: 0.80
+  bootstrap_repeats: 500
+  outer_cv_folds: 5
+  inner_cv_folds: 4
+  c_values: [0.01, 0.1, 1.0, 10.0]
+  l1_ratios: [0.1, 0.5, 0.9]
+  auc_bootstrap_repeats: 1000
+  permutation_repeats: 100
+  minimum_outer_nonzero_fraction: 0.60
+  minimum_sign_agreement: 0.80
+  off_axis_weight: 0.25
+  random_seed: 20260715
+
+network:
+  bin_s: 0.05
+  # One fixed recording-level threshold supports condition comparisons. Use
+  # burst_reference_phases to calibrate on a reviewed baseline when available.
+  burst_threshold_scope: recording
+  burst_reference_phases: []
+  burst_threshold_mad: 6.0
+  burst_min_duration_s: 0.1
+  burst_merge_gap_s: 0.1
+  burst_min_participants: 3
+  # A fixed recording-level node universe avoids changing the density
+  # denominator between conditions. Low-spike pairs remain explicit NaNs.
+  sttc_node_scope: recording
+  sttc_dt_s: 0.01
+  sttc_min_spikes: 20
+  sttc_min_spikes_total: 20
+  sttc_min_spikes_per_event: 20
+  max_pairs: 500000
+  descriptive_edge_threshold: 0.05
+
+# Human-in-the-loop spike waveform review (export-waveform-review /
+# apply-waveform-curation). Unmarked units pass by default; only units the
+# reviewer marks in the page are deleted.
+waveform_review:
+  primary_tiers: [SUA_strict, SUA_lenient]
+  max_spikes_per_unit: 500
+  snippet_quantile_low: 0.10
+  snippet_quantile_high: 0.90
+
+# LFP branch. Runs ONLY on recordings with a continuous stream and a low
+# hardware high-pass filter. The gate reads the recording's actual hardware HPF:
+# a 300 Hz-HPF acquisition is refused (its sub-cutoff signal is attenuated and
+# phase-distorted at acquisition and cannot be restored by digital filtering).
+# An unknown HPF is refused as well. Set enforce_eligibility: false only to
+# produce clearly-labelled residual audits; every row of every output table then
+# carries output_class = 300hz_hpf_residual, and phenotype features refuse it.
+# Opt-in phase-resolved coupling stages. Both build the recording from the
+# `lfp` block below and run its eligibility gate first: on a 300 Hz-HPF
+# acquisition the slow-band phase does not exist and nothing is computed.
+lfp_pac:
+  # Slow bands supplying the phase and fast bands supplying the amplitude
+  # (half-open [low, high) Hz). An amplitude band must start above every
+  # phase band.
+  phase_bands:
+    delta: [1, 4]
+    theta: [4, 8]
+  amplitude_bands:
+    low_gamma: [30, 80]
+    high_gamma: [80, 150]
+  n_phase_bins: 18
+  # Circular shifts of the amplitude envelope within each window.
+  n_surrogates: 100
+  # Evenly indexed channel subset; channels are not replicates.
+  channel_count: 32
+  window_s: 60.0
+  min_window_s: 20.0
+  # Dropped at both ends of every filtered window (filter/Hilbert edges).
+  edge_trim_s: 2.0
+  # Below this much analyzed signal an event is reported as not estimable.
+  min_total_s: 60.0
+  # Bounds runtime on long phases: windows are sampled evenly through the event.
+  max_windows_per_event: 20
+  random_seed: 20260715
+
+spike_field:
+  bands:
+    delta: [1, 4]
+    theta: [4, 8]
+    alpha: [8, 13]
+    beta: [13, 30]
+    low_gamma: [30, 80]
+  n_phase_bins: 18
+  min_spikes: 50
+  # The field is read from the nearest channel at least this far from the
+  # unit's own electrode: a spike leaks into the low-pass signal of the
+  # electrode that recorded it and would manufacture locking in every band.
+  min_field_distance_um: 50.0
+  max_field_distance_um: 300.0
+  # Circular shifts of the field phase against the spike train within a window.
+  n_surrogates: 200
+  # PPC re-estimated at each unit's smallest spike count across conditions.
+  equal_n_resamples: 50
+  window_s: 60.0
+  min_window_s: 20.0
+  edge_trim_s: 2.0
+  random_seed: 20260715
+
+lfp:
+  enforce_eligibility: true
+  # Reject standard LFP when the hardware HPF exceeds this (MaxOne LFP setting is
+  # ~1 Hz; 300 Hz AP recordings are correctly refused). Values above the 10 Hz
+  # hard ceiling are clamped to 10 Hz (and the clamp is recorded in the
+  # verdict): no configuration can relabel a high-HPF acquisition as LFP.
+  max_hardware_hpf_hz: 5.0
+  require_continuous_stream: true
+  # Bounded worker pool for SciPy's FFT during PSD/spectrogram/coherence work.
+  fft_workers: 1
+  # Opt-in binary cache of the deterministic filtered/referenced/resampled LFP
+  # recording, so PSD, timecourse, and spectrogram do not each decode the raw
+  # H5 again. Written under the lfp output directory.
+  cache_processed_recording:
+    enabled: false
+    folder_name: processed_recording_cache
+    dtype: float32
+    n_jobs: 8
+    chunk_duration: 10s
+  # Referencing removes shared motion/perfusion/common-mode signal before spectra.
+  # Supported reference_scope: global | off_tissue | local_annulus | none
+  reference: median
+  reference_scope: global
+  off_tissue_min_channels: 8
+  off_tissue_max_mua_hz: 0.05
+  off_tissue_max_mad_quantile: 0.40
+  annulus_radius_um: [50.0, 250.0]
+  freq_min_hz: 0.5
+  freq_max_hz: 300.0
+  # Decimate before spectral work; freq_max_hz must stay below target_fs_hz / 2.
+  target_fs_hz: 1000.0
+  # Settling margin around every filtered read. A 0.5 Hz high pass needs seconds,
+  # not the SpikeInterface default of 5 ms, or each window/chunk starts with an
+  # edge transient that inflates delta power and seams the spectrogram.
+  filter_margin_ms: 2000.0
+  # Bounded memory: read at most this many seconds of a valid window at once.
+  psd_chunk_s: 60.0
+  welch_segment_s: 4.0
+  welch_overlap: 0.5
+  min_window_s: 4.0
+  timecourse_bin_s: 10.0
+  # Declared bands (half-open [low, high) Hz). Report bands explicitly; never
+  # relabel a residual as delta/theta/etc. on an ineligible recording.
+  bands:
+    delta: [1, 4]
+    theta: [4, 8]
+    alpha: [8, 13]
+    beta: [13, 30]
+    low_gamma: [30, 80]
+    high_gamma: [80, 150]
+  spectrogram:
+    segment_s: 2.0
+    overlap: 0.5
+    max_duration_s: null
+    # Deterministic channel subset the spectrogram is computed on.
+    max_channels: 16
+  # Coherence is off by default: interpret only after the reference/artifact
+  # strategy is validated for the biological question.
+  coherence:
+    enabled: false
+    channel_count: 32
+    max_pairs: 2000
+    segment_s: 4.0
+    overlap: 0.5
+    # Cross-spectra are pooled across an event's valid windows before coherence
+    # is formed. Below this many pooled Welch segments the estimate is reported
+    # as not estimable: single-segment coherence is identically 1.0 for any pair.
+    min_segments: 5

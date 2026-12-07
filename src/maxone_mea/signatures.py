@@ -1,0 +1,2063 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+from .cluster_downstream import accepted_class_label as _class_is_accepted
+from .contracts import validate_analysis_contracts
+from .group import require_complete_event_grid
+
+
+KEY_COLUMNS = ("recording_id", "event_id")
+IDENTIFIER_COLUMNS = {
+    "recording_id",
+    "event_id",
+    "condition",
+    "analysis_label",
+    "experimental_unit_id",
+    "subject_id",
+    "group",
+    "inference_unit_id",
+    "inference_unit_type",
+}
+
+
+@dataclass(frozen=True)
+class PhenotypeTables:
+    recording_level: pd.DataFrame
+    experimental_unit_level: pd.DataFrame
+    inference_unit_level: pd.DataFrame
+    feature_catalog: pd.DataFrame
+    diagnostics: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class DiseaseSignatureResult:
+    model_artifact: dict[str, Any]
+    cv_predictions: pd.DataFrame
+    model_performance: pd.DataFrame
+    coefficients: pd.DataFrame
+    sample_scores: pd.DataFrame
+    intervention_scores: pd.DataFrame
+
+
+def _bh_adjust(values: pd.Series) -> pd.Series:
+    adjusted = pd.Series(np.nan, index=values.index, dtype=float)
+    finite = values.dropna().sort_values()
+    if finite.empty:
+        return adjusted
+    ranks = np.arange(1, len(finite) + 1)
+    raw = finite.to_numpy(float) * len(finite) / ranks
+    monotonic = np.minimum.accumulate(raw[::-1])[::-1]
+    adjusted.loc[finite.index] = np.clip(monotonic, 0.0, 1.0)
+    return adjusted
+
+
+def _as_tables(value: Iterable[pd.DataFrame] | None) -> pd.DataFrame:
+    tables = [table.copy() for table in (value or []) if table is not None]
+    return pd.concat(tables, ignore_index=True) if tables else pd.DataFrame()
+
+
+def _gini(values: pd.Series) -> float:
+    finite = np.asarray(values.dropna(), dtype=float)
+    if not len(finite):
+        return np.nan
+    finite = finite - min(0.0, float(np.min(finite)))
+    if np.allclose(finite, 0.0):
+        return 0.0
+    ordered = np.sort(finite)
+    n = len(ordered)
+    return float(
+        (2.0 * np.sum(np.arange(1, n + 1) * ordered) / (n * np.sum(ordered)))
+        - (n + 1) / n
+    )
+
+
+def _distribution_summary(
+    table: pd.DataFrame,
+    *,
+    value_columns: Iterable[str],
+    prefix: str,
+    include_gini: Iterable[str] = (),
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    values = [
+        column
+        for column in value_columns
+        if column in table and pd.api.types.is_numeric_dtype(table[column])
+    ]
+    if not values:
+        return table[list(KEY_COLUMNS)].drop_duplicates(), []
+    grouped = table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)
+    output = table[list(KEY_COLUMNS)].drop_duplicates().reset_index(drop=True)
+    catalog: list[dict[str, Any]] = []
+    gini_columns = set(include_gini)
+    statistics: list[tuple[str, Any]] = [
+        ("mean", "mean"),
+        ("median", "median"),
+        ("sd", "std"),
+        ("q10", lambda series: series.quantile(0.10)),
+        ("q90", lambda series: series.quantile(0.90)),
+    ]
+    for column in values:
+        for statistic_name, statistic in statistics:
+            feature = f"{prefix}_{column}_{statistic_name}"
+            current = grouped[column].agg(statistic).rename(feature).reset_index()
+            output = output.merge(
+                current, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+            )
+            catalog.append(
+                {
+                    "feature": feature,
+                    "source": prefix,
+                    "source_column": column,
+                    "statistic": statistic_name,
+                    "recommended_for_model": True,
+                    "role": "biological_endpoint",
+                }
+            )
+        if column in gini_columns:
+            feature = f"{prefix}_{column}_gini"
+            current = grouped[column].agg(_gini).rename(feature).reset_index()
+            output = output.merge(
+                current, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+            )
+            catalog.append(
+                {
+                    "feature": feature,
+                    "source": prefix,
+                    "source_column": column,
+                    "statistic": "gini",
+                    "recommended_for_model": True,
+                    "role": "biological_endpoint",
+                }
+            )
+    return output, catalog
+
+
+def _require_unique_event_rows(table: pd.DataFrame, name: str) -> None:
+    if table.duplicated(list(KEY_COLUMNS)).any():
+        duplicated = (
+            table.loc[table.duplicated(list(KEY_COLUMNS), keep=False), list(KEY_COLUMNS)]
+            .drop_duplicates()
+            .head(10)
+        )
+        raise ValueError(
+            f"{name} has duplicate recording/event rows: "
+            f"{duplicated.to_dict(orient='records')}"
+        )
+
+
+def _aggregate_unit_features(
+    table: pd.DataFrame,
+    config: Mapping[str, Any],
+    *,
+    events: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    required = {*KEY_COLUMNS, "unit_id", "n_spikes", "firing_rate_hz"}
+    missing = sorted(required - set(table.columns))
+    if missing:
+        raise ValueError(f"unit feature table is missing: {missing}")
+    if table.duplicated([*KEY_COLUMNS, "unit_id"]).any():
+        raise ValueError("unit feature table has duplicate recording/event/unit rows")
+    require_complete_event_grid(
+        table, events, entity_column="unit_id", table_name="unit feature table"
+    )
+    configured = config.get(
+        "unit_feature_columns",
+        ["firing_rate_hz", "isi_cv", "cv2", "burst_isi_fraction"],
+    )
+    output, catalog = _distribution_summary(
+        table,
+        value_columns=configured,
+        prefix="sua",
+        include_gini=["firing_rate_hz"],
+    )
+    grouped = table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)
+    aggregations: dict[str, tuple] = {
+        "sua_n_units": ("unit_id", "nunique"),
+        "sua_active_unit_fraction": (
+            "n_spikes",
+            lambda values: float(np.mean(np.asarray(values, dtype=float) > 0)),
+        ),
+    }
+    has_valid_duration = "valid_duration_s" in table
+    if has_valid_duration:
+        aggregations["phenotype_valid_duration_s"] = ("valid_duration_s", "median")
+    counts = grouped.agg(**aggregations).reset_index()
+    output = output.merge(counts, on=list(KEY_COLUMNS), how="left", validate="one_to_one")
+    catalog.extend(
+        [
+            {
+                "feature": "sua_n_units",
+                "source": "sua",
+                "source_column": "unit_id",
+                "statistic": "count",
+                "recommended_for_model": False,
+                "role": "yield_qc",
+            },
+            {
+                "feature": "sua_active_unit_fraction",
+                "source": "sua",
+                "source_column": "n_spikes",
+                "statistic": "fraction_positive",
+                "recommended_for_model": True,
+                "role": "biological_endpoint_with_yield_sensitivity",
+            },
+        ]
+    )
+    if has_valid_duration:
+        catalog.append(
+            {
+                "feature": "phenotype_valid_duration_s",
+                "source": "sua",
+                "source_column": "valid_duration_s",
+                "statistic": "median",
+                "recommended_for_model": False,
+                "role": "duration_qc",
+            }
+        )
+    return output, catalog
+
+
+def _aggregate_fixed_unit_classes(
+    unit_features: pd.DataFrame,
+    classes_table: pd.DataFrame,
+    *,
+    label_column: str,
+    view: str,
+    feature_prefix: str,
+    source: str,
+    recommended_for_model: bool,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    required = {"recording_id", "unit_id", label_column}
+    missing = sorted(required - set(classes_table.columns))
+    if missing:
+        raise ValueError(f"{view} class table is missing: {missing}")
+    classes = classes_table[list(required)].copy()
+    classes["recording_id"] = classes["recording_id"].astype(str)
+    classes["unit_id"] = classes["unit_id"].astype(str)
+    if classes.duplicated(["recording_id", "unit_id"]).any():
+        raise ValueError(
+            f"{view} class table has duplicate recording/unit rows"
+        )
+    features = unit_features.copy()
+    features["recording_id"] = features["recording_id"].astype(str)
+    features["unit_id"] = features["unit_id"].astype(str)
+    merged = features.merge(
+        classes,
+        on=["recording_id", "unit_id"],
+        how="left",
+        validate="many_to_one",
+    )
+    base = merged[list(KEY_COLUMNS)].drop_duplicates().reset_index(drop=True)
+    total_units = (
+        merged.groupby(list(KEY_COLUMNS), observed=True)["unit_id"]
+        .nunique()
+        .rename("total_units")
+        .reset_index()
+    )
+    base = base.merge(
+        total_units, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+    )
+    catalog: list[dict[str, Any]] = []
+    phase_scope = (
+        "declared_baseline_only"
+        if view in {"baseline_activity", "hierarchical_taxonomy"}
+        else "phase_invariant"
+        if view == "waveform"
+        else "post_treatment_response"
+    )
+    labels = sorted(
+        str(label)
+        for label in merged[label_column].dropna().astype(str).unique()
+        if _class_is_accepted(view, label)
+    )
+    assigned_units = (
+        merged.loc[
+            [
+                _class_is_accepted(view, value)
+                for value in merged[label_column]
+            ]
+        ]
+        .groupby(list(KEY_COLUMNS), observed=True)["unit_id"]
+        .nunique()
+        .rename("assigned_units")
+        .reset_index()
+    )
+    base = base.merge(
+        assigned_units,
+        on=list(KEY_COLUMNS),
+        how="left",
+        validate="one_to_one",
+    )
+    base["assigned_units"] = base["assigned_units"].fillna(0.0)
+    coverage_column = f"{feature_prefix}_assignment_coverage"
+    base[coverage_column] = base["assigned_units"] / base[
+        "total_units"
+    ].replace(0, np.nan)
+    catalog.append(
+        {
+            "feature": coverage_column,
+            "source": source,
+            "source_column": label_column,
+            "statistic": "accepted_assignment_fraction",
+            "recommended_for_model": False,
+            "role": "assignment_coverage_qc",
+            "phase_scope": phase_scope,
+        }
+    )
+    descriptor_role = ("baseline_taxonomy_descriptor" if view == "hierarchical_taxonomy"
+                       else "post_treatment_response_descriptor")
+    for label in labels:
+        slug = "".join(
+            character.lower() if character.isalnum() else "_"
+            for character in label
+        ).strip("_")
+        selected = merged.loc[merged[label_column].astype(str) == label]
+        grouped = selected.groupby(list(KEY_COLUMNS), observed=True)
+        current = grouped.agg(
+            class_units=("unit_id", "nunique"),
+            class_firing_rate_median=("firing_rate_hz", "median"),
+            class_active_fraction=(
+                "n_spikes",
+                lambda values: float(
+                    np.mean(np.asarray(values, dtype=float) > 0)
+                ),
+            ),
+        ).reset_index()
+        current = current.rename(
+            columns={
+                "class_units": f"{feature_prefix}_{slug}_n_units",
+                "class_firing_rate_median": (
+                    f"{feature_prefix}_{slug}_firing_rate_hz_median"
+                ),
+                "class_active_fraction": (
+                    f"{feature_prefix}_{slug}_active_unit_fraction"
+                ),
+            }
+        )
+        base = base.merge(
+            current, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        count_column = f"{feature_prefix}_{slug}_n_units"
+        fraction_column = f"{feature_prefix}_{slug}_fraction"
+        base[count_column] = base[count_column].fillna(0.0)
+        base[fraction_column] = base[count_column] / base["total_units"].replace(
+            0, np.nan
+        )
+        catalog.extend(
+            [
+                {
+                    "feature": count_column,
+                    "source": source,
+                    "source_column": label,
+                    "statistic": "count",
+                    "recommended_for_model": False,
+                    "role": "yield_qc",
+                    "phase_scope": phase_scope,
+                },
+                {
+                    "feature": fraction_column,
+                    "source": source,
+                    "source_column": label,
+                    "statistic": "fraction",
+                    "recommended_for_model": recommended_for_model,
+                    "role": (
+                        "biological_endpoint"
+                        if recommended_for_model
+                        else descriptor_role
+                    ),
+                    "phase_scope": phase_scope,
+                },
+                {
+                    "feature": (
+                        f"{feature_prefix}_{slug}_firing_rate_hz_median"
+                    ),
+                    "source": source,
+                    "source_column": label,
+                    "statistic": "median_firing_rate",
+                    "recommended_for_model": recommended_for_model,
+                    "role": (
+                        "biological_endpoint"
+                        if recommended_for_model
+                        else descriptor_role
+                    ),
+                    "phase_scope": phase_scope,
+                },
+                {
+                    "feature": (
+                        f"{feature_prefix}_{slug}_active_unit_fraction"
+                    ),
+                    "source": source,
+                    "source_column": label,
+                    "statistic": "fraction_positive",
+                    "recommended_for_model": recommended_for_model,
+                    "role": (
+                        "biological_endpoint_with_yield_sensitivity"
+                        if recommended_for_model
+                        else descriptor_role
+                    ),
+                    "phase_scope": phase_scope,
+                },
+            ]
+        )
+    return base.drop(columns=["total_units", "assigned_units"]), catalog
+
+
+def _aggregate_waveform_classes(
+    unit_features: pd.DataFrame,
+    waveform_classes: pd.DataFrame,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    return _aggregate_fixed_unit_classes(
+        unit_features,
+        waveform_classes,
+        label_column="waveform_cluster",
+        view="waveform",
+        feature_prefix="sua_class",
+        source="sua_waveform_class",
+        recommended_for_model=True,
+    )
+
+
+def _aggregate_mua(
+    table: pd.DataFrame,
+    config: Mapping[str, Any],
+    *,
+    events: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    required = {*KEY_COLUMNS, "channel_id", "n_spikes", "firing_rate_hz"}
+    missing = sorted(required - set(table.columns))
+    if missing:
+        raise ValueError(f"MUA table is missing: {missing}")
+    if table.duplicated([*KEY_COLUMNS, "channel_id"]).any():
+        raise ValueError("MUA table has duplicate recording/event/channel rows")
+    require_complete_event_grid(
+        table, events, entity_column="channel_id", table_name="MUA table"
+    )
+    output, catalog = _distribution_summary(
+        table,
+        value_columns=config.get("mua_feature_columns", ["firing_rate_hz"]),
+        prefix="mua",
+        include_gini=["firing_rate_hz"],
+    )
+    grouped = table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)
+    counts = grouped.agg(
+        mua_n_channels=("channel_id", "nunique"),
+        mua_active_channel_fraction=(
+            "n_spikes",
+            lambda values: float(np.mean(np.asarray(values, dtype=float) > 0)),
+        ),
+    ).reset_index()
+    output = output.merge(counts, on=list(KEY_COLUMNS), how="left", validate="one_to_one")
+    catalog.extend(
+        [
+            {
+                "feature": "mua_n_channels",
+                "source": "mua",
+                "source_column": "channel_id",
+                "statistic": "count",
+                "recommended_for_model": False,
+                "role": "yield_qc",
+            },
+            {
+                "feature": "mua_active_channel_fraction",
+                "source": "mua",
+                "source_column": "n_spikes",
+                "statistic": "fraction_positive",
+                "recommended_for_model": True,
+                "role": "biological_endpoint_with_yield_sensitivity",
+            },
+        ]
+    )
+    return output, catalog
+
+
+def _aggregate_lfp(
+    table: pd.DataFrame, config: Mapping[str, Any]
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    required = {*KEY_COLUMNS, "channel_id"}
+    missing = sorted(required - set(table.columns))
+    if missing:
+        raise ValueError(f"LFP band-power table is missing: {missing}")
+    if "output_class" not in table.columns:
+        raise ValueError(
+            "LFP band-power table has no output_class column, so standard "
+            "LFP cannot be distinguished from 300 Hz-HPF residual audit "
+            "output; regenerate the table with the current lfp stage, which "
+            "stamps output_class on every row"
+        )
+    invalid = sorted(
+        str(value)
+        for value in table["output_class"].astype(str).unique()
+        if value != "standard_lfp"
+    )
+    if invalid:
+        raise ValueError(
+            "LFP band-power table carries non-standard output_class values "
+            f"{invalid}; 300 Hz-HPF residual audit outputs must not enter "
+            "phenotype features (only output_class == 'standard_lfp' is "
+            "accepted)"
+        )
+    if table.duplicated([*KEY_COLUMNS, "channel_id"]).any():
+        raise ValueError("LFP table has duplicate recording/event/channel rows")
+    configured = config.get("lfp_feature_columns")
+    if configured is None:
+        configured = [
+            column
+            for column in table.columns
+            if column == "total_band_power"
+            or column.endswith("_power")
+            or column.endswith("_relative")
+        ]
+    return _distribution_summary(
+        table,
+        value_columns=configured,
+        prefix="lfp",
+    )
+
+
+def _aggregate_recording_endpoints(
+    table: pd.DataFrame,
+    *,
+    source: str,
+    config: Mapping[str, Any],
+) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
+    missing = sorted(set(KEY_COLUMNS) - set(table.columns))
+    if missing:
+        raise ValueError(f"{source} endpoint table is missing: {missing}")
+    numeric = [
+        column
+        for column in table.columns
+        if column not in IDENTIFIER_COLUMNS
+        and pd.api.types.is_numeric_dtype(table[column])
+    ]
+    excluded = set(config.get("endpoint_exclude_columns", ["valid_duration_s"]))
+    numeric = [column for column in numeric if column not in excluded]
+    grouped = (
+        table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)[numeric]
+        .median()
+        .reset_index()
+    )
+    rename = {column: f"{source}_{column}" for column in numeric}
+    grouped = grouped.rename(columns=rename)
+    catalog = [
+        {
+            "feature": rename[column],
+            "source": source,
+            "source_column": column,
+            "statistic": "recording_value_or_median",
+            "recommended_for_model": not (
+                column.startswith("n_")
+                or "duration" in column
+                or "threshold" in column
+                or "estimable" in column
+            ),
+            "role": (
+                "technical_qc"
+                if column.startswith("n_")
+                or "duration" in column
+                or "threshold" in column
+                or "estimable" in column
+                else "biological_endpoint"
+            ),
+        }
+        for column in numeric
+    ]
+    return grouped, catalog
+
+
+def build_phenotype_matrix(
+    recordings: pd.DataFrame,
+    events: pd.DataFrame,
+    unit_features: pd.DataFrame,
+    *,
+    network_summary: pd.DataFrame | None = None,
+    mua_rates: pd.DataFrame | None = None,
+    lfp_band_power: pd.DataFrame | None = None,
+    waveform_classes: pd.DataFrame | None = None,
+    baseline_activity_classes: pd.DataFrame | None = None,
+    hierarchical_taxonomy_classes: pd.DataFrame | None = None,
+    pharmacodynamic_patterns: pd.DataFrame | None = None,
+    endpoint_tables: Mapping[str, pd.DataFrame] | None = None,
+    label_column: str = "phase",
+    inference_unit_column: str = "auto",
+    config: Mapping[str, Any] | None = None,
+) -> PhenotypeTables:
+    """Build a fixed-width phenotype table without treating units as replicates."""
+    config = dict(config or {})
+    recordings, events, issues, report = validate_analysis_contracts(
+        recordings, events, require_source_files=False
+    )
+    if not report["valid"]:
+        raise ValueError("Invalid experiment contracts: " + "; ".join(issues["message"]))
+    if label_column not in events:
+        raise ValueError(f"label_column {label_column!r} is absent from events")
+    event_keys = events[
+        ["recording_id", "event_id", "condition", label_column]
+    ].drop_duplicates()
+    event_keys = event_keys.rename(columns={label_column: "analysis_label"})
+    _require_unique_event_rows(event_keys, "events")
+    recording_level = event_keys.copy()
+    catalog_rows: list[dict[str, Any]] = []
+
+    aggregated, catalog = _aggregate_unit_features(
+        unit_features, config, events=events
+    )
+    recording_level = recording_level.merge(
+        aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+    )
+    catalog_rows.extend(catalog)
+    if waveform_classes is not None and not waveform_classes.empty:
+        aggregated, catalog = _aggregate_waveform_classes(
+            unit_features, waveform_classes
+        )
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+    if (
+        baseline_activity_classes is not None
+        and not baseline_activity_classes.empty
+    ):
+        aggregated, catalog = _aggregate_fixed_unit_classes(
+            unit_features,
+            baseline_activity_classes,
+            label_column="baseline_activity_cluster",
+            view="baseline_activity",
+            feature_prefix="sua_baseline_activity_class",
+            source="sua_baseline_activity_class",
+            recommended_for_model=True,
+        )
+        recording_level = recording_level.merge(
+            aggregated,
+            on=list(KEY_COLUMNS),
+            how="left",
+            validate="one_to_one",
+        )
+        catalog_rows.extend(catalog)
+    if hierarchical_taxonomy_classes is not None and not hierarchical_taxonomy_classes.empty:
+        aggregated, catalog = _aggregate_fixed_unit_classes(
+            unit_features, hierarchical_taxonomy_classes, label_column="hier_leaf",
+            view="hierarchical_taxonomy", feature_prefix="sua_hierarchical_taxonomy",
+            source="sua_hierarchical_taxonomy", recommended_for_model=False,
+        )
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+    if (
+        pharmacodynamic_patterns is not None
+        and not pharmacodynamic_patterns.empty
+    ):
+        aggregated, catalog = _aggregate_fixed_unit_classes(
+            unit_features,
+            pharmacodynamic_patterns,
+            label_column="activity_pattern",
+            view="pharmacodynamic",
+            feature_prefix="sua_pharmacodynamic_pattern",
+            source="sua_pharmacodynamic_pattern",
+            recommended_for_model=False,
+        )
+        recording_level = recording_level.merge(
+            aggregated,
+            on=list(KEY_COLUMNS),
+            how="left",
+            validate="one_to_one",
+        )
+        catalog_rows.extend(catalog)
+
+    optional_sources: list[tuple[str, pd.DataFrame | None]] = [
+        ("network", network_summary),
+    ]
+    for source, table in optional_sources:
+        if table is None or table.empty:
+            continue
+        aggregated, catalog = _aggregate_recording_endpoints(
+            table, source=source, config=config
+        )
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+
+    if mua_rates is not None and not mua_rates.empty:
+        aggregated, catalog = _aggregate_mua(mua_rates, config, events=events)
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+    if lfp_band_power is not None and not lfp_band_power.empty:
+        aggregated, catalog = _aggregate_lfp(lfp_band_power, config)
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+    for source, table in (endpoint_tables or {}).items():
+        safe_source = "".join(
+            character if character.isalnum() else "_" for character in source
+        ).strip("_")
+        aggregated, catalog = _aggregate_recording_endpoints(
+            table, source=f"endpoint_{safe_source}", config=config
+        )
+        recording_level = recording_level.merge(
+            aggregated, on=list(KEY_COLUMNS), how="left", validate="one_to_one"
+        )
+        catalog_rows.extend(catalog)
+
+    metadata = recordings[
+        ["recording_id", "experimental_unit_id", "subject_id", "group"]
+    ]
+    recording_level = recording_level.merge(
+        metadata, on="recording_id", how="left", validate="many_to_one"
+    )
+    feature_catalog = (
+        pd.DataFrame(catalog_rows)
+        .drop_duplicates("feature")
+        .sort_values(["source", "feature"])
+        .reset_index(drop=True)
+    )
+    feature_columns = [
+        column
+        for column in feature_catalog["feature"]
+        if column in recording_level
+    ]
+    experimental_unit_level = (
+        recording_level.groupby(
+            ["experimental_unit_id", "subject_id", "group", "analysis_label"],
+            observed=True,
+            dropna=False,
+        )[feature_columns]
+        .mean()
+        .reset_index()
+    )
+    multiple_units_per_subject = bool(
+        (
+            recordings.groupby("subject_id", observed=True)["experimental_unit_id"]
+            .nunique()
+            > 1
+        ).any()
+    )
+    if inference_unit_column == "auto":
+        resolved = "subject_id" if multiple_units_per_subject else "experimental_unit_id"
+    elif inference_unit_column in {"subject_id", "experimental_unit_id"}:
+        resolved = inference_unit_column
+    else:
+        raise ValueError(
+            "inference_unit_column must be 'auto', 'subject_id', or "
+            "'experimental_unit_id'"
+        )
+    if resolved == "subject_id":
+        inference_unit_level = (
+            experimental_unit_level.groupby(
+                ["subject_id", "group", "analysis_label"],
+                observed=True,
+                dropna=False,
+            )[feature_columns]
+            .mean()
+            .reset_index()
+        )
+        inference_unit_level["experimental_unit_id"] = pd.NA
+        inference_unit_level["inference_unit_id"] = inference_unit_level["subject_id"]
+    else:
+        inference_unit_level = experimental_unit_level.copy()
+        inference_unit_level["inference_unit_id"] = inference_unit_level[
+            "experimental_unit_id"
+        ]
+    inference_unit_level["inference_unit_type"] = resolved
+    ordered_identifiers = [
+        "inference_unit_id",
+        "inference_unit_type",
+        "experimental_unit_id",
+        "subject_id",
+        "group",
+        "analysis_label",
+    ]
+    inference_unit_level = inference_unit_level[
+        ordered_identifiers + feature_columns
+    ]
+
+    missingness = inference_unit_level[feature_columns].isna().mean()
+    catalog_lookup = feature_catalog.set_index("feature")
+    diagnostic_rows = [
+        {
+            "scope": "feature",
+            "item": feature,
+            "status": (
+                "all_missing"
+                if missingness[feature] >= 1.0
+                else "high_missingness"
+                if missingness[feature] > float(
+                    config.get("feature_missing_fraction_max", 0.20)
+                )
+                else "ok"
+            ),
+            "missing_fraction": float(missingness[feature]),
+            "recommended_for_model": bool(
+                catalog_lookup.loc[feature, "recommended_for_model"]
+            ),
+        }
+        for feature in feature_columns
+    ]
+    diagnostic_rows.append(
+        {
+            "scope": "replication",
+            "item": resolved,
+            "status": "ok",
+            "missing_fraction": np.nan,
+            "recommended_for_model": False,
+        }
+    )
+    return PhenotypeTables(
+        recording_level=recording_level,
+        experimental_unit_level=experimental_unit_level,
+        inference_unit_level=inference_unit_level,
+        feature_catalog=feature_catalog,
+        diagnostics=pd.DataFrame(diagnostic_rows),
+    )
+
+
+def _finite(values: pd.Series) -> np.ndarray:
+    array = pd.to_numeric(values, errors="coerce").to_numpy(float)
+    return array[np.isfinite(array)]
+
+
+def _welch_test(left: np.ndarray, right: np.ndarray) -> float:
+    if len(left) < 2 or len(right) < 2:
+        return np.nan
+    if np.var(left) <= np.finfo(float).eps and np.var(right) <= np.finfo(
+        float
+    ).eps:
+        # Both groups are constant: with zero within-group variance the t
+        # statistic is undefined. Identical means are "no evidence of a
+        # difference" (p = 1); differing means must not masquerade as p = 0,
+        # which would clear any FDR threshold unconditionally.
+        return 1.0 if np.isclose(np.mean(left), np.mean(right)) else np.nan
+    return float(stats.ttest_ind(left, right, equal_var=False).pvalue)
+
+
+def _mann_whitney(left: np.ndarray, right: np.ndarray) -> float:
+    if not len(left) or not len(right):
+        return np.nan
+    return float(stats.mannwhitneyu(left, right, alternative="two-sided").pvalue)
+
+
+def _paired_wilcoxon(before: np.ndarray, after: np.ndarray) -> float:
+    if len(before) < 2 or len(after) != len(before):
+        return np.nan
+    difference = after - before
+    if np.allclose(difference, 0.0):
+        return 1.0
+    return float(stats.wilcoxon(after, before).pvalue)
+
+
+def _pooled_sd(left: np.ndarray, right: np.ndarray) -> float:
+    if len(left) < 2 or len(right) < 2:
+        return np.nan
+    numerator = (len(left) - 1) * np.var(left, ddof=1) + (
+        len(right) - 1
+    ) * np.var(right, ddof=1)
+    denominator = len(left) + len(right) - 2
+    return float(np.sqrt(numerator / denominator)) if denominator > 0 else np.nan
+
+
+def _hedges_g(disease: np.ndarray, healthy: np.ndarray) -> float:
+    pooled = _pooled_sd(disease, healthy)
+    if not np.isfinite(pooled) or pooled <= 0:
+        return np.nan
+    raw = (float(np.mean(disease)) - float(np.mean(healthy))) / pooled
+    degrees = len(disease) + len(healthy) - 2
+    correction = 1.0 - 3.0 / (4.0 * degrees - 1.0) if degrees > 1 else 1.0
+    return float(raw * correction)
+
+
+def _tost_independent(
+    treated: np.ndarray,
+    healthy: np.ndarray,
+    margin: float,
+    alpha: float = 0.05,
+) -> tuple[float, bool]:
+    if len(treated) < 2 or len(healthy) < 2 or not np.isfinite(margin) or margin <= 0:
+        return np.nan, False
+    difference = float(np.mean(treated) - np.mean(healthy))
+    variance = np.var(treated, ddof=1) / len(treated) + np.var(healthy, ddof=1) / len(
+        healthy
+    )
+    if variance <= 0:
+        equivalent = abs(difference) < margin
+        return (0.0 if equivalent else 1.0, equivalent)
+    standard_error = float(np.sqrt(variance))
+    numerator = variance**2
+    denominator = (
+        (np.var(treated, ddof=1) / len(treated)) ** 2 / (len(treated) - 1)
+        + (np.var(healthy, ddof=1) / len(healthy)) ** 2 / (len(healthy) - 1)
+    )
+    degrees = numerator / denominator if denominator > 0 else np.inf
+    lower_p = float(1.0 - stats.t.cdf((difference + margin) / standard_error, degrees))
+    upper_p = float(stats.t.cdf((difference - margin) / standard_error, degrees))
+    p_value = max(lower_p, upper_p)
+    return p_value, bool(p_value < alpha)
+
+
+def _intervention_specs(plan: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = plan.get("interventions", [])
+    specifications: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, str):
+            specifications.append(
+                {
+                    "label": item,
+                    "name": item,
+                    "reference_signature": False,
+                }
+            )
+        else:
+            current = dict(item)
+            if "label" not in current:
+                raise ValueError("Every signature intervention must define label")
+            current.setdefault("name", current["label"])
+            current.setdefault("reference_signature", False)
+            specifications.append(current)
+    if not specifications:
+        raise ValueError("signature plan must define at least one intervention")
+    return specifications
+
+
+def screen_reversible_features(
+    phenotype: pd.DataFrame,
+    feature_catalog: pd.DataFrame,
+    plan: Mapping[str, Any],
+    config: Mapping[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Screen disease-associated endpoints for paired pharmacological reversal."""
+    config = dict(config or {})
+    healthy_group = str(plan["healthy_group"])
+    disease_group = str(plan["disease_group"])
+    baseline_label = str(plan["baseline_label"])
+    interventions = _intervention_specs(plan)
+    minimum_n = int(config.get("minimum_inference_units_per_group", 4))
+    equivalence_sd = float(config.get("equivalence_margin_sd", 0.50))
+    tost_alpha = float(config.get("tost_alpha", 0.05))
+    bootstrap_repeats = int(config.get("bootstrap_repeats", 500))
+    random_seed = int(config.get("random_seed", 0))
+    rng = np.random.default_rng(random_seed)
+    recommended = feature_catalog.loc[
+        feature_catalog["recommended_for_model"].fillna(False), "feature"
+    ].astype(str)
+    requested = plan.get("features")
+    features = (
+        [str(feature) for feature in requested]
+        if requested
+        else [feature for feature in recommended if feature in phenotype]
+    )
+    rows: list[dict[str, Any]] = []
+    index_columns = ["inference_unit_id", "subject_id", "group", "analysis_label"]
+    base = phenotype[index_columns + features].copy()
+    for feature in features:
+        healthy_baseline = _finite(
+            base.loc[
+                (base["group"].astype(str) == healthy_group)
+                & (base["analysis_label"].astype(str) == baseline_label),
+                feature,
+            ]
+        )
+        disease_baseline_table = base.loc[
+            (base["group"].astype(str) == disease_group)
+            & (base["analysis_label"].astype(str) == baseline_label),
+            ["inference_unit_id", feature],
+        ].rename(columns={feature: "baseline"})
+        disease_baseline = _finite(disease_baseline_table["baseline"])
+        disease_effect_all_baseline = (
+            float(np.mean(disease_baseline) - np.mean(healthy_baseline))
+            if len(disease_baseline) and len(healthy_baseline)
+            else np.nan
+        )
+        pooled = _pooled_sd(disease_baseline, healthy_baseline)
+        for intervention in interventions:
+            label = str(intervention["label"])
+            disease_intervention = base.loc[
+                (base["group"].astype(str) == disease_group)
+                & (base["analysis_label"].astype(str) == label),
+                ["inference_unit_id", feature],
+            ].rename(columns={feature: "intervention"})
+            paired_disease = disease_baseline_table.merge(
+                disease_intervention,
+                on="inference_unit_id",
+                how="inner",
+                validate="one_to_one",
+            ).dropna()
+            healthy_baseline_table = base.loc[
+                (base["group"].astype(str) == healthy_group)
+                & (base["analysis_label"].astype(str) == baseline_label),
+                ["inference_unit_id", feature],
+            ].rename(columns={feature: "baseline"})
+            healthy_intervention = base.loc[
+                (base["group"].astype(str) == healthy_group)
+                & (base["analysis_label"].astype(str) == label),
+                ["inference_unit_id", feature],
+            ].rename(columns={feature: "intervention"})
+            paired_healthy = healthy_baseline_table.merge(
+                healthy_intervention,
+                on="inference_unit_id",
+                how="inner",
+                validate="one_to_one",
+            ).dropna()
+            disease_before = paired_disease["baseline"].to_numpy(float)
+            disease_after = paired_disease["intervention"].to_numpy(float)
+            drug_effect_disease = (
+                float(np.mean(disease_after - disease_before))
+                if len(paired_disease)
+                else np.nan
+            )
+            healthy_drug_effect = (
+                float(
+                    np.mean(
+                        paired_healthy["intervention"].to_numpy(float)
+                        - paired_healthy["baseline"].to_numpy(float)
+                    )
+                )
+                if len(paired_healthy)
+                else np.nan
+            )
+            healthy_before = paired_healthy["baseline"].to_numpy(float)
+            healthy_after = paired_healthy["intervention"].to_numpy(float)
+            disease_changes = disease_after - disease_before
+            healthy_changes = healthy_after - healthy_before
+            interaction_effect = (
+                float(np.mean(disease_changes) - np.mean(healthy_changes))
+                if len(disease_changes) and len(healthy_changes)
+                else np.nan
+            )
+            healthy_effect_fraction = (
+                abs(healthy_drug_effect)
+                / (abs(drug_effect_disease) + np.finfo(float).eps)
+                if np.isfinite(healthy_drug_effect)
+                and np.isfinite(drug_effect_disease)
+                else np.nan
+            )
+            # The reversal point estimate must use the same paired
+            # baseline/intervention subset that the bootstrap resamples;
+            # mixing in unpaired baseline samples can push the point
+            # estimate outside its own bootstrap interval.
+            disease_effect = (
+                float(np.mean(disease_before) - np.mean(healthy_baseline))
+                if len(disease_before) and len(healthy_baseline)
+                else np.nan
+            )
+            reversal_denominator_near_zero = bool(
+                np.isfinite(disease_effect)
+                and np.isclose(disease_effect, 0.0)
+            )
+            reversal_fraction = (
+                1.0
+                - abs(float(np.mean(disease_after)) - float(np.mean(healthy_baseline)))
+                / abs(disease_effect)
+                if len(disease_after)
+                and len(healthy_baseline)
+                and np.isfinite(disease_effect)
+                and not reversal_denominator_near_zero
+                else np.nan
+            )
+            reversal_probability = np.nan
+            bootstrap_reversal_values: list[float] = []
+            bootstrap_excluded = 0
+            if (
+                bootstrap_repeats > 0
+                and len(healthy_baseline)
+                and len(paired_disease)
+            ):
+                reversed_count = 0
+                for _ in range(bootstrap_repeats):
+                    sampled_healthy = rng.choice(
+                        healthy_baseline, size=len(healthy_baseline), replace=True
+                    )
+                    indices = rng.integers(0, len(paired_disease), len(paired_disease))
+                    sampled_before = disease_before[indices]
+                    sampled_after = disease_after[indices]
+                    sampled_disease_effect = float(
+                        np.mean(sampled_before) - np.mean(sampled_healthy)
+                    )
+                    sampled_drug_effect = float(
+                        np.mean(sampled_after - sampled_before)
+                    )
+                    reversed_count += int(
+                        sampled_disease_effect * sampled_drug_effect < 0
+                    )
+                    # Same near-zero guard as the point estimate: a replicate
+                    # with a ~0 resampled disease effect has an undefined
+                    # reversal fraction and must not blow up the percentile CI.
+                    if np.isclose(sampled_disease_effect, 0.0):
+                        bootstrap_excluded += 1
+                        bootstrap_reversal_values.append(np.nan)
+                        continue
+                    bootstrap_reversal_values.append(
+                        1.0
+                        - abs(
+                            float(np.mean(sampled_after))
+                            - float(np.mean(sampled_healthy))
+                        )
+                        / abs(sampled_disease_effect)
+                    )
+                reversal_probability = reversed_count / bootstrap_repeats
+            finite_bootstrap_values = [
+                value
+                for value in bootstrap_reversal_values
+                if np.isfinite(value)
+            ]
+            bootstrap_ci_low = (
+                float(np.quantile(finite_bootstrap_values, 0.025))
+                if finite_bootstrap_values
+                else np.nan
+            )
+            bootstrap_ci_high = (
+                float(np.quantile(finite_bootstrap_values, 0.975))
+                if finite_bootstrap_values
+                else np.nan
+            )
+            margin = equivalence_sd * pooled if np.isfinite(pooled) else np.nan
+            tost_p, equivalent = _tost_independent(
+                disease_after, healthy_baseline, margin, tost_alpha
+            )
+            rows.append(
+                {
+                    "feature": feature,
+                    "intervention_label": label,
+                    "intervention_name": str(intervention["name"]),
+                    "reference_signature": bool(
+                        intervention.get("reference_signature", False)
+                    ),
+                    "healthy_group": healthy_group,
+                    "disease_group": disease_group,
+                    "baseline_label": baseline_label,
+                    "n_healthy_baseline": len(healthy_baseline),
+                    "n_disease_baseline": len(disease_baseline),
+                    "n_disease_paired": len(paired_disease),
+                    "n_healthy_paired": len(paired_healthy),
+                    "healthy_baseline_mean": (
+                        float(np.mean(healthy_baseline))
+                        if len(healthy_baseline)
+                        else np.nan
+                    ),
+                    "disease_baseline_mean": (
+                        float(np.mean(disease_baseline))
+                        if len(disease_baseline)
+                        else np.nan
+                    ),
+                    "disease_intervention_mean": (
+                        float(np.mean(disease_after))
+                        if len(disease_after)
+                        else np.nan
+                    ),
+                    "disease_baseline_paired_mean": float(np.mean(disease_before)) if len(disease_before) else np.nan,
+                    "disease_effect": disease_effect,
+                    "disease_effect_all_baseline": disease_effect_all_baseline,
+                    "disease_effect_hedges_g": _hedges_g(
+                        disease_baseline, healthy_baseline
+                    ),
+                    "disease_effect_welch_p": _welch_test(
+                        disease_baseline, healthy_baseline
+                    ),
+                    "disease_effect_mannwhitney_p": _mann_whitney(
+                        disease_baseline, healthy_baseline
+                    ),
+                    "drug_effect_in_disease": drug_effect_disease,
+                    "drug_effect_in_disease_wilcoxon_p": _paired_wilcoxon(
+                        disease_before, disease_after
+                    ),
+                    "drug_effect_in_healthy": healthy_drug_effect,
+                    "drug_effect_in_healthy_wilcoxon_p": _paired_wilcoxon(
+                        healthy_before,
+                        healthy_after,
+                    ),
+                    "model_by_intervention_interaction_effect": interaction_effect,
+                    "model_by_intervention_interaction_welch_p": _welch_test(
+                        disease_changes, healthy_changes
+                    ),
+                    "healthy_effect_fraction_of_disease_effect": (
+                        healthy_effect_fraction
+                    ),
+                    "direction_reversed": bool(
+                        np.isfinite(disease_effect)
+                        and np.isfinite(drug_effect_disease)
+                        and disease_effect * drug_effect_disease < 0
+                    ),
+                    "reversal_fraction": reversal_fraction,
+                    "reversal_fraction_clipped": (
+                        float(np.clip(reversal_fraction, -1.0, 1.0))
+                        if np.isfinite(reversal_fraction)
+                        else np.nan
+                    ),
+                    "reversal_fraction_denominator_near_zero": (
+                        reversal_denominator_near_zero
+                    ),
+                    "bootstrap_reversal_probability": reversal_probability,
+                    "bootstrap_reversal_excluded_replicates": bootstrap_excluded,
+                    "bootstrap_reversal_fraction_ci_low": bootstrap_ci_low,
+                    "bootstrap_reversal_fraction_ci_high": bootstrap_ci_high,
+                    "bootstrap_reversal_fraction_ci_low_clipped": (
+                        float(np.clip(bootstrap_ci_low, -1.0, 1.0))
+                        if np.isfinite(bootstrap_ci_low)
+                        else np.nan
+                    ),
+                    "bootstrap_reversal_fraction_ci_high_clipped": (
+                        float(np.clip(bootstrap_ci_high, -1.0, 1.0))
+                        if np.isfinite(bootstrap_ci_high)
+                        else np.nan
+                    ),
+                    "equivalence_margin_raw": margin,
+                    "equivalence_tost_p": tost_p,
+                    "equivalence_tost_alpha": tost_alpha,
+                    "equivalent_to_healthy_within_margin": equivalent,
+                    "minimum_n_met": bool(
+                        len(healthy_baseline) >= minimum_n
+                        and len(disease_baseline) >= minimum_n
+                        and len(paired_disease) >= minimum_n
+                    ),
+                }
+            )
+    result = pd.DataFrame(rows)
+    if result.empty:
+        return result
+    disease_unique = result.drop_duplicates("feature").set_index("feature")
+    disease_adjusted = _bh_adjust(disease_unique["disease_effect_welch_p"])
+    result["disease_effect_welch_p_bh"] = result["feature"].map(disease_adjusted)
+    result["drug_effect_in_disease_wilcoxon_p_bh"] = result.groupby(
+        "intervention_label", observed=True
+    )["drug_effect_in_disease_wilcoxon_p"].transform(_bh_adjust)
+    result["model_by_intervention_interaction_welch_p_bh"] = result.groupby(
+        "intervention_label", observed=True
+    )["model_by_intervention_interaction_welch_p"].transform(_bh_adjust)
+    fdr_alpha = float(config.get("fdr_alpha", 0.10))
+    min_reversal = float(config.get("minimum_reversal_fraction", 0.50))
+    min_probability = float(
+        config.get("minimum_bootstrap_reversal_probability", 0.80)
+    )
+    require_equivalence = bool(config.get("require_equivalence", False))
+    require_specificity = bool(
+        config.get("require_disease_specificity", True)
+    )
+    require_drug_effect = bool(
+        config.get("require_within_disease_drug_effect", False)
+    )
+    maximum_healthy_fraction = float(
+        config.get("maximum_healthy_effect_fraction", 0.50)
+    )
+    result["disease_specific_intervention_effect"] = (
+        result["model_by_intervention_interaction_welch_p_bh"].le(fdr_alpha)
+        & result["healthy_effect_fraction_of_disease_effect"].le(
+            maximum_healthy_fraction
+        )
+    )
+    result["within_disease_drug_effect_significant"] = result[
+        "drug_effect_in_disease_wilcoxon_p_bh"
+    ].le(fdr_alpha)
+    result["selected_reversible_feature"] = (
+        result["minimum_n_met"]
+        & (result["disease_effect_welch_p_bh"] <= fdr_alpha)
+        & result["direction_reversed"]
+        & (result["reversal_fraction"] >= min_reversal)
+        & (result["bootstrap_reversal_probability"] >= min_probability)
+        & (
+            result["equivalent_to_healthy_within_margin"]
+            if require_equivalence
+            else True
+        )
+        & (
+            result["disease_specific_intervention_effect"]
+            if require_specificity
+            else True
+        )
+        & (
+            result["within_disease_drug_effect_significant"]
+            if require_drug_effect
+            else True
+        )
+    )
+    result["selection_is_discovery_not_external_validation"] = True
+    return result.sort_values(
+        [
+            "reference_signature",
+            "selected_reversible_feature",
+            "bootstrap_reversal_probability",
+            "reversal_fraction",
+        ],
+        ascending=[False, False, False, False],
+    ).reset_index(drop=True)
+
+
+def _candidate_model_features(
+    feature_catalog: pd.DataFrame,
+    plan: Mapping[str, Any],
+) -> list[str]:
+    """Resolve provenance-approved candidates without looking at any data."""
+    requested = plan.get("model_features")
+    catalog = feature_catalog.drop_duplicates("feature").set_index("feature")
+    if requested:
+        candidates = [str(feature) for feature in requested]
+    else:
+        candidates = feature_catalog.loc[
+            feature_catalog["recommended_for_model"].fillna(False), "feature"
+        ].astype(str).tolist()
+    approved = []
+    for feature in candidates:
+        if feature not in catalog.index:
+            # Default-deny: an uncatalogued column carries no declared provenance,
+            # so its leakage risk cannot be checked at all.
+            if requested:
+                raise ValueError(
+                    f"{feature} is not in the feature catalog, so its provenance "
+                    "cannot be verified and it cannot enter the baseline disease axis"
+                )
+            continue
+        role = str(catalog.at[feature, "role"])
+        scope = (
+            str(catalog.at[feature, "phase_scope"])
+            if "phase_scope" in catalog.columns
+            and pd.notna(catalog.at[feature, "phase_scope"])
+            else ""
+        )
+        # Reject both the response descriptors themselves and every other column
+        # derived from post-treatment labels (unit counts, assignment coverage).
+        if role == "post_treatment_response_descriptor" or scope == "post_treatment_response":
+            if requested:
+                raise ValueError(
+                    f"{feature} is derived from post-treatment response "
+                    f"patterns (role={role}, phase_scope={scope or 'unset'}) "
+                    "and cannot enter the baseline disease axis"
+                )
+            continue
+        approved.append(feature)
+    return approved
+
+
+def _filter_eligible_features(
+    candidates: Iterable[str],
+    phenotype: pd.DataFrame,
+    config: Mapping[str, Any],
+) -> list[str]:
+    """Drop candidates that are too missing or near-constant on these rows.
+
+    Called on outer-TRAIN rows inside cross-validation and on the full
+    baseline table for the final frozen model, so that data-dependent
+    eligibility never peeks at a fold's held-out animals.
+    """
+    missing_limit = float(config.get("feature_missing_fraction_max", 0.20))
+    features = []
+    for feature in candidates:
+        if feature not in phenotype:
+            continue
+        values = pd.to_numeric(phenotype[feature], errors="coerce")
+        if values.isna().mean() > missing_limit:
+            continue
+        finite = values[np.isfinite(values)]
+        if len(finite) < 2 or finite.nunique() < 2:
+            continue
+        features.append(feature)
+    return features
+
+
+def _resolve_model_features(
+    phenotype: pd.DataFrame,
+    feature_catalog: pd.DataFrame,
+    plan: Mapping[str, Any],
+    config: Mapping[str, Any],
+) -> list[str]:
+    candidates = _candidate_model_features(feature_catalog, plan)
+    features = _filter_eligible_features(candidates, phenotype, config)
+    if not features:
+        raise ValueError("No eligible phenotype features remain for disease-axis modeling")
+    return features
+
+
+def _make_model_pipeline(
+    *, random_seed: int, c_value: float, l1_ratio: float
+):
+    from sklearn import __version__ as sklearn_version
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import RobustScaler
+
+    version_parts = tuple(
+        int(part)
+        for part in sklearn_version.split(".")[:2]
+        if part.isdigit()
+    )
+    classifier_kwargs: dict[str, Any] = {
+        "solver": "saga",
+        "C": float(c_value),
+        "l1_ratio": float(l1_ratio),
+        "class_weight": "balanced",
+        "max_iter": 10000,
+        "random_state": random_seed,
+    }
+    if version_parts < (1, 8):
+        classifier_kwargs["penalty"] = "elasticnet"
+    return Pipeline(
+        [
+            (
+                "imputer",
+                SimpleImputer(strategy="median", keep_empty_features=True),
+            ),
+            ("scaler", RobustScaler()),
+            (
+                "classifier",
+                LogisticRegression(**classifier_kwargs),
+            ),
+        ]
+    )
+
+
+def _parameter_grid(config: Mapping[str, Any]) -> list[tuple[float, float]]:
+    return [
+        (float(c_value), float(l1_ratio))
+        for c_value in config.get("c_values", [0.01, 0.1, 1.0, 10.0])
+        for l1_ratio in config.get("l1_ratios", [0.1, 0.5, 0.9])
+    ]
+
+
+def _best_parameters(
+    x: pd.DataFrame,
+    y: np.ndarray,
+    groups: np.ndarray,
+    *,
+    config: Mapping[str, Any],
+    random_seed: int,
+) -> tuple[float, float]:
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    class_group_counts = [
+        len(np.unique(groups[y == label])) for label in np.unique(y)
+    ]
+    n_splits = min(
+        int(config.get("inner_cv_folds", 4)),
+        min(class_group_counts),
+    )
+    grid = _parameter_grid(config)
+    if n_splits < 2:
+        return grid[len(grid) // 2]
+    splitter = StratifiedGroupKFold(
+        n_splits=n_splits, shuffle=True, random_state=random_seed
+    )
+    best: tuple[float, float] | None = None
+    best_score = -np.inf
+    for c_value, l1_ratio in grid:
+        fold_scores = []
+        for train, validation in splitter.split(x, y, groups):
+            model = _make_model_pipeline(
+                random_seed=random_seed,
+                c_value=c_value,
+                l1_ratio=l1_ratio,
+            )
+            model.fit(x.iloc[train], y[train])
+            probability = model.predict_proba(x.iloc[validation])[:, 1]
+            if len(np.unique(y[validation])) == 2:
+                fold_scores.append(float(roc_auc_score(y[validation], probability)))
+        score = float(np.mean(fold_scores)) if fold_scores else -np.inf
+        if score > best_score:
+            best_score = score
+            best = (c_value, l1_ratio)
+    return best if best is not None else grid[len(grid) // 2]
+
+
+def _auc_bootstrap(
+    truth: np.ndarray,
+    probability: np.ndarray,
+    *,
+    repeats: int,
+    random_seed: int,
+    groups: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Cluster bootstrap over subjects; rows of one subject resample together.
+
+    Resampling rows independently would treat sibling slices of the same animal
+    as independent observations and return a too-narrow interval.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    rng = np.random.default_rng(random_seed)
+    if groups is None:
+        groups = np.arange(len(truth))
+    groups = np.asarray(groups)
+    rows_of_group = {
+        group: np.flatnonzero(groups == group) for group in np.unique(groups)
+    }
+    # Subject labels are constant within a subject (enforced by the contracts),
+    # so each resampling cluster belongs to exactly one class.
+    class_of_group = {
+        group: truth[rows[0]] for group, rows in rows_of_group.items()
+    }
+    by_class: dict[Any, list[Any]] = {}
+    for group, label in class_of_group.items():
+        by_class.setdefault(label, []).append(group)
+    values = []
+    for _ in range(repeats):
+        chosen: list[np.ndarray] = []
+        for class_groups in by_class.values():
+            picked = rng.choice(
+                np.asarray(class_groups, dtype=object),
+                size=len(class_groups),
+                replace=True,
+            )
+            chosen.extend(rows_of_group[group] for group in picked)
+        indices = np.concatenate(chosen)
+        values.append(float(roc_auc_score(truth[indices], probability[indices])))
+    if not values:
+        return np.nan, np.nan
+    return float(np.quantile(values, 0.025)), float(np.quantile(values, 0.975))
+
+
+def _permute_labels_by_subject(
+    y: np.ndarray,
+    subjects: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Permute class labels between subjects, never within a subject.
+
+    Real labels are constant within a subject, so a row-wise shuffle would
+    create label patterns the design can never produce and bias the null.
+    """
+    subjects = np.asarray(subjects)
+    unique_subjects = np.unique(subjects)
+    subject_label = {}
+    for subject in unique_subjects:
+        rows = np.flatnonzero(subjects == subject)
+        labels = np.unique(y[rows])
+        if len(labels) != 1:
+            raise ValueError(
+                f"subject {subject!r} carries multiple class labels; group-level "
+                "permutation requires one label per subject"
+            )
+        subject_label[subject] = labels[0]
+    permuted_labels = rng.permutation(
+        np.array([subject_label[subject] for subject in unique_subjects])
+    )
+    mapping = dict(zip(unique_subjects, permuted_labels))
+    return np.array([mapping[subject] for subject in subjects])
+
+
+def _score_with_artifact(
+    phenotype: pd.DataFrame, artifact: Mapping[str, Any]
+) -> tuple[pd.DataFrame, np.ndarray]:
+    from scipy.special import expit
+
+    features = [str(feature) for feature in artifact["features"]]
+    missing = sorted(set(features) - set(phenotype.columns))
+    if missing:
+        raise ValueError(f"Phenotype table is missing model features: {missing}")
+    values = phenotype[features].apply(pd.to_numeric, errors="coerce").to_numpy(float)
+    medians = np.asarray(artifact["imputer_medians"], dtype=float)
+    missing_mask = ~np.isfinite(values)
+    if missing_mask.any():
+        values[missing_mask] = np.take(medians, np.where(missing_mask)[1])
+    center = np.asarray(artifact["scaler_center"], dtype=float)
+    scale = np.asarray(artifact["scaler_scale"], dtype=float)
+    safe_scale = np.where(np.isfinite(scale) & (scale != 0), scale, 1.0)
+    transformed = (values - center) / safe_scale
+    coefficient = np.asarray(artifact["coefficients"], dtype=float)
+    logit = transformed @ coefficient + float(artifact["intercept"])
+    probability = expit(logit)
+    direction_norm = float(np.linalg.norm(coefficient))
+    healthy_center = np.asarray(
+        artifact["healthy_centroid_transformed"], dtype=float
+    )
+    displacement = transformed - healthy_center
+    if direction_norm > 0:
+        direction = coefficient / direction_norm
+        projection = displacement @ direction
+        residual = displacement - np.outer(projection, direction)
+        off_axis = np.sqrt(np.mean(residual**2, axis=1))
+    else:
+        projection = np.full(len(phenotype), np.nan)
+        off_axis = np.full(len(phenotype), np.nan)
+    scored = phenotype[
+        [
+            column
+            for column in (
+                "inference_unit_id",
+                "inference_unit_type",
+                "experimental_unit_id",
+                "subject_id",
+                "group",
+                "analysis_label",
+            )
+            if column in phenotype
+        ]
+    ].copy()
+    scored["disease_axis_logit"] = logit
+    scored["disease_probability"] = probability
+    scored["disease_axis_projection"] = projection
+    scored["off_axis_distance"] = off_axis
+    healthy_score = float(artifact["healthy_baseline_probability_median"])
+    disease_score = float(artifact["disease_baseline_probability_median"])
+    denominator = disease_score - healthy_score
+    # The anchors are out-of-fold baseline medians. When the OOF disease
+    # median does not exceed the OOF healthy median the rescue direction is
+    # undefined and the score must be NaN, never sign-flipped.
+    anchors_degenerate = bool(
+        artifact.get("rescue_anchors_degenerate", False)
+    ) or not (
+        np.isfinite(denominator) and denominator > np.finfo(float).eps
+    )
+    scored["phenotypic_rescue_score"] = (
+        np.nan
+        if anchors_degenerate
+        else (disease_score - probability) / denominator
+    )
+    scored["rescue_anchors_degenerate"] = anchors_degenerate
+    return scored, transformed
+
+
+def summarize_intervention_scores(
+    scored: pd.DataFrame,
+    plan: Mapping[str, Any],
+    artifact: Mapping[str, Any],
+    *,
+    off_axis_weight: float = 0.25,
+) -> pd.DataFrame:
+    disease_group = str(plan["disease_group"])
+    healthy_group = str(plan["healthy_group"])
+    baseline_label = str(plan["baseline_label"])
+    healthy_baseline = scored.loc[
+        (scored["group"].astype(str) == healthy_group)
+        & (scored["analysis_label"].astype(str) == baseline_label)
+    ]
+    healthy_q95 = float(healthy_baseline["off_axis_distance"].quantile(0.95))
+    rows = []
+    for intervention in _intervention_specs(plan):
+        label = str(intervention["label"])
+        disease = scored.loc[
+            (scored["group"].astype(str) == disease_group)
+            & (scored["analysis_label"].astype(str) == label)
+        ]
+        healthy = scored.loc[
+            (scored["group"].astype(str) == healthy_group)
+            & (scored["analysis_label"].astype(str) == label)
+        ]
+        median_rescue = (
+            float(disease["phenotypic_rescue_score"].median())
+            if len(disease)
+            else np.nan
+        )
+        median_off_axis = (
+            float(disease["off_axis_distance"].median()) if len(disease) else np.nan
+        )
+        off_axis_excess = (
+            max(0.0, median_off_axis - healthy_q95)
+            / (healthy_q95 + np.finfo(float).eps)
+            if np.isfinite(median_off_axis) and np.isfinite(healthy_q95)
+            else np.nan
+        )
+        exploratory_rank = (
+            float(np.clip(median_rescue, -1.0, 1.0))
+            - off_axis_weight * off_axis_excess
+            if np.isfinite(median_rescue) and np.isfinite(off_axis_excess)
+            else np.nan
+        )
+        rows.append(
+            {
+                "intervention_label": label,
+                "intervention_name": str(intervention["name"]),
+                "reference_signature": bool(
+                    intervention.get("reference_signature", False)
+                ),
+                "n_disease_inference_units": len(disease),
+                "n_healthy_inference_units": len(healthy),
+                "median_disease_probability": (
+                    float(disease["disease_probability"].median())
+                    if len(disease)
+                    else np.nan
+                ),
+                "median_phenotypic_rescue_score": median_rescue,
+                "median_off_axis_distance": median_off_axis,
+                "healthy_baseline_off_axis_q95": healthy_q95,
+                "healthy_baseline_off_axis_reference": "in_sample_final_refit",
+                "off_axis_excess": off_axis_excess,
+                "exploratory_rescue_minus_off_axis_score": exploratory_rank,
+                "toxicity_or_viability_assessed": False,
+                "screening_status": (
+                    "efficacy_profile_only_requires_orthogonal_safety_assay"
+                ),
+                "model_training_scope": artifact["validation_scope"],
+            }
+        )
+    return pd.DataFrame(rows).sort_values(
+        "exploratory_rescue_minus_off_axis_score", ascending=False
+    )
+
+
+def fit_disease_signature(
+    phenotype: pd.DataFrame,
+    feature_catalog: pd.DataFrame,
+    plan: Mapping[str, Any],
+    config: Mapping[str, Any] | None = None,
+) -> DiseaseSignatureResult:
+    """Fit a leakage-resistant baseline disease axis and score interventions."""
+    from sklearn.metrics import (
+        accuracy_score,
+        balanced_accuracy_score,
+        brier_score_loss,
+        roc_auc_score,
+    )
+    from sklearn.model_selection import StratifiedGroupKFold
+
+    config = dict(config or {})
+    healthy_group = str(plan["healthy_group"])
+    disease_group = str(plan["disease_group"])
+    baseline_label = str(plan["baseline_label"])
+    baseline = phenotype.loc[
+        (phenotype["analysis_label"].astype(str) == baseline_label)
+        & phenotype["group"].astype(str).isin([healthy_group, disease_group])
+    ].copy()
+    if baseline.duplicated("inference_unit_id").any():
+        raise ValueError("Baseline phenotype has duplicate inference_unit_id rows")
+    y = (baseline["group"].astype(str) == disease_group).astype(int).to_numpy()
+    subjects = baseline["subject_id"].astype(str).to_numpy()
+    class_counts = pd.Series(y).value_counts()
+    minimum_n = int(config.get("minimum_training_units_per_group", 6))
+    if set(class_counts.index) != {0, 1} or int(class_counts.min()) < minimum_n:
+        raise ValueError(
+            "Disease-axis training requires both healthy and disease baseline "
+            f"groups with at least {minimum_n} inference units each; observed "
+            f"{class_counts.to_dict()}"
+        )
+    candidates = _candidate_model_features(feature_catalog, plan)
+    features = _filter_eligible_features(candidates, baseline, config)
+    if not features:
+        raise ValueError(
+            "No eligible phenotype features remain for disease-axis modeling"
+        )
+    # The candidate matrix carries every provenance-approved column so each
+    # outer fold can re-derive its own eligible feature list from its TRAIN
+    # rows alone; the full-data `features` list is used only for the final
+    # frozen model, where seeing all baseline rows is legitimate.
+    available_candidates = [
+        feature for feature in candidates if feature in baseline.columns
+    ]
+    x_candidates = baseline[available_candidates].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    x = x_candidates[features]
+    random_seed = int(config.get("random_seed", 0))
+    class_group_counts = [
+        len(np.unique(subjects[y == label])) for label in (0, 1)
+    ]
+    outer_splits = min(
+        int(config.get("outer_cv_folds", 5)),
+        min(class_group_counts),
+    )
+    if outer_splits < 2:
+        raise ValueError("At least two subject groups per class are required for CV")
+    splitter = StratifiedGroupKFold(
+        n_splits=outer_splits, shuffle=True, random_state=random_seed
+    )
+    probability = np.full(len(baseline), np.nan)
+    fold_number = np.full(len(baseline), -1, dtype=int)
+    outer_coefficients: list[np.ndarray] = []
+    outer_fold_features: list[list[str]] = []
+    feature_positions = {feature: index for index, feature in enumerate(features)}
+    splits = list(splitter.split(x, y, subjects))
+    for fold, (train, test) in enumerate(splits):
+        # Re-derive feature eligibility from the outer-TRAIN rows only, so
+        # the held-out animals never influence which columns the fold sees.
+        fold_features = _filter_eligible_features(
+            candidates, baseline.iloc[train], config
+        )
+        if not fold_features:
+            raise ValueError(
+                "No eligible phenotype features remain on the training rows "
+                f"of outer fold {fold}"
+            )
+        x_fold = x_candidates[fold_features]
+        c_value, l1_ratio = _best_parameters(
+            x_fold.iloc[train],
+            y[train],
+            subjects[train],
+            config=config,
+            random_seed=random_seed + fold,
+        )
+        model = _make_model_pipeline(
+            random_seed=random_seed + fold,
+            c_value=c_value,
+            l1_ratio=l1_ratio,
+        )
+        model.fit(x_fold.iloc[train], y[train])
+        probability[test] = model.predict_proba(x_fold.iloc[test])[:, 1]
+        fold_number[test] = fold
+        outer_fold_features.append(list(fold_features))
+        fold_coefficients = model.named_steps["classifier"].coef_[0].astype(float)
+        # Align the fold's coefficients onto the final feature list; a feature
+        # the fold's own eligibility filter excluded contributes a zero.
+        aligned = np.zeros(len(features), dtype=float)
+        for name, value in zip(fold_features, fold_coefficients):
+            position = feature_positions.get(name)
+            if position is not None:
+                aligned[position] = value
+        outer_coefficients.append(aligned)
+    predictions = baseline[
+        [
+            "inference_unit_id",
+            "subject_id",
+            "group",
+            "analysis_label",
+        ]
+    ].copy()
+    predictions["truth_disease"] = y
+    predictions["outer_fold"] = fold_number
+    predictions["oof_disease_probability"] = probability
+    predictions["oof_predicted_group"] = np.where(
+        probability >= 0.5, disease_group, healthy_group
+    )
+    auc = float(roc_auc_score(y, probability))
+    auc_low, auc_high = _auc_bootstrap(
+        y,
+        probability,
+        repeats=int(config.get("auc_bootstrap_repeats", 1000)),
+        random_seed=random_seed,
+        groups=subjects,
+    )
+
+    final_c, final_l1_ratio = _best_parameters(
+        x,
+        y,
+        subjects,
+        config=config,
+        random_seed=random_seed,
+    )
+    final_model = _make_model_pipeline(
+        random_seed=random_seed,
+        c_value=final_c,
+        l1_ratio=final_l1_ratio,
+    )
+    final_model.fit(x, y)
+    imputer = final_model.named_steps["imputer"]
+    scaler = final_model.named_steps["scaler"]
+    classifier = final_model.named_steps["classifier"]
+    transformed_baseline = scaler.transform(imputer.transform(x))
+    healthy_centroid = np.median(transformed_baseline[y == 0], axis=0)
+    full_probability = final_model.predict_proba(x)[:, 1]
+    # Rescue-score anchors come from the OUT-OF-FOLD probabilities: they are
+    # the honest estimate of where baseline rows fall for a model that has
+    # not seen them. In-sample anchors from the refit final model are overfit
+    # (often pushed toward 0/1) and would compress the rescue score; they are
+    # kept only as *_insample audit fields.
+    oof_healthy_median = float(np.median(probability[y == 0]))
+    oof_disease_median = float(np.median(probability[y == 1]))
+    anchor_separation = oof_disease_median - oof_healthy_median
+    rescue_anchors_degenerate = bool(
+        not np.isfinite(anchor_separation)
+        or anchor_separation <= np.finfo(float).eps
+    )
+    artifact: dict[str, Any] = {
+        "schema_version": 1,
+        "model_type": "elastic_net_logistic_regression",
+        "validation_scope": "nested_subject_grouped_internal_cross_validation",
+        "external_validation_required": True,
+        "healthy_group": healthy_group,
+        "disease_group": disease_group,
+        "baseline_label": baseline_label,
+        "features": features,
+        "feature_provenance": (
+            feature_catalog.loc[
+                feature_catalog["feature"].isin(features),
+                [
+                    column
+                    for column in [
+                        "feature",
+                        "source",
+                        "role",
+                        "phase_scope",
+                        "recommended_for_model",
+                    ]
+                    if column in feature_catalog
+                ],
+            ]
+            .drop_duplicates("feature")
+            .set_index("feature")
+            .reindex(features)
+            .reset_index()
+            .where(pd.notna, None)
+            .to_dict(orient="records")
+        ),
+        "post_treatment_response_features_forbidden": True,
+        "imputer_medians": imputer.statistics_.astype(float).tolist(),
+        "scaler_center": scaler.center_.astype(float).tolist(),
+        "scaler_scale": scaler.scale_.astype(float).tolist(),
+        "coefficients": classifier.coef_[0].astype(float).tolist(),
+        "intercept": float(classifier.intercept_[0]),
+        "healthy_centroid_transformed": healthy_centroid.astype(float).tolist(),
+        "healthy_baseline_probability_median": oof_healthy_median,
+        "disease_baseline_probability_median": oof_disease_median,
+        "baseline_probability_median_source": "out_of_fold_cross_validation",
+        "healthy_baseline_probability_median_insample": float(
+            np.median(full_probability[y == 0])
+        ),
+        "disease_baseline_probability_median_insample": float(
+            np.median(full_probability[y == 1])
+        ),
+        "rescue_anchors_degenerate": rescue_anchors_degenerate,
+        "final_c": final_c,
+        "final_l1_ratio": final_l1_ratio,
+        "outer_cv_folds": outer_splits,
+        "outer_fold_features": outer_fold_features,
+        "cv_feature_eligibility_filter": "outer_train_fold_only",
+        "final_model_feature_eligibility_filter": "full_baseline_data",
+        "random_seed": random_seed,
+        "permutation_null_replays_nested_tuning": True,
+    }
+
+    coefficient_array = np.vstack(outer_coefficients)
+    final_coefficients = classifier.coef_[0].astype(float)
+    coefficient_rows = []
+    for index, feature in enumerate(features):
+        outer_values = coefficient_array[:, index]
+        nonzero = ~np.isclose(outer_values, 0.0)
+        final_sign = np.sign(final_coefficients[index])
+        coefficient_rows.append(
+            {
+                "feature": feature,
+                "final_coefficient": float(final_coefficients[index]),
+                "absolute_final_coefficient": float(
+                    abs(final_coefficients[index])
+                ),
+                "outer_fold_nonzero_fraction": float(np.mean(nonzero)),
+                "outer_fold_sign_agreement_with_final": (
+                    float(np.mean(np.sign(outer_values[nonzero]) == final_sign))
+                    if np.any(nonzero) and final_sign != 0
+                    else np.nan
+                ),
+                "stable_nonzero_feature": bool(
+                    np.mean(nonzero)
+                    >= float(config.get("minimum_outer_nonzero_fraction", 0.60))
+                    and (
+                        final_sign == 0
+                        or np.mean(np.sign(outer_values[nonzero]) == final_sign)
+                        >= float(config.get("minimum_sign_agreement", 0.80))
+                    )
+                ),
+            }
+        )
+    coefficients = pd.DataFrame(coefficient_rows).sort_values(
+        "absolute_final_coefficient", ascending=False
+    )
+
+    permutation_repeats = int(config.get("permutation_repeats", 100))
+    permutation_auc = []
+    rng = np.random.default_rng(random_seed)
+    for repeat in range(permutation_repeats):
+        shuffled = _permute_labels_by_subject(y, subjects, rng)
+        shuffled_probability = np.full(len(y), np.nan)
+        permutation_splitter = StratifiedGroupKFold(
+            n_splits=outer_splits,
+            shuffle=True,
+            random_state=random_seed + repeat + 1,
+        )
+        permutation_splits = permutation_splitter.split(
+            x, shuffled, subjects
+        )
+        for fold, (train, test) in enumerate(permutation_splits):
+            # Replay the SAME nested CV as the observed statistic: re-derive
+            # train-only feature eligibility and tune the hyperparameters
+            # inside each outer training fold on the permuted labels. Reusing
+            # the final hyperparameters chosen on the real labels would make
+            # the null anti-conservative.
+            fold_features = _filter_eligible_features(
+                candidates, baseline.iloc[train], config
+            )
+            if not fold_features:
+                raise ValueError(
+                    "No eligible phenotype features remain on the training "
+                    f"rows of permutation outer fold {fold}"
+                )
+            x_fold = x_candidates[fold_features]
+            fold_seed = random_seed + repeat + fold + 1
+            c_value, l1_ratio = _best_parameters(
+                x_fold.iloc[train],
+                shuffled[train],
+                subjects[train],
+                config=config,
+                random_seed=fold_seed,
+            )
+            model = _make_model_pipeline(
+                random_seed=fold_seed,
+                c_value=c_value,
+                l1_ratio=l1_ratio,
+            )
+            model.fit(x_fold.iloc[train], shuffled[train])
+            shuffled_probability[test] = model.predict_proba(x_fold.iloc[test])[:, 1]
+        permutation_auc.append(
+            float(roc_auc_score(shuffled, shuffled_probability))
+        )
+    permutation_p = (
+        (1 + int(np.sum(np.asarray(permutation_auc) >= auc)))
+        / (1 + permutation_repeats)
+        if permutation_repeats
+        else np.nan
+    )
+    predicted = (probability >= 0.5).astype(int)
+    performance = pd.DataFrame(
+        [
+            {
+                "validation_scope": artifact["validation_scope"],
+                "n_inference_units": len(y),
+                "n_healthy": int(np.sum(y == 0)),
+                "n_disease": int(np.sum(y == 1)),
+                "n_features": len(features),
+                "cv_feature_eligibility_filter": "outer_train_fold_only",
+                "roc_auc": auc,
+                "roc_auc_ci_low": auc_low,
+                "roc_auc_ci_high": auc_high,
+                "accuracy": float(accuracy_score(y, predicted)),
+                "balanced_accuracy": float(
+                    balanced_accuracy_score(y, predicted)
+                ),
+                "brier_score": float(brier_score_loss(y, probability)),
+                "permutation_repeats": permutation_repeats,
+                "permutation_p": permutation_p,
+                "permutation_null_replays_nested_tuning": True,
+                "external_validation_required": True,
+            }
+        ]
+    )
+    scored, _ = _score_with_artifact(phenotype, artifact)
+    intervention_scores = summarize_intervention_scores(
+        scored,
+        plan,
+        artifact,
+        off_axis_weight=float(config.get("off_axis_weight", 0.25)),
+    )
+    return DiseaseSignatureResult(
+        model_artifact=artifact,
+        cv_predictions=predictions,
+        model_performance=performance,
+        coefficients=coefficients,
+        sample_scores=scored,
+        intervention_scores=intervention_scores,
+    )
+
+
+def score_external_signature(
+    phenotype: pd.DataFrame,
+    model_artifact: Mapping[str, Any],
+    *,
+    intervention_plan: Mapping[str, Any] | None = None,
+    off_axis_weight: float = 0.25,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply a frozen signature to an independent cohort without refitting."""
+    scored, _ = _score_with_artifact(phenotype, model_artifact)
+    if intervention_plan is None:
+        summary = pd.DataFrame()
+    else:
+        summary = summarize_intervention_scores(
+            scored,
+            intervention_plan,
+            model_artifact,
+            off_axis_weight=off_axis_weight,
+        )
+        summary["model_training_scope"] = "frozen_external_application"
+    scored["model_application_scope"] = "frozen_external_application"
+    return scored, summary

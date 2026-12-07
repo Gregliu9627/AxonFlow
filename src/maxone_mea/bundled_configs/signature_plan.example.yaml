@@ -1,0 +1,49 @@
+# Reviewed study-specific plan for reversible electrophysiology signatures.
+#
+# Values must exactly match recordings.csv:group and events.csv:<label_column>.
+# Do not edit these names after inspecting model coefficients or rescue scores;
+# preserve the reviewed plan with the run manifest.
+
+label_column: phase
+
+# "auto" aggregates multiple slices from one animal/donor to subject_id.
+inference_unit: auto
+
+healthy_group: HEALTHY
+disease_group: DEPRESSION
+baseline_label: baseline_VEHICLE
+
+# All intervention labels are projected through a disease model trained only on
+# HEALTHY/DEPRESSION baseline rows. reference_signature marks the positive
+# control used to define the reversible single-feature panel; it does not enter
+# disease-axis training.
+interventions:
+  - label: drug_KETAMINE
+    name: ketamine_acute
+    compound: ketamine
+    timepoint: acute
+    reference_signature: true
+  - label: washout_after_KETAMINE
+    name: ketamine_recovery
+    compound: ketamine
+    timepoint: recovery
+    reference_signature: true
+  - label: drug_CANDIDATE_A
+    name: candidate_a_acute
+    compound: candidate_a
+    timepoint: acute
+    reference_signature: false
+
+# Optional explicit endpoint lists. When omitted, all features marked
+# recommended_for_model in phenotype_feature_catalog are eligible. Keeping the
+# disease-axis list independent of ketamine response prevents circular feature
+# selection during internal validation.
+# features:
+#   - sua_firing_rate_hz_median
+#   - network_median_sttc
+#
+# model_features:
+#   - sua_firing_rate_hz_median
+#   - sua_cv2_median
+#   - network_median_sttc
+#   - network_network_bursts_per_min

@@ -1,0 +1,217 @@
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org).
+
+## 2.0.4
+
+- Rebranded the standalone toolkit and companion AI agent repositories to **AxonFlow** (`axonflow`, providing both `axonflow` and `mea` CLI entry points) and **AxonFlow-Agent** (`axonflow-agent`).
+- Added backward window tiling (`anchor="end"`) and explicit `is_partial_window` tagging to `ExposureClock.build_sliding_windows`, and anchored baseline sliding windows backward from `drug_onset_s` in `AxonFlow-Agent/playbooks/sliding_window_pkpd.py` so non-multiple baseline durations (e.g., 100 s, 105 s with 30 s step) preserve exact full-window alignment (`[-90,-60)`, `[-60,-30)`, `[-30,0)`), isolate leading partial remainders with unique span-encoded `bin_rank` labels, and never suffer rounding collisions.
+- Hardened `detrend_rundown(..., method="vehicle_cohort_curve")` in `downstream/baseline.py` to verify actual relative window bounds (`epoch_rel_start_s`, `epoch_rel_stop_s`) / duration against the Vehicle reference curve, marking mismatched spans as `unmatched_window_span_mismatch` with `NaN`.
+- Added `DUPLICATE_STAGE_WINDOW_BIN` detection to `AxonFlow-Agent/scripts/validate_custom_analysis.py` so duplicate stage-aligned window bins (`bin_rank` or `(pkpd_epoch, epoch_bin_index)`) within the same recording and entity fail exit validation immediately.
+
+## 2.0.3
+
+- Fixed Vehicle cohort rundown alignment in `downstream/baseline.py` (`detrend_rundown(..., method="vehicle_cohort_curve")`) and `maxone-mea-skill/playbooks/sliding_window_pkpd.py` so Vehicle matching enforces stage-aware coordinates (`pkpd_epoch` + phase-anchored `epoch_bin_index`, with baseline anchored backward to `drug_onset_s` and drug/washout anchored forward to each epoch's declared start), preventing cross-stage pairing across unequal baseline lengths, unequal drug durations, or artifact gaps, and reporting explicit `vehicle_match_status` (`matched` vs `unmatched_no_vehicle_window_in_stage`).
+- Fixed `cli_human/reports.py` (`build_methods_draft`, `generate_summary_report_html`, `_recipe_binding_status`) to run full `load_canonical_bundle(verify_hashes=True)` verification against every locked metadata file and required recording artifact; if any locked file is modified without re-freezing, reports display `BUNDLE INTEGRITY FAILED`, withdraw dependent statistical tables/figures, and retract `hash-verified` Methods statements.
+- Made `recipes/standard_recipes.py` (`run_standard_recipe`) build the complete new recipe directory (including `recipe_summary.json` and `run_manifest.json`) inside a sibling staging folder and commit via atomic directory swap with automatic rollback on failure, ensuring pre-commit or mid-commit I/O errors never destroy previously valid results.
+
+## 2.0.2
+
+- Fixed 0-row `bad_intervals.parquet` schema in `artifacts.py` (`merge_intervals` / `build_bad_intervals`) so clean recordings with zero detected artifacts still materialize canonical columns (`bad_interval_id`, `recording_id`, `channel_id`, `start_s`, `stop_s`, `duration_s`, `reason`, `source`) and pass `freeze_canonical_bundle`.
+- Enforced full-recording artifact scan gating in both `freeze_canonical_bundle` and `mea upstream` (`full_recording_scanned is True` and `scan_duration_s` covers `recording_duration_s` and `max(events.stop_s)`), blocking partial scans (`--max-duration-s`) from being locked or skipped as full-length masks.
+- Hardened `freeze_canonical_bundle` and `unit-features` so archived bundles without live `sorting/` still verify per-unit spike counts against `features/run_manifest.json` (`output_fingerprints` / `unit_spike_counts`) or curated `quality_metrics.num_spikes`, blocking missing/truncated spike files from being turned into 0 Hz silent units while keeping verified 0-spike units intact.
+- Unified baseline phase semantics in `cohort-compare` before group discovery so groups with distinct baseline phase labels (e.g. `baseline_Sham` vs `baseline_SNI`) are never dropped, and raised explicit `ValueError` on nonexistent `treatment_arm`, `healthy_group`, or `disease_group` arguments.
+- Cleared stale recipe outputs before re-running `run_standard_recipe`, and bound `methods_draft.md` and `summary_report.html` to the current `bundle_lock.json` SHA-256 so stale pre-refreeze recipes are excluded from past-tense Methods claims and replaced with explicit warnings.
+- Fixed `KeyError: 'firing_rate_hz_baseline'` in `BaselineAnchor.normalize_features` and `detrend_rundown(..., method="vehicle_cohort_curve")` when normalizing tables that already carry baseline columns.
+- Tightened `maxone-mea-skill/scripts/validate_custom_analysis.py` to check per-subject `(inference_unit_id, analysis_label)` completeness (`MISSING_SUBJECT_STAGE_PAIRS`), catching single-subject/single-stage row deletions.
+- Resolved bare bundled config names (`--config maxwell_pharmacology.yaml`) inside `bundled_workflows/run_mea_pipeline.py` and `mea precheck`/`mea upstream` before hashing or spawning child stages.
+- Enabled `mea upstream` and `provenance.stale_manifest_config` to reuse compatible `prepared_ap` binaries across sorters (e.g. switching from failed `kilosort4` to `--sorter mountainsort5`) or safely rebuild incompatible/stale `prepared_ap` and aborted incomplete `sorting/` directories without touching other sorters' `spikes/*` results.
+- Fixed relative `extends:` resolution precedence in `config.py` (`resolve_config_path`) so a declaring config's own directory always takes precedence over the caller's current working directory.
+
+## 2.0.1
+
+- Fixed `SpikeInterface 0.103.0` preprocessor base imports (`spikeinterface.preprocessing.basepreprocessor`) and promoted `TaperedBlankingRecording`, `StimulusBlankingRecording`, and `CustomLfpReferenceRecording` to top-level multiprocessing-serializable classes (`to_dict()` / parallel `write_binary_recording`).
+- Preserved stimulus `--pulses` across `precheck` and `upstream`, cleaned stale `pulses.csv` / `stim_pulses.parquet` when protocols clear pulses to zero, and wired `--events` + event fingerprints into `postprocess` so depolarizing-challenge unit curation protection activates from project drivers.
+- Packaged YAML configs (`bundled_configs/`), workflow drivers (`bundled_workflows/`), and cache cleanup inside the `maxone_mea` wheel, and wired `--sorter` overrides across `prepare`, `sort-prepared`, `upstream`, `status`, and `resume`.
+- Hardened `freeze_canonical_bundle` and `mea resume` to require `bad_intervals.parquet` + `artifact_scan_summary.json` on every recording and re-extract/reject stale `sorted_unit_spikes.parquet` after manual waveform re-curation.
+- Fixed `SubjectInferenceEngine` zero-exposure `active_entity_fraction` (`NaN` instead of `0.0`), fold-local `RobustScaler` fitting during baseline disease-axis cross-validation, multi-arm group-scoped Vehicle DiD in `cohort-compare`, and evidence-gated `methods_draft.md` generation.
+
+## 2.0.0
+
+- Split into standalone human-focused toolkit (`maxone-mea-flow`) and companion AI skill repository (`maxone-mea-skill`).
+- Phase 1 P0 upstream scientific hardening: closed-loop two-stage channel QC demotion for chronic local saturation, flat-top clipping detection, cosine-tapered blanking masks, full-duration drift and Z-axis coupling audit (`drift_audit`), pre-filter stimulus pulse interpolation blanking (`stim_blanking`) with depolarizing-challenge curation guards, and off-tissue / local-annulus LFP referencing.
+
+## 1.1.1
+
+- Detailed SUA and summary-figure rates use the union of bad intervals within each recording. Exploratory CCGs count spike pairs within continuous clean segments. The artifact summary reports shared mask time and the additional time lost to channel-local masks.
+- Waveform PCA uses eligible units. Waveform models and held-out recordings use bounded training-cohort scaling. The leave-one-recording-out table uses training-only PCA and the main model’s duplicate, confidence and continuum rules.
+- The driver passes reviewed unit rosters and quality tiers to both baseline clustering stages, accepts paired SUA contrasts, and includes eligible LFP band power and descriptive hierarchical taxonomy features in signatures.
+- Detailed SUA and summary figures record their inputs and verify the shared waveform model before use. The detailed stage consumes the current activity-pattern configuration. Existing 1.1.0 group models need to be regenerated to acquire output fingerprints.
+
+For a fresh waveform analysis, rerun postprocess using the existing sorting in a separate derivatives tree, then apply review to the resulting metrics before regenerating the group model and dependent analyses. Earlier audits dated 2026-12-03 describe version 1.0.1 at commit 0c1224d.
+
+## 1.1.0
+
+- The student workflow validates both metadata tables, preserves identifiers such as `001`, binds partial runs to the current event table and recording, and requires complete browser decisions. Protocol generation accepts multiple YAMLs and protects existing metadata.
+- Comparisons are opt-in. Both sorter entry points route job settings to the installed wrapper. The sorting environment includes six and hdbscan.
+- Rail detection and time-local RMS review cover every QC-passing electrode. Per-channel MUA and LFP power use shared plus channel-local masks. Joint estimates and sorting use common clean time. The channel QC table reports background MAD relative to peers and physical electrode IDs.
+- MUA reports QC namespace coverage, exported detections and entries counted in rates. SUA presence uses full bins and counts only spikes in observable time. The Maxwell reader checks frame length and agreement between H5 branches.
+
+Use a new derivatives root to reanalyze an older project, starting at QC. Reapply human review to the new sorting.
+
+## 1.0.1
+
+Fixes from an external review of 1.0.0. Three of them could let a result
+disagree with the current inputs or with the reviewer's decisions.
+
+- **The detailed-SUA and summary stages use the run's events table.** The
+  driver now passes `--events` to `sua-detailed` / `summary-figures`, and the
+  workflow scripts require it instead of reading
+  `derivatives/metadata/events.csv`, where a stale copy would have moved every
+  phase boundary. They also refuse a table other than the one `unit-features`
+  was computed with, and record the table and its fingerprint in their
+  manifests. `run_detailed_analysis.py` takes `--events` too.
+- **A changed review makes the shared waveform model stale.** The
+  `cluster-waveforms-group` manifest now fingerprints everything the model was
+  fitted from: the waveform tables, the pooled template tables, the decisions
+  CSV and both quality tables. Previously only the waveform tables were
+  recorded, so a rerun of `unit-features` and the taxonomy after a changed
+  review reused the old model unnoticed.
+- **The decisions CSV itself is verified.** `cluster-waveforms-group` checks
+  that the CSV excludes exactly the units the applied (hash-bound) curated
+  tables exclude; a CSV from another attempt or an edited copy is refused.
+  Before, only the curated table beside the waveform table was checked and any
+  CSV was then applied.
+- **A changed configuration makes upstream results stale.** Manifests carry a
+  per-section fingerprint of the configuration that determines each stage's
+  output (`provenance.STAGE_CONFIG_SECTIONS`), and the driver compares it with
+  the current configuration for every unselected upstream stage. A manifest
+  without that fingerprint — including every manifest written by 1.0.0 — is
+  reported as unverifiable: rerun the stage, or pass `--allow-stale-upstream`
+  once.
+- **Recordings with nothing to review complete the workflow.**
+  `export-waveform-review` records every exported recording, including those
+  without a reviewable unit, in `waveform_review_recordings.csv`, and writes an
+  empty page instead of failing when no recording has one.
+  `apply-waveform-curation` binds such recordings through that table and
+  accepts no decisions file when the page lists no unit.
+
+### Removed
+
+- `scripts/migrate_output_layout.py`. An earlier-layout derivatives root is
+  still refused; rerun into a new, empty output root instead of migrating.
+- Names kept only for older inputs: the `MAXONE_NATIVE_THREADS` environment
+  variable (use `MEA_NATIVE_THREADS`), the `condition_end_minute` value of
+  `events.filename_semantics` (use `initial_condition_transition_minutes`), the
+  `--h5` spelling of `--recording`, and the `minimum_coincidence_fraction`
+  column of the duplicate-pair table (the two directional fractions and
+  `coincidence_fraction_smaller_train` carry the same information).
+
+## 1.0.0
+
+First versioned release. Everything before it was unversioned.
+
+### One output layout (breaking)
+
+- A single `derivatives/` tree resolved exclusively through
+  `maxone_mea/paths.py`:
+  `recordings/<recording_id>/{qc,artifacts,vendor_mua,lfp,prepared_ap}`,
+  `recordings/<recording_id>/spikes/<sorter>/{sorting,sua,features,network,array_waveform_map,sua_detailed,summary_figures}`,
+  `recordings/<recording_id>/sorter_comparison` and
+  `group/<sorter>/{waveform_review,waveform_clustering,baseline_activity_clustering,hierarchical_taxonomy,cluster_downstream,phenotype_signatures}`.
+- The sorter is a directory level. The primary sorter and each comparison
+  sorter write the same `spikes/<sorter>/sorting` shape, so changing the
+  primary sorter cannot overwrite another sorter's units or analyses. The
+  `sorting_comparisons/` vs `sorting_comparison/` pair is gone.
+- Recordings live under `recordings/`, so a recording id can no longer collide
+  with `metadata/`, `figures/` or a group directory.
+- Every stage writes one `run_manifest.json`; the 24 stage-specific manifest
+  names are gone. Figures of the summary and array-map stages moved out of the
+  three former `figures` locations into their own stage directories.
+- A derivatives root written by the earlier flat layout is refused by the
+  driver, the review commands and the workflow scripts.
+
+### Manual-review gate enforced where the table is consumed
+
+- The choice between the automatic and the manually curated quality table is
+  made by `waveform_review.resolve_quality_metrics` inside `unit-features` and
+  `array-waveform-map` when they run. Previously the driver verified the
+  curation while building its commands; with `sort-prepared`, `postprocess`
+  and `unit-features` in one invocation the check passed, postprocess then
+  regenerated the automatic table, and `unit-features` consumed a curated
+  table whose unit ids named different neurons.
+- `cluster-waveforms-group --manual-decisions` now requires a fresh curated
+  table beside every waveform table (`require_bound_manual_decisions`);
+  `--allow-unbound-manual-decisions` overrides and is recorded.
+- `export-waveform-review` / `apply-waveform-curation` take `--derivatives`,
+  `--recording-id` and `--sorter` instead of `--recording-root`.
+
+### Manual SUA review is mandatory
+
+- `export-waveform-review` is a default stage. The driver runs everything up
+  to `postprocess`, renders the review page, and stops with exit code 3 and
+  `awaiting_manual_review` in `run_provenance.json` until every recording has
+  an applied review bound to its current postprocessing run. It prints the
+  pending recordings, the `apply-waveform-curation` command and the stage list
+  to continue with.
+- `unit-features`, `array-waveform-map`, `cluster-waveforms-group`, the
+  detailed-SUA scripts and `plot_summary.py` refuse to run without that review.
+  Review semantics are unchanged: a unit starts retained and a click excludes
+  it.
+- A completed review cannot be discarded by accident: selecting
+  `sort-prepared` or `postprocess` while one exists is refused unless
+  `--discard-manual-review` is passed.
+- `--ignore-manual-curation` / `MEA_IGNORE_MANUAL_CURATION` bypass the review
+  deliberately and are recorded in the manifests.
+
+### Phase-resolved LFP coupling (new opt-in stages)
+
+Both run the LFP eligibility gate first and compute nothing on a 300 Hz-HPF
+recording. Module `maxone_mea/lfp_coupling.py`; configuration blocks `lfp_pac`
+and `spike_field`.
+
+- `lfp-pac` → `recordings/<id>/lfp_pac/`: Tort modulation index per event,
+  channel and (phase band, amplitude band), the 18-bin amplitude-by-phase
+  profile, amplitude-weighted preferred phase with a second-harmonic
+  bimodality flag, and a circular-shift surrogate null (z, p).
+- `spike-field` → `recordings/<id>/spikes/<sorter>/spike_field/`: pairwise
+  phase consistency, mean resultant length, preferred phase, Rayleigh screen,
+  phase histograms, a circular-shift surrogate null, and PPC re-estimated at
+  equal spike counts across conditions, for manually reviewed units. Each
+  unit's field phase is read from the nearest channel away from its own
+  electrode, because a spike leaks into the low-pass signal of the electrode
+  that recorded it.
+- Estimates pool the bad-interval-free windows of each event, never bridge a
+  masked gap, and trim both ends of every filtered window.
+
+### Upstream freshness
+
+- Run manifests record a content fingerprint of every input.
+- Before executing, the driver verifies every unselected stage a selected
+  stage reads, recursively: a changed input, a missing manifest, a curation
+  applied after `unit-features`, or an unselected stage sitting between two
+  selected ones stops the run. A dry run prints the same findings as
+  `# STALE UPSTREAM` lines. `--allow-stale-upstream` overrides and is recorded.
+
+### Detailed SUA workflow joins the driver
+
+- `analyze_sua_detailed.py`, `plot_sua_detailed.py`, `plot_summary.py`, the
+  functional-coupling scripts and `split_maxone_slices.py` take
+  `--derivatives --recording-id [--sorter]`; the `MEA_PROJECT_ROOT`,
+  `MEA_DERIV_DIR` and `MEA_RECORDING_NAME` environment variables are no longer
+  read.
+- New opt-in driver stages `sua-detailed` and `summary-figures` run them for
+  every recording after the cross-recording stages.
+  `scripts/run_detailed_analysis.py` remains as a single-recording shortcut
+  with the same arguments.
+
+### Provenance and release
+
+- `VERSION`, `CHANGELOG.md`, `README.md`, `.gitignore`; `--version` on the
+  driver and the CLI; `pipeline_version` in every manifest.
+- `git_commit` is read from the pipeline's own checkout. It used to be read
+  from the current working directory, which recorded the data project's commit
+  (or nothing) as the code version.
+- `derivatives/run_provenance.json` keeps one entry per executed driver run:
+  arguments, stages, sorter, recordings, configuration hash, overrides and
+  outcome.

@@ -1,0 +1,84 @@
+extends: default.yaml
+
+input:
+  reader: maxwell
+
+events:
+  filename_semantics: initial_condition_transition_minutes
+  confirm_status: confirmed
+  experimental_unit: slice
+  one_recording_per_animal: true
+  # Placeholder condition vocabulary — replace with your study's real perfusion
+  # medium / drug tokens (as they appear in the recording filenames). Any token
+  # listed in condition_concentrations_nM is treated as a drug phase; the first
+  # condition becomes the baseline and a later return to it becomes the washout.
+  condition_concentrations_nM:
+    DRUG: 1000.0
+  condition_aliases:
+    VEH: VEHICLE
+    VEHICLE: VEHICLE
+    DRUG: DRUG
+  prefer_matching_png_name: true
+  duration_tolerance_s: 90.0
+  transition_exclude_before_s: 10.0
+  transition_exclude_after_s: 60.0
+
+qc:
+  adc_min_count: 0
+  adc_max_count: 1023
+
+artifact_scan:
+  adc_min_count: 0
+  adc_max_count: 1023
+
+preprocessing:
+  # MaxOne acquisition already used a 300 Hz hardware high-pass.
+  freq_min_hz: 300.0
+  freq_max_hz: 6000.0
+
+# LFP inherits default.yaml. With a 300 Hz hardware HPF the eligibility gate
+# refuses standard LFP; recordings acquired with the ~1 Hz LFP setting pass the
+# same gate automatically. Do not lower max_hardware_hpf_hz to force it.
+lfp:
+  max_hardware_hpf_hz: 5.0
+  enforce_eligibility: true
+
+sorting:
+  sorter_params:
+    kilosort4:
+      # Fixed ex-vivo tissue does not require probe-motion correction.
+      do_correction: false
+
+postprocessing:
+  duplicate_detection:
+    # MaxOne's electrode pitch is 17.5 um, so a 50 um neighbour radius spans
+    # roughly the 3-electrode neighbourhood over which one neuron's template
+    # can be split into two sorted units. Widening it does not find more real
+    # duplicates; it only invites distinct neurons to be screened against each
+    # other. Inherited value restated here because the pitch is what justifies
+    # it, and the pitch is a property of THIS platform.
+    duplicate_neighbor_radius_um: 50.0
+
+waveform_clustering:
+  # Duplicate candidates are excluded from the waveform FIT (see default.yaml
+  # for why a duplicate pair is self-confirming). They keep their quality tiers
+  # and are still assigned by the fitted model: in a pharmacology design the
+  # cohort must not shrink between conditions.
+  exclude_duplicate_candidates: true
+
+# Inherited from default.yaml; restated because the depth gate means something
+# specific in THIS design. With events.experimental_unit = slice and
+# one_recording_per_animal = true, one slice is one animal is one independent
+# subject, so min_stratum_subjects = 3 literally means "the split survives
+# dropping any one animal, and there is more than one animal left when it
+# does". Raising it above the per-condition slice count would make every
+# stratum unsplittable; lowering it to 2 would let one slice's idiosyncrasy
+# define a cell class.
+hierarchical_taxonomy:
+  min_stratum_units: 24
+  min_stratum_subjects: 3
+
+network:
+  # Calibrate the burst threshold on your baseline phase by name, e.g.
+  # [baseline_VEHICLE]. Empty calibrates on all reviewed events.
+  burst_reference_phases: []

@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+from .contracts import read_table, validate_analysis_contracts
+
+
+def _concat_tables(paths: Iterable[str | Path] | None) -> pd.DataFrame:
+    selected = list(paths or [])
+    return pd.concat([read_table(path) for path in selected], ignore_index=True) if selected else pd.DataFrame()
+
+
+def _bh_adjust(p_values: pd.Series) -> pd.Series:
+    result = pd.Series(np.nan, index=p_values.index, dtype=float)
+    finite = p_values.dropna().sort_values()
+    if finite.empty:
+        return result
+    ranks = np.arange(1, len(finite) + 1)
+    adjusted = np.minimum.accumulate((finite.to_numpy() * len(finite) / ranks)[::-1])[::-1]
+    result.loc[finite.index] = np.clip(adjusted, 0.0, 1.0)
+    return result
+
+
+def require_complete_event_grid(
+    table: pd.DataFrame,
+    events: pd.DataFrame | None,
+    *,
+    entity_column: str,
+    table_name: str,
+) -> None:
+    """Require one row per event for every entity of each recording.
+
+    "Active units only" exports drop zero-firing rows and silently bias rate
+    means and active fractions, so the full entity x event grid must be
+    explicit. When ``events`` is None the expected event count falls back to
+    the distinct event ids observed in ``table`` itself (a self-consistency
+    check that still rejects ragged grids).
+    """
+    for recording_id, recording_rows in table.groupby("recording_id", observed=True):
+        if events is not None:
+            n_events = int(
+                events.loc[events["recording_id"] == recording_id, "event_id"].nunique()
+            )
+        else:
+            n_events = int(recording_rows["event_id"].nunique())
+        n_entities = int(recording_rows[entity_column].nunique())
+        if len(recording_rows) != n_events * n_entities:
+            raise ValueError(
+                f"{table_name} {entity_column}/event grid is incomplete for "
+                f"{recording_id}: expected {n_entities} x {n_events} = "
+                f"{n_events * n_entities} rows but found {len(recording_rows)}; "
+                "zero-firing rows must be explicit ('active only' exports bias "
+                "rate and active-fraction features)"
+            )
+
+
+def summarize_experiment(
+    recordings: pd.DataFrame,
+    events: pd.DataFrame,
+    unit_features: pd.DataFrame,
+    *,
+    network_summary: pd.DataFrame | None = None,
+    mua_rates: pd.DataFrame | None = None,
+    label_column: str = "phase",
+    contrasts: list[dict[str, str]] | None = None,
+    minimum_n_for_test: int = 6,
+    inference_unit_column: str = "auto",
+) -> dict[str, pd.DataFrame]:
+    """Aggregate MEA endpoints without treating units/electrodes as replicates."""
+    recordings, events, issues, report = validate_analysis_contracts(
+        recordings, events, require_source_files=False
+    )
+    if not report["valid"]:
+        raise ValueError("Invalid experiment contracts: " + "; ".join(issues["message"]))
+    if label_column not in events:
+        raise ValueError(f"label_column {label_column!r} is absent from the events table")
+    event_keys = events[["recording_id", "event_id", "condition", label_column]].drop_duplicates()
+    event_keys = event_keys.rename(columns={label_column: "analysis_label"})
+
+    required_features = {"recording_id", "event_id", "unit_id", "n_spikes", "firing_rate_hz"}
+    missing = sorted(required_features - set(unit_features.columns))
+    if missing:
+        raise ValueError(f"unit feature table is missing: {missing}")
+    if unit_features.duplicated(["recording_id", "event_id", "unit_id"]).any():
+        raise ValueError("unit feature table has duplicate recording/event/unit rows")
+    require_complete_event_grid(
+        unit_features, events, entity_column="unit_id", table_name="unit feature table"
+    )
+    # Unit feature exports may already carry ``condition``. Rename the event
+    # copy before merging so pandas does not silently create
+    # ``condition_x``/``condition_y`` and break the downstream grouping key.
+    unit_event_keys = event_keys.rename(columns={"condition": "event_condition"})
+    unit = unit_features.merge(
+        unit_event_keys, on=["recording_id", "event_id"], how="left", validate="many_to_one"
+    )
+    if "condition" in unit_features:
+        mismatched = unit["condition"].astype(str) != unit["event_condition"].astype(str)
+        if mismatched.any():
+            raise ValueError("Unit feature condition values disagree with the events table")
+        unit = unit.drop(columns="event_condition")
+    else:
+        unit = unit.rename(columns={"event_condition": "condition"})
+    recording_aggregations: dict[str, tuple] = {
+        "n_units": ("unit_id", "nunique"),
+        "mean_unit_rate_hz": ("firing_rate_hz", "mean"),
+        "median_unit_rate_hz": ("firing_rate_hz", "median"),
+        "active_unit_fraction": ("n_spikes", lambda values: float(np.mean(np.asarray(values) > 0))),
+    }
+    if "valid_duration_s" in unit:
+        recording_aggregations["valid_duration_s"] = ("valid_duration_s", "median")
+    recording_level = unit.groupby(
+        ["recording_id", "event_id", "condition", "analysis_label"], observed=True
+    ).agg(**recording_aggregations).reset_index()
+
+    if network_summary is not None and not network_summary.empty:
+        network = network_summary.drop(columns=["condition"], errors="ignore")
+        recording_level = recording_level.merge(
+            network, on=["recording_id", "event_id"], how="left", validate="one_to_one"
+        )
+    if mua_rates is not None and not mua_rates.empty:
+        if mua_rates.duplicated(["recording_id", "event_id", "channel_id"]).any():
+            raise ValueError("MUA table has duplicate recording/event/channel rows")
+        require_complete_event_grid(
+            mua_rates, events, entity_column="channel_id", table_name="MUA table"
+        )
+        mua = mua_rates.merge(
+            event_keys, on=["recording_id", "event_id", "condition"], how="left", validate="many_to_one"
+        )
+        mua_recording = mua.groupby(["recording_id", "event_id"], observed=True).agg(
+            mean_channel_mua_rate_hz=("firing_rate_hz", "mean"),
+            median_channel_mua_rate_hz=("firing_rate_hz", "median"),
+            active_channel_fraction=("n_spikes", lambda values: float(np.mean(np.asarray(values) > 0))),
+            n_mua_channels=("channel_id", "nunique"),
+        ).reset_index()
+        recording_level = recording_level.merge(
+            mua_recording, on=["recording_id", "event_id"], how="left", validate="one_to_one"
+        )
+
+    metadata_columns = ["recording_id", "experimental_unit_id", "subject_id", "group"]
+    recording_level = recording_level.merge(
+        recordings[metadata_columns], on="recording_id", how="left", validate="many_to_one"
+    )
+    id_columns = {
+        "recording_id", "event_id", "condition", "analysis_label",
+        "experimental_unit_id", "subject_id", "group",
+    }
+    metric_columns = [
+        column for column in recording_level.columns
+        if column not in id_columns and pd.api.types.is_numeric_dtype(recording_level[column])
+    ]
+    experimental_unit_level = recording_level.groupby(
+        ["experimental_unit_id", "subject_id", "group", "analysis_label"], observed=True
+    )[metric_columns].mean().reset_index()
+    multiple_units_per_subject = bool(
+        (
+            recordings.groupby("subject_id", observed=True)["experimental_unit_id"]
+            .nunique()
+            > 1
+        ).any()
+    )
+    if inference_unit_column == "auto":
+        resolved_inference_unit = (
+            "subject_id" if multiple_units_per_subject else "experimental_unit_id"
+        )
+    elif inference_unit_column in {"subject_id", "experimental_unit_id"}:
+        resolved_inference_unit = inference_unit_column
+    else:
+        raise ValueError(
+            "inference_unit_column must be 'auto', 'subject_id', or "
+            "'experimental_unit_id'"
+        )
+    if resolved_inference_unit == "subject_id":
+        inference_unit_level = (
+            experimental_unit_level.groupby(
+                ["subject_id", "group", "analysis_label"], observed=True
+            )[metric_columns]
+            .mean()
+            .reset_index()
+        )
+        inference_unit_level["inference_unit_id"] = inference_unit_level[
+            "subject_id"
+        ]
+    else:
+        inference_unit_level = experimental_unit_level.copy()
+        inference_unit_level["inference_unit_id"] = inference_unit_level[
+            "experimental_unit_id"
+        ]
+    inference_unit_level["inference_unit_type"] = resolved_inference_unit
+    long = inference_unit_level.melt(
+        id_vars=[
+            "inference_unit_id",
+            "inference_unit_type",
+            "subject_id",
+            "group",
+            "analysis_label",
+        ],
+        value_vars=metric_columns,
+        var_name="metric",
+        value_name="value",
+    )
+    descriptive = long.groupby(["group", "analysis_label", "metric"], observed=True).agg(
+        n_inference_units=("value", "count"),
+        mean=("value", "mean"),
+        sd=("value", "std"),
+        median=("value", "median"),
+        q25=("value", lambda values: values.quantile(0.25)),
+        q75=("value", lambda values: values.quantile(0.75)),
+        minimum=("value", "min"),
+        maximum=("value", "max"),
+    ).reset_index()
+    # Backward-compatible column name; inference_unit_type makes its exact
+    # meaning explicit and prevents readers from assuming units/slices are N.
+    descriptive["n_experimental_units"] = descriptive["n_inference_units"]
+    descriptive["inference_unit_type"] = resolved_inference_unit
+
+    contrast_rows: list[dict[str, Any]] = []
+    diagnostic_rows: list[dict[str, Any]] = []
+    available_labels = set(long["analysis_label"].dropna().astype(str).unique())
+    group_metric_pairs = list(long.groupby(["group", "metric"], observed=True))
+    for contrast in contrasts or []:
+        reference = str(contrast["reference"])
+        comparison = str(contrast["comparison"])
+        name = str(contrast.get("name", f"{comparison}_vs_{reference}"))
+        # A requested label that never occurs in the data is a specification
+        # error (typo or wrong vocabulary), not a null result. Surface it
+        # explicitly instead of letting the contrast silently vanish.
+        missing = [label for label in (reference, comparison) if label not in available_labels]
+        if missing:
+            diagnostic_rows.append(
+                {
+                    "contrast": name,
+                    "reference": reference,
+                    "comparison": comparison,
+                    "status": "label_not_in_data",
+                    "detail": (
+                        f"{label_column} label(s) absent from the data: {missing}; "
+                        f"available labels: {sorted(available_labels)}"
+                    ),
+                }
+            )
+            continue
+        rows_before = len(contrast_rows)
+        for (group, metric), values in group_metric_pairs:
+            paired = values.pivot_table(
+                index="inference_unit_id",
+                columns="analysis_label",
+                values="value",
+                aggfunc="mean",
+            )
+            if reference not in paired or comparison not in paired:
+                continue
+            paired = paired[[reference, comparison]].dropna()
+            differences = paired[comparison] - paired[reference]
+            n = len(differences)
+            # scipy.wilcoxon discards zero differences, so the exact test's
+            # resolution is set by the non-zero pairs. 2 / 2**k is the smallest
+            # two-sided p a signed-rank test on k non-zero pairs can ever reach;
+            # if it exceeds alpha the contrast cannot be significant by design.
+            n_nonzero = int(np.sum(~np.isclose(differences, 0.0)))
+            min_achievable_p = float(min(1.0, 2.0 / (2**n_nonzero))) if n_nonzero else np.nan
+            p_value = np.nan
+            tested = n >= minimum_n_for_test and n_nonzero > 0
+            if tested:
+                p_value = float(stats.wilcoxon(paired[comparison], paired[reference]).pvalue)
+            contrast_rows.append(
+                {
+                    "contrast": name,
+                    "reference": reference,
+                    "comparison": comparison,
+                    "group": group,
+                    "metric": metric,
+                    "inference_unit_type": resolved_inference_unit,
+                    "n_paired_inference_units": n,
+                    "n_paired_experimental_units": n,
+                    "n_nonzero_differences": n_nonzero,
+                    "mean_paired_difference": float(differences.mean()) if n else np.nan,
+                    "median_paired_difference": float(differences.median()) if n else np.nan,
+                    "fraction_positive": float(np.mean(differences > 0)) if n else np.nan,
+                    "wilcoxon_p": p_value,
+                    "inferential_test_run": bool(tested),
+                    "minimum_n_for_test": minimum_n_for_test,
+                    "min_achievable_two_sided_p": min_achievable_p,
+                    "underpowered_by_design": bool(
+                        np.isfinite(min_achievable_p) and min_achievable_p > 0.05
+                    ),
+                }
+            )
+        if len(contrast_rows) == rows_before:
+            diagnostic_rows.append(
+                {
+                    "contrast": name,
+                    "reference": reference,
+                    "comparison": comparison,
+                    "status": "no_paired_experimental_units",
+                    "detail": (
+                        "both labels exist but no experimental unit carries both "
+                        "within the same group; nothing to pair"
+                    ),
+                }
+            )
+        else:
+            diagnostic_rows.append(
+                {
+                    "contrast": name,
+                    "reference": reference,
+                    "comparison": comparison,
+                    "status": "ok",
+                    "detail": f"{len(contrast_rows) - rows_before} group/metric contrast row(s)",
+                }
+            )
+    contrast_table = pd.DataFrame(contrast_rows)
+    if not contrast_table.empty:
+        contrast_table["wilcoxon_p_bh"] = _bh_adjust(contrast_table["wilcoxon_p"])
+        contrast_table["multiplicity_method"] = "Benjamini-Hochberg across executed contrasts"
+    diagnostics_table = pd.DataFrame(
+        diagnostic_rows, columns=["contrast", "reference", "comparison", "status", "detail"]
+    )
+
+    return {
+        "recording_level": recording_level,
+        "experimental_unit_level": experimental_unit_level,
+        "inference_unit_level": inference_unit_level,
+        "group_descriptive": descriptive,
+        "paired_contrasts": contrast_table,
+        "contrast_diagnostics": diagnostics_table,
+    }
+
+
+def summarize_experiment_files(
+    recordings_path: str | Path,
+    events_path: str | Path,
+    feature_paths: Iterable[str | Path],
+    *,
+    network_paths: Iterable[str | Path] | None = None,
+    mua_paths: Iterable[str | Path] | None = None,
+    **kwargs: Any,
+) -> dict[str, pd.DataFrame]:
+    return summarize_experiment(
+        read_table(recordings_path),
+        read_table(events_path),
+        _concat_tables(feature_paths),
+        network_summary=_concat_tables(network_paths),
+        mua_rates=_concat_tables(mua_paths),
+        **kwargs,
+    )

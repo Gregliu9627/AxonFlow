@@ -1,0 +1,623 @@
+from __future__ import annotations
+
+from itertools import combinations
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from .intervals import bad_for_recording, subtract_bad_intervals, total_interval_duration
+
+
+def _time_bin_edges(start: float, stop: float, bin_s: float) -> np.ndarray:
+    edges = np.arange(start, stop, bin_s, dtype=float)
+    if len(edges) == 0 or not np.isclose(edges[0], start):
+        edges = np.insert(edges, 0, start)
+    if edges[-1] < stop and not np.isclose(edges[-1], stop):
+        edges = np.append(edges, stop)
+    return edges
+
+
+def _drop_partial_trailing_bin(edges: np.ndarray, bin_s: float) -> np.ndarray:
+    """Drop a trailing bin narrower than the configured ``bin_s`` (float tolerance).
+
+    ``_time_bin_edges`` closes each valid interval with its exact stop time, so
+    an interval whose length is not a multiple of ``bin_s`` ends in a partial
+    bin holding a deflated spike count. Including it would bias the median/MAD
+    burst-threshold statistics downward — worst in heavily masked conditions,
+    where many short valid intervals each contribute a partial bin — so partial
+    bins are excluded both from the pooled reference counts and from burst
+    detection itself: a burst reaching the interval edge is truncated at the
+    last full-bin edge, exactly as it would be at an event boundary. (Dropping
+    the partial bin outright is the simplest correct option; keeping it only
+    for run termination would complicate the run grouping for negligible gain.)
+    Only the trailing bin can be partial by construction.
+    """
+    if len(edges) >= 2 and (edges[-1] - edges[-2]) < float(bin_s) * (1.0 - 1e-9):
+        return edges[:-1]
+    return edges
+
+
+def _merged_window_length(times: np.ndarray, dt: float, start: float, stop: float) -> float:
+    if len(times) == 0 or stop <= start:
+        return 0.0
+    left = np.maximum(times - dt, start)
+    right = np.minimum(times + dt, stop)
+    order = np.argsort(left)
+    left, right = left[order], right[order]
+    total = 0.0
+    current_left, current_right = left[0], right[0]
+    for next_left, next_right in zip(left[1:], right[1:], strict=True):
+        if next_left <= current_right:
+            current_right = max(current_right, next_right)
+        else:
+            total += current_right - current_left
+            current_left, current_right = next_left, next_right
+    return total + current_right - current_left
+
+
+def _proportion_close(source: np.ndarray, target: np.ndarray, dt: float) -> float:
+    if len(source) == 0 or len(target) == 0:
+        return 0.0
+    indices = np.searchsorted(target, source)
+    left = np.full(len(source), np.inf)
+    right = np.full(len(source), np.inf)
+    has_left = indices > 0
+    has_right = indices < len(target)
+    left[has_left] = np.abs(source[has_left] - target[indices[has_left] - 1])
+    right[has_right] = np.abs(source[has_right] - target[indices[has_right]])
+    return float(np.mean(np.minimum(left, right) <= dt))
+
+
+def sttc(
+    spikes_a: np.ndarray,
+    spikes_b: np.ndarray,
+    dt: float,
+    start: float,
+    stop: float,
+) -> float:
+    """Spike Time Tiling Coefficient for one uninterrupted valid interval."""
+    return sttc_intervals(spikes_a, spikes_b, dt, [(start, stop)])
+
+
+def sttc_intervals(
+    spikes_a: np.ndarray,
+    spikes_b: np.ndarray,
+    dt: float,
+    valid_intervals: list[tuple[float, float]],
+) -> float:
+    """Mask-aware STTC over one or more disjoint valid intervals."""
+    spikes_a = np.sort(np.asarray(spikes_a, dtype=float))
+    spikes_b = np.sort(np.asarray(spikes_b, dtype=float))
+    duration = total_interval_duration(valid_intervals)
+    if len(spikes_a) == 0 or len(spikes_b) == 0 or duration <= 0:
+        return np.nan
+    ta_length = 0.0
+    tb_length = 0.0
+    close_a = 0.0
+    close_b = 0.0
+    count_a = 0
+    count_b = 0
+    for start, stop in valid_intervals:
+        interval_a = spikes_a[(spikes_a >= start) & (spikes_a < stop)]
+        interval_b = spikes_b[(spikes_b >= start) & (spikes_b < stop)]
+        ta_length += _merged_window_length(interval_a, dt, start, stop)
+        tb_length += _merged_window_length(interval_b, dt, start, stop)
+        close_a += _proportion_close(interval_a, interval_b, dt) * len(interval_a)
+        close_b += _proportion_close(interval_b, interval_a, dt) * len(interval_b)
+        count_a += len(interval_a)
+        count_b += len(interval_b)
+    if count_a == 0 or count_b == 0:
+        return np.nan
+    ta = ta_length / duration
+    tb = tb_length / duration
+    pa = close_a / count_a
+    pb = close_b / count_b
+    denom_a = 1 - pa * tb
+    denom_b = 1 - pb * ta
+    if np.isclose(denom_a, 0) or np.isclose(denom_b, 0):
+        return np.nan
+    return float(0.5 * ((pa - tb) / denom_a + (pb - ta) / denom_b))
+
+
+def _prepare_sttc_node(
+    spikes: np.ndarray,
+    dt: float,
+    valid_intervals: list[tuple[float, float]],
+    duration: float,
+) -> tuple[list[np.ndarray], float, int]:
+    """Cache interval slices and tiled-time proportion for one node."""
+    spikes = np.sort(np.asarray(spikes, dtype=float))
+    by_interval = [spikes[(spikes >= start) & (spikes < stop)] for start, stop in valid_intervals]
+    tiled_length = sum(
+        _merged_window_length(interval_spikes, dt, start, stop)
+        for interval_spikes, (start, stop) in zip(by_interval, valid_intervals, strict=True)
+    )
+    count = sum(len(interval_spikes) for interval_spikes in by_interval)
+    return by_interval, tiled_length / duration, count
+
+
+def _sttc_prepared_pair(
+    prepared_a: tuple[list[np.ndarray], float, int],
+    prepared_b: tuple[list[np.ndarray], float, int],
+    dt: float,
+) -> float:
+    intervals_a, ta, count_a = prepared_a
+    intervals_b, tb, count_b = prepared_b
+    if count_a == 0 or count_b == 0:
+        return np.nan
+    close_a = 0.0
+    close_b = 0.0
+    for spikes_a, spikes_b in zip(intervals_a, intervals_b, strict=True):
+        close_a += _proportion_close(spikes_a, spikes_b, dt) * len(spikes_a)
+        close_b += _proportion_close(spikes_b, spikes_a, dt) * len(spikes_b)
+    pa = close_a / count_a
+    pb = close_b / count_b
+    denom_a = 1 - pa * tb
+    denom_b = 1 - pb * ta
+    if np.isclose(denom_a, 0) or np.isclose(denom_b, 0):
+        return np.nan
+    return float(0.5 * ((pa - tb) / denom_a + (pb - ta) / denom_b))
+
+
+def compute_sttc_edges(
+    spikes: pd.DataFrame,
+    events: pd.DataFrame,
+    config: dict[str, Any],
+    node_column: str = "unit_id",
+    bad_intervals: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    dt = float(config["sttc_dt_s"])
+    min_spikes_event = int(config.get("sttc_min_spikes_per_event", config["sttc_min_spikes"]))
+    min_spikes_total = int(config.get("sttc_min_spikes_total", config["sttc_min_spikes"]))
+    node_scope = str(config.get("sttc_node_scope", "event"))
+    if node_scope not in {"event", "recording"}:
+        raise ValueError("network.sttc_node_scope must be 'event' or 'recording'")
+    max_pairs = int(config["max_pairs"])
+    edge_columns = [
+        "recording_id",
+        "event_id",
+        "condition",
+        "node_type",
+        "source",
+        "target",
+        "metric",
+        "value",
+        "dt_s",
+        "valid_duration_s",
+        "source_n_spikes",
+        "target_n_spikes",
+        "estimable",
+        "node_universe_scope",
+        "n_nodes_universe",
+    ]
+    rows: list[dict[str, Any]] = []
+    recording_nodes: dict[str, list[str]] = {}
+    if node_scope == "recording":
+        usable = (
+            spikes.loc[spikes["time_is_good"]].copy()
+            if "time_is_good" in spikes.columns
+            else spikes.copy()
+        )
+        for recording_id, recording_events in events.groupby("recording_id", observed=True):
+            within_recording = usable.loc[usable["recording_id"] == recording_id]
+            if not recording_events.empty:
+                event_mask = np.zeros(len(within_recording), dtype=bool)
+                times = within_recording["time_s"].to_numpy(float)
+                for event in recording_events.itertuples(index=False):
+                    event_mask |= (times >= event.start_s) & (times < event.stop_s)
+                within_recording = within_recording.loc[event_mask]
+            counts = within_recording.groupby(node_column, observed=True).size()
+            recording_nodes[str(recording_id)] = sorted(
+                str(node) for node in counts[counts >= min_spikes_total].index
+            )
+    for event in events.itertuples(index=False):
+        recording_bad = bad_for_recording(bad_intervals, event.recording_id)
+        valid_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad)
+        valid_duration = total_interval_duration(valid_intervals)
+        within = spikes.loc[
+            (spikes["recording_id"] == event.recording_id)
+            & (spikes["time_s"] >= event.start_s)
+            & (spikes["time_s"] < event.stop_s)
+        ]
+        if "time_is_good" in within.columns:
+            within = within.loc[within["time_is_good"]]
+        observed = {
+            str(node): group["time_s"].to_numpy(float)
+            for node, group in within.groupby(node_column, observed=True)
+        }
+        if node_scope == "event":
+            nodes = sorted(node for node, times in observed.items() if len(times) >= min_spikes_event)
+        else:
+            nodes = recording_nodes.get(str(event.recording_id), [])
+        grouped = {node: observed.get(node, np.array([], dtype=float)) for node in nodes}
+        pairs = len(grouped) * (len(grouped) - 1) // 2
+        if pairs > max_pairs:
+            raise ValueError(
+                f"Event {event.event_id} has {pairs} node pairs, exceeding network.max_pairs={max_pairs}"
+            )
+        prepared = (
+            {
+                node: _prepare_sttc_node(times, dt, valid_intervals, valid_duration)
+                for node, times in grouped.items()
+            }
+            if valid_duration > 0
+            else {}
+        )
+        for node_a, node_b in combinations(sorted(grouped), 2):
+            estimable = (
+                valid_duration > 0
+                and len(grouped[node_a]) >= min_spikes_event
+                and len(grouped[node_b]) >= min_spikes_event
+            )
+            value = (
+                _sttc_prepared_pair(prepared[node_a], prepared[node_b], dt)
+                if estimable
+                else np.nan
+            )
+            rows.append(
+                {
+                    "recording_id": event.recording_id,
+                    "event_id": event.event_id,
+                    "condition": event.condition,
+                    "node_type": "sorted_unit" if node_column == "unit_id" else "electrode_mua",
+                    "source": node_a,
+                    "target": node_b,
+                    "metric": "sttc",
+                    "value": value,
+                    "dt_s": dt,
+                    "valid_duration_s": valid_duration,
+                    "source_n_spikes": len(grouped[node_a]),
+                    "target_n_spikes": len(grouped[node_b]),
+                    "estimable": bool(estimable and np.isfinite(value)),
+                    "node_universe_scope": node_scope,
+                    "n_nodes_universe": len(nodes),
+                }
+            )
+    # Preserve a stable output schema when no event yields two eligible nodes.
+    # The empty edge table is still a valid result and is consumed by
+    # summarize_network's groupby on recording_id/event_id/condition.
+    return pd.DataFrame.from_records(rows, columns=edge_columns)
+
+
+def detect_network_bursts(
+    spikes: pd.DataFrame,
+    events: pd.DataFrame,
+    config: dict[str, Any],
+    node_column: str = "unit_id",
+    bad_intervals: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    burst_columns = [
+        "recording_id",
+        "event_id",
+        "condition",
+        "burst_id",
+        "node_type",
+        "start_s",
+        "stop_s",
+        "duration_s",
+        "n_spikes",
+        "n_participants",
+        "peak_bin_count",
+        "threshold_bin_count",
+        "threshold_scope",
+        "threshold_reference",
+    ]
+    bin_s = float(config["bin_s"])
+    threshold_mad = float(config["burst_threshold_mad"])
+    min_duration = float(config["burst_min_duration_s"])
+    merge_gap = float(config["burst_merge_gap_s"])
+    min_participants = int(config["burst_min_participants"])
+    threshold_scope = str(config.get("burst_threshold_scope", "event"))
+    if threshold_scope not in {"event", "recording"}:
+        raise ValueError("network.burst_threshold_scope must be 'event' or 'recording'")
+    reference_phases = {str(item) for item in config.get("burst_reference_phases", [])}
+    fixed_thresholds: dict[str, tuple[float, str]] = {}
+    if threshold_scope == "recording":
+        for recording_id, recording_events in events.groupby("recording_id", observed=True):
+            reference_events = recording_events
+            if reference_phases:
+                # Never fall back to all events (drug phases included): a silent
+                # fallback calibrates one recording's threshold on a different
+                # reference than its peers, biasing between-recording contrasts.
+                if "phase" not in recording_events.columns:
+                    raise ValueError(
+                        "network.burst_reference_phases is configured but the events table "
+                        "has no 'phase' column"
+                    )
+                reference_events = recording_events.loc[
+                    recording_events["phase"].isin(reference_phases)
+                ]
+                if reference_events.empty:
+                    available = sorted(
+                        {str(item) for item in recording_events["phase"].dropna().unique()}
+                    )
+                    raise ValueError(
+                        f"recording {recording_id}: none of the configured "
+                        f"burst_reference_phases {sorted(reference_phases)} are present; "
+                        f"phases found: {available}"
+                    )
+            reference_counts: list[np.ndarray] = []
+            recording_spikes = spikes.loc[spikes["recording_id"] == recording_id]
+            if "time_is_good" in recording_spikes.columns:
+                recording_spikes = recording_spikes.loc[recording_spikes["time_is_good"]]
+            recording_bad = bad_for_recording(bad_intervals, recording_id)
+            for reference in reference_events.itertuples(index=False):
+                valid = subtract_bad_intervals(reference.start_s, reference.stop_s, recording_bad)
+                for valid_start, valid_stop in valid:
+                    # Partial trailing bins carry deflated counts and must not
+                    # enter the pooled reference statistics.
+                    edges = _drop_partial_trailing_bin(
+                        _time_bin_edges(valid_start, valid_stop, bin_s), bin_s
+                    )
+                    if len(edges) < 2:
+                        continue
+                    within = recording_spikes.loc[
+                        (recording_spikes["time_s"] >= valid_start)
+                        & (recording_spikes["time_s"] < valid_stop)
+                    ]
+                    reference_counts.append(
+                        np.histogram(within["time_s"].to_numpy(float), bins=edges)[0]
+                    )
+            if not reference_counts:
+                raise ValueError(
+                    f"recording {recording_id}: burst threshold reference has no usable bins "
+                    "(all reference events are shorter than one bin or fully masked)"
+                )
+            pooled = np.concatenate(reference_counts)
+            center = float(np.median(pooled))
+            mad = float(1.4826 * np.median(np.abs(pooled - center)))
+            source = (
+                f"phases:{','.join(sorted(reference_phases))}"
+                if reference_phases
+                else "all_recording_events"
+            )
+            fixed_thresholds[str(recording_id)] = (
+                center + threshold_mad * max(mad, 1.0),
+                source,
+            )
+    rows: list[dict[str, Any]] = []
+    burst_index = 0
+    for event in events.itertuples(index=False):
+        recording_bad = bad_for_recording(bad_intervals, event.recording_id)
+        valid_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad)
+        for valid_start, valid_stop in valid_intervals:
+            within = spikes.loc[
+                (spikes["recording_id"] == event.recording_id)
+                & (spikes["time_s"] >= valid_start)
+                & (spikes["time_s"] < valid_stop)
+            ]
+            if "time_is_good" in within.columns:
+                within = within.loc[within["time_is_good"]]
+            if within.empty:
+                continue
+            # Drop the partial trailing bin from both the per-event threshold
+            # statistics (median/MAD over full bins only) and the detection
+            # itself (see _drop_partial_trailing_bin).
+            edges = _drop_partial_trailing_bin(
+                _time_bin_edges(valid_start, valid_stop, bin_s), bin_s
+            )
+            if len(edges) < 2:
+                continue
+            counts, edges = np.histogram(within["time_s"].to_numpy(float), bins=edges)
+            center = float(np.median(counts))
+            mad = float(1.4826 * np.median(np.abs(counts - center)))
+            if threshold_scope == "recording":
+                threshold, threshold_reference = fixed_thresholds[str(event.recording_id)]
+            else:
+                threshold = center + threshold_mad * max(mad, 1.0)
+                threshold_reference = f"event:{event.event_id}"
+            active = np.flatnonzero(counts >= threshold)
+            if len(active) == 0:
+                continue
+            groups = [[int(active[0])]]
+            for index in active[1:]:
+                if edges[index] - edges[groups[-1][-1] + 1] <= merge_gap + 1e-12:
+                    groups[-1].append(int(index))
+                else:
+                    groups.append([int(index)])
+            for group in groups:
+                start_s = float(edges[group[0]])
+                stop_s = float(edges[group[-1] + 1])
+                if stop_s - start_s < min_duration:
+                    continue
+                burst_spikes = within.loc[(within["time_s"] >= start_s) & (within["time_s"] < stop_s)]
+                participants = int(burst_spikes[node_column].nunique())
+                if participants < min_participants:
+                    continue
+                burst_index += 1
+                rows.append(
+                    {
+                        "recording_id": event.recording_id,
+                        "event_id": event.event_id,
+                        "condition": event.condition,
+                        "burst_id": f"network_burst_{burst_index:06d}",
+                        "node_type": "sorted_unit" if node_column == "unit_id" else "electrode_mua",
+                        "start_s": start_s,
+                        "stop_s": stop_s,
+                        "duration_s": stop_s - start_s,
+                        "n_spikes": int(len(burst_spikes)),
+                        "n_participants": participants,
+                        "peak_bin_count": int(np.max(counts[group])),
+                        "threshold_bin_count": threshold,
+                        "threshold_scope": threshold_scope,
+                        "threshold_reference": threshold_reference,
+                    }
+                )
+    # Preserve a stable output schema when no burst passes the thresholds.  The
+    # empty table is still a valid result and is consumed by network summaries.
+    return pd.DataFrame.from_records(rows, columns=burst_columns)
+
+
+def summarize_network(
+    edges: pd.DataFrame,
+    bursts: pd.DataFrame,
+    descriptive_threshold: float,
+    events: pd.DataFrame | None = None,
+    bad_intervals: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Create descriptive graph summaries without treating a fixed cutoff as significance.
+
+    ``bad_intervals`` lets events with zero eligible STTC pairs (no edge rows)
+    still report a mask-aware ``valid_duration_s`` computed from the event
+    window minus bad intervals — otherwise ``network_bursts_per_min`` would be
+    NaN exactly when bursts exist but no pairs do.
+    """
+    import networkx as nx
+
+    if not {"recording_id", "event_id"}.issubset(bursts.columns):
+        bursts = pd.DataFrame(
+            columns=["recording_id", "event_id", "duration_s", "n_participants"]
+        )
+    summary_rows: list[dict[str, Any]] = []
+    node_tables: list[pd.DataFrame] = []
+    group_columns = ["recording_id", "event_id", "condition"]
+    if not set(group_columns).issubset(edges.columns):
+        # A column-less empty edge table (no event produced two eligible nodes)
+        # must not crash the summary: normalize it to the expected schema so the
+        # groupby below simply yields no groups and the per-event fallback
+        # emits NaN network metrics instead.
+        edges = pd.DataFrame(
+            columns=group_columns + ["source", "target", "value", "valid_duration_s"]
+        )
+    for keys, group in edges.groupby(group_columns, observed=True, sort=False):
+        recording_id, event_id, condition = keys
+        all_pairs = group.copy()
+        nodes = sorted(set(all_pairs["source"]).union(all_pairs["target"]))
+        group = all_pairs.loc[np.isfinite(all_pairs["value"])].copy()
+        graph = nx.Graph()
+        graph.add_nodes_from(nodes)
+        retained = group.loc[group["value"] >= descriptive_threshold]
+        graph.add_weighted_edges_from(
+            retained[["source", "target", "value"]].itertuples(index=False, name=None)
+        )
+
+        long_edges = pd.concat(
+            [
+                group[["source", "value"]].rename(columns={"source": "unit_id"}),
+                group[["target", "value"]].rename(columns={"target": "unit_id"}),
+            ],
+            ignore_index=True,
+        )
+        if long_edges.empty:
+            node_metrics = pd.DataFrame(index=pd.Index(nodes, name="unit_id"))
+            for column in ("mean_incident_sttc", "positive_strength", "max_incident_sttc"):
+                node_metrics[column] = np.nan
+        else:
+            long_edges["positive_value"] = long_edges["value"].clip(lower=0.0)
+            node_metrics = long_edges.groupby("unit_id", observed=True).agg(
+                mean_incident_sttc=("value", "mean"),
+                positive_strength=("positive_value", "sum"),
+                max_incident_sttc=("value", "max"),
+            )
+        node_metrics = node_metrics.reindex(nodes)
+        node_metrics["degree_at_descriptive_threshold"] = pd.Series(dict(graph.degree())).reindex(nodes)
+        node_metrics["recording_id"] = recording_id
+        node_metrics["event_id"] = event_id
+        node_metrics["condition"] = condition
+        node_metrics["descriptive_threshold"] = descriptive_threshold
+        node_tables.append(node_metrics.reset_index())
+
+        burst_group = bursts.loc[
+            (bursts["recording_id"] == recording_id) & (bursts["event_id"] == event_id)
+        ]
+        valid_duration_s = (
+            float(all_pairs["valid_duration_s"].iloc[0]) if len(all_pairs) else np.nan
+        )
+        components = list(nx.connected_components(graph))
+        summary_rows.append(
+            {
+                "recording_id": recording_id,
+                "event_id": event_id,
+                "condition": condition,
+                "n_nodes": len(nodes),
+                "n_all_pairs": len(all_pairs),
+                "n_estimable_pairs": len(group),
+                "estimable_pair_fraction": len(group) / len(all_pairs) if len(all_pairs) else np.nan,
+                "mean_sttc": float(group["value"].mean()),
+                "median_sttc": float(group["value"].median()),
+                "sttc_q95": float(group["value"].quantile(0.95)),
+                "sttc_q99": float(group["value"].quantile(0.99)),
+                "descriptive_threshold": descriptive_threshold,
+                "n_edges_at_descriptive_threshold": len(retained),
+                "density_at_descriptive_threshold": float(nx.density(graph)),
+                "n_connected_components": len(components),
+                "largest_component_nodes": max((len(item) for item in components), default=0),
+                "transitivity_at_descriptive_threshold": float(nx.transitivity(graph)),
+                "valid_duration_s": valid_duration_s,
+                "n_network_bursts": len(burst_group),
+                "network_bursts_per_min": (
+                    len(burst_group) / (valid_duration_s / 60.0)
+                    if valid_duration_s > 0
+                    else np.nan
+                ),
+                "median_burst_duration_s": (
+                    float(burst_group["duration_s"].median()) if len(burst_group) else np.nan
+                ),
+                "median_burst_participants": (
+                    float(burst_group["n_participants"].median()) if len(burst_group) else np.nan
+                ),
+            }
+        )
+    if events is not None and not events.empty:
+        existing = {
+            (str(row["recording_id"]), str(row["event_id"])) for row in summary_rows
+        }
+        for event in events.itertuples(index=False):
+            key = (str(event.recording_id), str(event.event_id))
+            if key in existing:
+                continue
+            burst_group = bursts.loc[
+                (bursts["recording_id"] == event.recording_id)
+                & (bursts["event_id"] == event.event_id)
+            ]
+            # Zero-pair events have no edge row to inherit a duration from, so
+            # compute the mask-aware valid duration directly from the event
+            # window; burst rates stay reported when bursts exist but no pairs.
+            event_valid_duration_s = total_interval_duration(
+                subtract_bad_intervals(
+                    float(event.start_s),
+                    float(event.stop_s),
+                    bad_for_recording(bad_intervals, event.recording_id),
+                )
+            )
+            summary_rows.append(
+                {
+                    "recording_id": event.recording_id,
+                    "event_id": event.event_id,
+                    "condition": event.condition,
+                    "n_nodes": 0,
+                    "n_all_pairs": 0,
+                    "n_estimable_pairs": 0,
+                    "estimable_pair_fraction": np.nan,
+                    "mean_sttc": np.nan,
+                    "median_sttc": np.nan,
+                    "sttc_q95": np.nan,
+                    "sttc_q99": np.nan,
+                    "descriptive_threshold": descriptive_threshold,
+                    "n_edges_at_descriptive_threshold": 0,
+                    "density_at_descriptive_threshold": np.nan,
+                    "n_connected_components": 0,
+                    "largest_component_nodes": 0,
+                    "transitivity_at_descriptive_threshold": np.nan,
+                    "valid_duration_s": event_valid_duration_s,
+                    "n_network_bursts": len(burst_group),
+                    "network_bursts_per_min": (
+                        len(burst_group) / (event_valid_duration_s / 60.0)
+                        if event_valid_duration_s > 0
+                        else np.nan
+                    ),
+                    "median_burst_duration_s": (
+                        float(burst_group["duration_s"].median())
+                        if len(burst_group)
+                        else np.nan
+                    ),
+                    "median_burst_participants": (
+                        float(burst_group["n_participants"].median())
+                        if len(burst_group)
+                        else np.nan
+                    ),
+                }
+            )
+    nodes = pd.concat(node_tables, ignore_index=True) if node_tables else pd.DataFrame()
+    return pd.DataFrame(summary_rows), nodes

@@ -1,0 +1,354 @@
+@page {
+  size: A4;
+  margin: 18mm 17mm 19mm 18mm;
+  @top-right {
+    content: "maxone-mea-analysis 学习手册";
+    color: #7a8494;
+    font-family: "Noto Sans CJK SC";
+    font-size: 8.5pt;
+  }
+  @bottom-center {
+    content: counter(page);
+    color: #7a8494;
+    font-family: "Noto Sans CJK SC";
+    font-size: 8.5pt;
+  }
+}
+
+@page :first {
+  margin: 0;
+  @top-right { content: none; }
+  @bottom-center { content: none; }
+}
+
+@page landscape {
+  size: A4 landscape;
+  margin: 13mm 15mm 14mm 15mm;
+  @top-right {
+    content: "maxone-mea-analysis 学习手册";
+    color: #7a8494;
+    font-family: "Noto Sans CJK SC";
+    font-size: 8.5pt;
+  }
+  @bottom-center {
+    content: counter(page);
+    color: #7a8494;
+    font-family: "Noto Sans CJK SC";
+    font-size: 8.5pt;
+  }
+}
+
+html {
+  font-size: 10.2pt;
+  line-height: 1.63;
+  color: #1e293b;
+  background: #ffffff;
+}
+
+body {
+  font-family: "Noto Serif CJK SC", "Noto Serif CJK TC", serif;
+  margin: 0;
+  max-width: none;
+}
+
+.cover {
+  box-sizing: border-box;
+  height: 297mm;
+  width: 210mm;
+  padding: 38mm 25mm 25mm 25mm;
+  color: #172033;
+  background:
+    linear-gradient(145deg, rgba(14, 124, 134, 0.15), rgba(160, 100, 26, 0.10) 48%, rgba(27, 36, 41, 0.06)),
+    #f8fafc;
+  page-break-after: always;
+}
+
+.cover-kicker {
+  font-family: "Noto Sans CJK SC", sans-serif;
+  color: #0E7C86;
+  font-size: 13pt;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  margin-top: 18mm;
+}
+
+.cover h1 {
+  font-family: "Noto Sans CJK SC", sans-serif;
+  color: #172033;
+  font-size: 34pt;
+  line-height: 1.15;
+  border: 0;
+  margin: 13mm 0 8mm 0;
+  padding: 0;
+  page-break-before: avoid;
+}
+
+.cover .subtitle {
+  font-family: "Noto Sans CJK SC", sans-serif;
+  color: #475569;
+  font-size: 15pt;
+  line-height: 1.55;
+  max-width: 155mm;
+}
+
+.cover .rule {
+  height: 2.2mm;
+  width: 38mm;
+  background: #A0641A;
+  margin: 16mm 0 10mm 0;
+}
+
+.cover .meta {
+  color: #64748b;
+  font-size: 10.5pt;
+  line-height: 1.8;
+}
+
+h1, h2, h3, h4 {
+  font-family: "Noto Sans CJK SC", "Noto Sans CJK TC", sans-serif;
+  color: #172033;
+  font-weight: 700;
+  page-break-after: avoid;
+}
+
+h1 {
+  font-size: 23pt;
+  border-bottom: 2.2pt solid #0E7C86;
+  padding-bottom: 3mm;
+  margin: 0 0 8mm 0;
+  page-break-before: always;
+}
+
+h2 {
+  color: #0E7C86;
+  font-size: 16pt;
+  margin: 8mm 0 3mm 0;
+  border-left: 4pt solid #0E7C86;
+  padding-left: 3mm;
+}
+
+h3 {
+  color: #A0641A;
+  font-size: 12.6pt;
+  margin: 5mm 0 2mm 0;
+}
+
+h4 {
+  color: #7a4d13;
+  font-size: 10.8pt;
+  margin: 4mm 0 1.5mm 0;
+}
+
+p {
+  margin: 0 0 3.2mm 0;
+  orphans: 3;
+  widows: 3;
+}
+
+ul, ol {
+  margin-top: 1.5mm;
+  margin-bottom: 3mm;
+  padding-left: 7mm;
+}
+
+li {
+  margin-bottom: 1.2mm;
+}
+
+strong {
+  color: #172033;
+}
+
+a {
+  color: #0E7C86;
+  text-decoration: none;
+}
+
+code {
+  font-family: "Noto Sans Mono CJK SC", "WenQuanYi Zen Hei Mono", monospace;
+  font-size: 0.90em;
+  color: #873b36;
+  background: #f5f1ef;
+  padding: 0.1em 0.28em;
+  border-radius: 0.2em;
+}
+
+pre {
+  font-family: "Noto Sans Mono CJK SC", "WenQuanYi Zen Hei Mono", monospace;
+  font-size: 8.1pt;
+  line-height: 1.42;
+  background: #172033;
+  color: #f8fafc;
+  border-radius: 2.2mm;
+  padding: 4mm;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  page-break-inside: avoid;
+}
+
+pre code {
+  color: inherit;
+  background: transparent;
+  padding: 0;
+}
+
+blockquote {
+  margin: 4mm 0;
+  padding: 3.5mm 4.5mm;
+  border-left: 4pt solid #d19a3a;
+  background: #fff8e8;
+  color: #4b3b21;
+  page-break-inside: avoid;
+}
+
+blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 3.5mm 0 5mm 0;
+  font-family: "Noto Sans CJK SC", sans-serif;
+  font-size: 8.35pt;
+  line-height: 1.42;
+  page-break-inside: auto;
+}
+
+thead {
+  display: table-header-group;
+}
+
+tr {
+  page-break-inside: avoid;
+}
+
+th {
+  color: #ffffff;
+  background: #0E7C86;
+  border: 0.5pt solid #d7dee8;
+  padding: 2.2mm;
+  text-align: left;
+  font-weight: 700;
+}
+
+td {
+  border: 0.5pt solid #d7dee8;
+  padding: 2.1mm;
+  vertical-align: top;
+}
+
+tbody tr:nth-child(even) td {
+  background: #f5f9f9;
+}
+
+figure {
+  margin: 5mm 0 6mm 0;
+  page-break-inside: avoid;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+  max-height: 225mm;
+  margin: 0 auto;
+}
+
+figcaption, .caption {
+  margin-top: 2mm;
+  color: #64748b;
+  font-family: "Noto Sans CJK SC", sans-serif;
+  font-size: 8.2pt;
+  text-align: center;
+}
+
+.figure-page {
+  page-break-before: always;
+  page-break-after: always;
+}
+
+.figure-page img {
+  max-height: 248mm;
+  max-width: 176mm;
+}
+
+.figure-page.landscape {
+  page: landscape;
+}
+
+.figure-page.landscape img {
+  max-height: 165mm;
+  max-width: 260mm;
+}
+
+.page-break {
+  page-break-after: always;
+}
+
+.keep-together {
+  page-break-inside: avoid;
+}
+
+.small {
+  font-size: 8.6pt;
+  color: #64748b;
+}
+
+.toc-note {
+  padding: 3mm 4mm;
+  background: #e6f2f3;
+  border: 0.6pt solid #a8ccd0;
+  border-radius: 1.5mm;
+  margin-bottom: 6mm;
+}
+
+#TOC {
+  font-family: "Noto Sans CJK SC", sans-serif;
+}
+
+#TOC ul {
+  list-style: none;
+  padding-left: 4mm;
+}
+
+#TOC > ul {
+  padding-left: 0;
+}
+
+#TOC a {
+  color: #334155;
+}
+
+.part-title {
+  page-break-before: always;
+  page-break-after: always;
+  min-height: 235mm;
+  box-sizing: border-box;
+  padding: 70mm 15mm 20mm 15mm;
+  background: linear-gradient(145deg, #e6f2f3, #faf6ef);
+  border-top: 3mm solid #0E7C86;
+}
+
+.part-title .part-no {
+  font-family: "Noto Sans CJK SC", sans-serif;
+  color: #A0641A;
+  font-size: 15pt;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.part-title .part-name {
+  font-family: "Noto Sans CJK SC", sans-serif;
+  color: #172033;
+  font-size: 30pt;
+  font-weight: 700;
+  line-height: 1.25;
+  margin-top: 6mm;
+}
+
+.part-title .part-desc {
+  color: #64748b;
+  font-size: 12pt;
+  margin-top: 8mm;
+  max-width: 130mm;
+}

@@ -1,0 +1,37 @@
+# Example reviewed protocol for make_protocol_tables.py.
+#
+# Generic three-phase wash-in/washout design (baseline vehicle -> drug ->
+# vehicle washout). Replace every placeholder value below with your recording's
+# real path, ids, condition tokens, concentration, and phase boundaries. Nothing
+# here is tied to a specific study; the phase role prefixes (baseline_/drug_/
+# washout_after_) are what the downstream detailed analysis resolves on.
+recording:
+  recording_id: "EXAMPLE_RECORDING"
+  recording_path: "recordings/EXAMPLE_RECORDING.raw.h5"
+  experimental_unit_id: "EXAMPLE_UNIT"
+  experimental_unit_type: "slice"
+  subject_id: "EXAMPLE_SUBJECT"
+  slice_id: "EXAMPLE_SLICE"
+  group: "example_group"
+  confirm_status: "confirmed"
+
+duration_tolerance_s: 1.0
+
+phases:
+  - condition: "VEHICLE"
+    phase: "baseline_VEHICLE"
+    source_label: "VEHICLE"
+    start_s: 0.0
+    stop_s: 1200.0
+  - condition: "DRUG"
+    phase: "drug_DRUG"
+    source_label: "DRUG"
+    concentration_nM: 1000.0
+    start_s: 1200.0
+    stop_s: 3000.0
+  - condition: "VEHICLE"
+    phase: "washout_after_DRUG"
+    source_label: "VEHICLE"
+    previous_drug: "DRUG"
+    start_s: 3000.0
+    stop_s: 7200.0
