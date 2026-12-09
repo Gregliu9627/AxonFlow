@@ -7,15 +7,18 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import sys
 
 import h5py
 import numpy as np
 from scipy.signal import welch
 
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
+if (_REPO_SRC / "maxone_mea" / "__init__.py").is_file() and str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
 
-BASE = "/data_store/data0000"
-RAW = f"{BASE}/groups/routed/raw"
-SETTINGS = f"{BASE}/settings"
+from maxone_mea.io import _discover_maxwell_datastore  # noqa: E402
+
 SPIKE_ONLY = "/assay/inputs/spike_only"
 # np.trapz was renamed to np.trapezoid in numpy 2.0; the project allows
 # numpy >= 1.26, so resolve whichever name this numpy provides.
@@ -167,13 +170,16 @@ def main() -> int:
     times_s = [float(item) for item in args.times_s.split(",") if item.strip()]
 
     with h5py.File(source, "r") as handle:
-        required = [RAW, f"{SETTINGS}/sampling", f"{SETTINGS}/hpf"]
+        base = _discover_maxwell_datastore(handle)
+        raw_path = f"{base}/groups/routed/raw"
+        settings_path = f"{base}/settings"
+        required = [raw_path, f"{settings_path}/sampling", f"{settings_path}/hpf"]
         missing = [path for path in required if path not in handle]
         if missing:
-            raise SystemExit(f"unsupported MaxOne H5; missing: {missing}")
-        raw = handle[RAW]
-        fs = float(scalar(handle, f"{SETTINGS}/sampling"))
-        hpf_hz = float(scalar(handle, f"{SETTINGS}/hpf"))
+            raise SystemExit(f"unsupported MaxOne/MaxTwo H5; missing: {missing}")
+        raw = handle[raw_path]
+        fs = float(scalar(handle, f"{settings_path}/sampling"))
+        hpf_hz = float(scalar(handle, f"{settings_path}/hpf"))
         # Missing spike_only is treated as unknown (None), never as False:
         # unknown refuses LFP eligibility instead of crashing with a KeyError.
         spike_only = as_bool(scalar(handle, SPIKE_ONLY)) if SPIKE_ONLY in handle else None
@@ -185,7 +191,7 @@ def main() -> int:
             for item in datasets
             if item["path"].lower().endswith(("/raw", "/sig", "/lfp"))
         ]
-        decision, reason = lfp_decision(hpf_hz, spike_only, RAW in handle)
+        decision, reason = lfp_decision(hpf_hz, spike_only, raw_path in handle)
         spectral = spectrum_rows(
             raw,
             fs,

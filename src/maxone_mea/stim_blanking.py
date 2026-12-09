@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .contracts import read_table
-from .io import DATASTORE, inspect_maxwell_h5
+from .io import _discover_maxwell_datastore, inspect_maxwell_h5, split_recording_paths
 
 
 PULSE_COLUMNS = (
@@ -43,33 +43,88 @@ def extract_maxwell_h5_pulses(
     default_stim_type: str = "electrical",
     default_blank_before_ms: float = 0.2,
     default_blank_after_ms: float = 1.5,
+    well: str | None = None,
+    rec: str | None = None,
+    reader_kwargs: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
-    """Extract hardware stimulation / TTL event timestamps stored inside a MaxOne H5."""
-    path = Path(h5_path).resolve()
-    info = inspect_maxwell_h5(path, hash_mode="none")
-    rec_id = str(recording_id or info.recording_id)
-    with h5py.File(path, "r") as handle:
-        events_path = f"{DATASTORE}/events"
-        if events_path not in handle:
-            return pd.DataFrame(columns=PULSE_COLUMNS)
-        ds = handle[events_path]
-        if len(ds) == 0:
-            return pd.DataFrame(columns=PULSE_COLUMNS)
-        data = ds[:]
+    """Extract hardware stimulation / TTL event timestamps stored inside MaxOne/MaxTwo H5(s)."""
+    from .io import extract_well_rec
 
-    names = set(data.dtype.names or ())
-    frame_field = "frameno" if "frameno" in names else ("frame" if "frame" in names else None)
-    if frame_field is None:
+    if well is None and rec is None and reader_kwargs:
+        well, rec = extract_well_rec(reader_kwargs)
+    parts = split_recording_paths(h5_path)
+    rec_id = str(recording_id or parts[0].stem)
+    all_times: list[np.ndarray] = []
+    time_offset_s = 0.0
+    for seg_path in parts:
+        info = inspect_maxwell_h5(seg_path, hash_mode="none", well=well, rec=rec)
+        if recording_id is None and time_offset_s == 0.0:
+            rec_id = str(info.recording_id)
+        with h5py.File(seg_path, "r") as handle:
+            datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+            events_path = f"{datastore}/events"
+            if events_path not in handle:
+                time_offset_s += float(info.duration_s)
+                continue
+            ds = handle[events_path]
+            if len(ds) == 0:
+                time_offset_s += float(info.duration_s)
+                continue
+            data = ds[:]
+            names = set(data.dtype.names or ())
+            frame_field = "frameno" if "frameno" in names else ("frame" if "frame" in names else None)
+            if frame_field is None:
+                time_offset_s += float(info.duration_s)
+                continue
+
+            # Exclude obvious non-stimulus assay text notes/comments when MaxLab stores
+            # message/eventtype annotations alongside hardware triggers.
+            keep_type = np.ones(len(data), dtype=bool)
+            if "message" in names:
+                msgs = [
+                    (v.decode("utf-8", errors="ignore") if isinstance(v, (bytes, np.bytes_)) else str(v)).strip().lower()
+                    for v in data["message"]
+                ]
+                keep_type &= np.array(
+                    [not (m and any(tok in m for tok in ("note", "comment", "phase", "wash", "baseline", "drug", "start", "stop")) and "stim" not in m and "pulse" not in m and "ttl" not in m) for m in msgs],
+                    dtype=bool,
+                )
+            if "eventtype" in names:
+                ev_types = data["eventtype"]
+                if ev_types.dtype.kind in {"S", "U", "O"}:
+                    et_strs = [
+                        (v.decode("utf-8", errors="ignore") if isinstance(v, (bytes, np.bytes_)) else str(v)).strip().lower()
+                        for v in ev_types
+                    ]
+                    keep_type &= np.array(
+                        [s not in {"note", "comment", "marker", "user_note", "assay_note", "phase"} for s in et_strs],
+                        dtype=bool,
+                    )
+
+            frames = np.asarray(data[frame_field], dtype=np.int64)
+            keep = keep_type & (frames >= info.raw_frame_start) & (frames < info.raw_frame_stop_exclusive)
+            frames = frames[keep]
+            has_frame_drops = (info.raw_frame_stop_exclusive - info.raw_frame_start) != info.n_frames
+            frame_nos_path = f"{datastore}/groups/routed/frame_nos"
+            frame_nos = (
+                np.asarray(handle[frame_nos_path][:], dtype=np.int64)
+                if has_frame_drops and len(frames) > 0 and frame_nos_path in handle
+                else None
+            )
+
+        if len(frames) > 0:
+            if frame_nos is not None and len(frame_nos) > 0:
+                sample_idx = np.clip(np.searchsorted(frame_nos, frames, side="left"), 0, len(frame_nos) - 1)
+                seg_times = time_offset_s + sample_idx.astype(float) / float(info.sampling_rate_hz)
+            else:
+                seg_times = time_offset_s + (frames - info.raw_frame_start) / float(info.sampling_rate_hz)
+            all_times.append(seg_times)
+        time_offset_s += float(info.duration_s)
+
+    if not all_times:
         return pd.DataFrame(columns=PULSE_COLUMNS)
 
-    frames = np.asarray(data[frame_field], dtype=np.int64)
-    keep = (frames >= info.raw_frame_start) & (frames < info.raw_frame_stop_exclusive)
-    frames = frames[keep]
-    if len(frames) == 0:
-        return pd.DataFrame(columns=PULSE_COLUMNS)
-
-    times_s = (frames - info.raw_frame_start) / float(info.sampling_rate_hz)
-    times_s = np.sort(np.unique(np.round(times_s, 6)))
+    times_s = np.sort(np.unique(np.round(np.concatenate(all_times), 6)))
     return pd.DataFrame(
         {
             "recording_id": rec_id,
@@ -187,11 +242,11 @@ def resolve_stimulus_pulses(
     parts: list[pd.DataFrame] = []
 
     if auto_read_h5_events and h5_path is not None:
-        path = Path(h5_path)
-        if path.is_file() and path.suffix.lower() in {".h5", ".hdf5"}:
+        h5_segments = split_recording_paths(h5_path)
+        if h5_segments and all(p.is_file() and p.suffix.lower() in {".h5", ".hdf5"} for p in h5_segments):
             try:
                 h5_pulses = extract_maxwell_h5_pulses(
-                    path,
+                    h5_path,
                     recording_id=rec_id,
                     default_blank_before_ms=default_blank_before_ms,
                     default_blank_after_ms=default_blank_after_ms,
@@ -345,11 +400,17 @@ def apply_stimulus_pulse_blanking(
     pulse_periods: np.ndarray,
     *,
     anchor_samples: int = 3,
+    adc_min: float | None = None,
+    adc_max: float | None = None,
+    max_right_scan_samples: int = 100,
 ) -> np.ndarray:
     """Bridge narrow stimulus artifact windows by smooth pre-filter ramp interpolation.
 
     Eliminates multi-hundred-count stimulation transients BEFORE zero-phase IIR
     band-pass filtering so no filter ringing leaks into the >=2 ms evoked window.
+    When the nominal right anchor is still pinned to an ADC rail (extended
+    recovery tail), scans outward up to ``max_right_scan_samples`` (5 ms at
+    20 kHz) to find an off-rail recovery sample or falls back to ``v_left``.
     """
     n_samples, _ = traces.shape
     if n_samples == 0 or len(pulse_periods) == 0:
@@ -364,6 +425,7 @@ def apply_stimulus_pulse_blanking(
     is_int = np.issubdtype(orig_dtype, np.integer)
     work = traces.astype(np.float32, copy=True)
     k_anchor = max(1, int(anchor_samples))
+    scan_cap = max(0, int(max_right_scan_samples))
 
     for idx in range(first, last):
         s_abs, e_abs = int(pulse_periods[idx, 0]), int(pulse_periods[idx, 1])
@@ -382,9 +444,88 @@ def apply_stimulus_pulse_blanking(
         has_left = left_end > left_start and loc_s >= 0
         has_right = right_end > right_start and loc_e <= n_samples
 
+        pinned_end_by_ch: dict[int, int] = {}
         if has_left and has_right:
             v_left = np.median(work[left_start:left_end], axis=0)
             v_right = np.median(work[right_start:right_end], axis=0)
+            if scan_cap > 0:
+                use_adc_rails = (
+                    adc_min is not None
+                    and adc_max is not None
+                    and float(adc_max) > float(adc_min)
+                    and (
+                        bool(np.issubdtype(orig_dtype, np.unsignedinteger))
+                        or float(np.median(v_left))
+                        > float(adc_min) + 0.05 * (float(adc_max) - float(adc_min))
+                    )
+                    and bool(
+                        np.all(
+                            (v_left >= float(adc_min) - 1.0)
+                            & (v_left <= float(adc_max) + 1.0)
+                        )
+                    )
+                )
+                # Always detect analog pre-amp flat-top clipping below digital rails too
+                right_win = work[right_start:right_end]
+                span_l = max(0, loc_s)
+                span_r = min(n_samples, loc_e)
+                if span_r > span_l and len(right_win) >= 2:
+                    span_min = np.min(work[span_l:span_r], axis=0)
+                    span_max = np.max(work[span_l:span_r], axis=0)
+                    right_flat = np.ptp(right_win, axis=0) == 0
+                    at_span_extreme = np.isclose(v_right, span_max) | np.isclose(v_right, span_min)
+                    analog_flat_pinned = right_flat & at_span_extreme & (np.abs(v_right - v_left) > 50.0)
+                else:
+                    analog_flat_pinned = np.zeros(work.shape[1], dtype=bool)
+                if use_adc_rails:
+                    rail_pinned = (v_right <= float(adc_min)) | (v_right >= float(adc_max))
+                    pinned = rail_pinned | analog_flat_pinned
+                else:
+                    pinned = analog_flat_pinned
+                if np.any(pinned):
+                    next_loc_s = (
+                        int(pulse_periods[idx + 1, 0]) - int(chunk_start_frame)
+                        if (idx + 1) < len(pulse_periods)
+                        else n_samples
+                    )
+                    scan_limit = min(n_samples, right_start + scan_cap, max(right_start, next_loc_s))
+                    for ch in np.flatnonzero(pinned):
+                        pinned_val = float(v_right[ch])
+                        base_val = float(v_left[ch])
+                        excursion = abs(pinned_val - base_val)
+                        settle_tol = max(25.0, 0.15 * excursion)
+                        slope_val_tol = max(40.0, 0.25 * excursion)
+                        found = False
+                        first_off_pos: int | None = None
+                        for pos in range(right_start, scan_limit):
+                            val = float(work[pos, ch])
+                            if use_adc_rails and (pinned_val <= float(adc_min) or pinned_val >= float(adc_max)):
+                                off_rail = val > float(adc_min) and val < float(adc_max)
+                            else:
+                                off_rail = not np.isclose(val, pinned_val)
+                            if not off_rail:
+                                continue
+                            if first_off_pos is None:
+                                first_off_pos = int(pos)
+                            dev = abs(val - base_val)
+                            next_val = float(work[min(scan_limit - 1, pos + 1), ch])
+                            settled = (dev <= settle_tol) or (
+                                dev <= slope_val_tol and abs(next_val - val) <= 5.0
+                            )
+                            if settled:
+                                end_p = min(scan_limit, pos + k_anchor)
+                                v_right[ch] = float(np.median(work[pos:end_p, ch]))
+                                pinned_end_by_ch[int(ch)] = int(pos)
+                                found = True
+                                break
+                        if not found:
+                            if first_off_pos is not None:
+                                tail_start = max(first_off_pos, scan_limit - k_anchor)
+                                v_right[ch] = float(np.median(work[tail_start:scan_limit, ch]))
+                                pinned_end_by_ch[int(ch)] = int(tail_start)
+                            else:
+                                v_right[ch] = v_left[ch]
+                                pinned_end_by_ch[int(ch)] = int(scan_limit)
         elif has_left:
             v_left = np.median(work[left_start:left_end], axis=0)
             v_right = v_left
@@ -402,6 +543,20 @@ def apply_stimulus_pulse_blanking(
             alpha = (np.arange(write_l + chunk_start_frame, write_r + chunk_start_frame, dtype=np.float32) - s_abs + 0.5) / float(span_len)
             smooth_t = 0.5 * (1.0 - np.cos(np.pi * alpha))[:, None]
             work[write_l:write_r] = (1.0 - smooth_t) * v_left[None, :] + smooth_t * v_right[None, :]
+        if pinned_end_by_ch:
+            # Extend each rail-pinned channel's smooth bridge through its off-rail recovery
+            # sample so no unblanked rail plateau leaks into the subsequent IIR filter.
+            for ch, ext_end in pinned_end_by_ch.items():
+                ch_r = min(n_samples, max(write_r, int(ext_end)))
+                ext_span = max(1, (chunk_start_frame + ch_r) - s_abs)
+                if ch_r > write_l:
+                    alpha_ch = (
+                        np.arange(write_l + chunk_start_frame, ch_r + chunk_start_frame, dtype=np.float32)
+                        - s_abs
+                        + 0.5
+                    ) / float(ext_span)
+                    smooth_ch = 0.5 * (1.0 - np.cos(np.pi * alpha_ch))
+                    work[write_l:ch_r, ch] = (1.0 - smooth_ch) * v_left[ch] + smooth_ch * v_right[ch]
 
     if is_int:
         info = np.iinfo(orig_dtype)
@@ -409,10 +564,16 @@ def apply_stimulus_pulse_blanking(
     return work.astype(orig_dtype, copy=False)
 
 
-from spikeinterface.preprocessing.basepreprocessor import (
-    BasePreprocessor,
-    BasePreprocessorSegment,
-)
+try:
+    from spikeinterface.preprocessing.basepreprocessor import (
+        BasePreprocessor,
+        BasePreprocessorSegment,
+    )
+    _HAS_SPIKEINTERFACE = True
+except ImportError:
+    BasePreprocessor = object  # type: ignore[misc,assignment]
+    BasePreprocessorSegment = object  # type: ignore[misc,assignment]
+    _HAS_SPIKEINTERFACE = False
 
 
 class StimulusBlankingSegment(BasePreprocessorSegment):
@@ -423,10 +584,19 @@ class StimulusBlankingSegment(BasePreprocessorSegment):
         parent_recording_segment,
         pulse_periods: np.ndarray,
         margin: int,
+        *,
+        adc_min: float | None = None,
+        adc_max: float | None = None,
+        anchor_samples: int = 5,
+        max_right_scan_samples: int = 100,
     ) -> None:
         super().__init__(parent_recording_segment)
         self._pulse_periods = pulse_periods
         self._margin = int(margin)
+        self._adc_min = float(adc_min) if adc_min is not None else None
+        self._adc_max = float(adc_max) if adc_max is not None else None
+        self._anchor_samples = int(anchor_samples)
+        self._max_right_scan_samples = int(max_right_scan_samples)
 
     def get_traces(self, start_frame, end_frame, channel_indices):
         n_total = int(self.get_num_samples())
@@ -439,6 +609,10 @@ class StimulusBlankingSegment(BasePreprocessorSegment):
             padded,
             chunk_start_frame=pad_start,
             pulse_periods=self._pulse_periods,
+            anchor_samples=self._anchor_samples,
+            adc_min=self._adc_min,
+            adc_max=self._adc_max,
+            max_right_scan_samples=self._max_right_scan_samples,
         )
         return blanked[start - pad_start : end - pad_start]
 
@@ -452,22 +626,46 @@ class StimulusBlankingRecording(BasePreprocessor):
         self,
         recording,
         pulse_periods: list[list[int]] | np.ndarray = (),
+        adc_min: float | None = None,
+        adc_max: float | None = None,
+        anchor_samples: int = 5,
+        max_right_scan_samples: int = 100,
     ) -> None:
+        if not _HAS_SPIKEINTERFACE:
+            raise ImportError(
+                "spikeinterface is required to construct StimulusBlankingRecording"
+            )
         super().__init__(recording)
         periods_arr = (
             np.asarray(pulse_periods, dtype=np.int64).reshape(-1, 2)
             if len(pulse_periods)
             else np.empty((0, 2), dtype=np.int64)
         )
+        anchor_k = max(1, int(anchor_samples))
+        scan_k = max(0, int(max_right_scan_samples))
+        adc_min_f = float(adc_min) if adc_min is not None else None
+        adc_max_f = float(adc_max) if adc_max is not None else None
         max_span = int(np.max(periods_arr[:, 1] - periods_arr[:, 0])) if len(periods_arr) else 0
-        margin = max_span + 8
+        margin = max_span + anchor_k + scan_k + 8
         for parent_segment in recording._recording_segments:
             self.add_recording_segment(
-                StimulusBlankingSegment(parent_segment, pulse_periods=periods_arr, margin=margin)
+                StimulusBlankingSegment(
+                    parent_segment,
+                    pulse_periods=periods_arr,
+                    margin=margin,
+                    adc_min=adc_min_f,
+                    adc_max=adc_max_f,
+                    anchor_samples=anchor_k,
+                    max_right_scan_samples=scan_k,
+                )
             )
         self._kwargs = {
             "recording": recording,
             "pulse_periods": periods_arr.tolist(),
+            "adc_min": adc_min_f,
+            "adc_max": adc_max_f,
+            "anchor_samples": anchor_k,
+            "max_right_scan_samples": scan_k,
         }
 
 
@@ -483,7 +681,22 @@ def wrap_stimulus_blanking_recording(
     periods = pulse_blanking_frame_periods(pulses, recording_id, fs, n_frames, config)
     if len(periods) == 0:
         return recording
-    return StimulusBlankingRecording(recording, pulse_periods=periods)
+    cfg = dict(config or {})
+    art_cfg = cfg.get("artifacts", {}) if isinstance(cfg.get("artifacts"), dict) else {}
+    adc_min = cfg.get("adc_min_count", cfg.get("adc_min", art_cfg.get("adc_min_count")))
+    adc_max = cfg.get("adc_max_count", cfg.get("adc_max", art_cfg.get("adc_max_count")))
+    anchor_samples = int(cfg.get("stim_blank_anchor_samples", cfg.get("anchor_samples", 5)))
+    max_right_scan_samples = int(
+        cfg.get("stim_blank_max_right_scan_samples", cfg.get("max_right_scan_samples", 100))
+    )
+    return StimulusBlankingRecording(
+        recording,
+        pulse_periods=periods,
+        adc_min=adc_min,
+        adc_max=adc_max,
+        anchor_samples=anchor_samples,
+        max_right_scan_samples=max_right_scan_samples,
+    )
 
 
 def audit_optogenetic_becquerel_artifact(

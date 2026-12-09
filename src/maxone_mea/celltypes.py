@@ -101,14 +101,22 @@ def _canonical_waveform(
 
     Normalizing before shape-slope calculation prevents electrode distance,
     native gain, and SNR from being folded into a nominally shape-only feature.
-    Positive-dominant waveforms are sign-flipped to the trough-first canonical
-    orientation; the flip is returned so it can be recorded per unit as
-    ``waveform_was_inverted`` instead of happening silently.
+    Genuine positive-first waveforms (positive extremum preceding the negative
+    trough, or monophasic positive spikes where ``|min| < 0.25 * |max|``) are
+    sign-flipped to the trough-first canonical orientation; trough-first
+    biphasic spikes whose repolarization overshoot exceeds trough depth are NOT
+    flipped upside down. The flip is returned as ``waveform_was_inverted``.
     """
     native = np.asarray(waveform, dtype=float).copy()
     baseline_n = max(1, min(5, len(native) // 5))
     native -= np.median(native[:baseline_n])
-    inverted = bool(abs(np.max(native)) > abs(np.min(native)))
+    if native.size == 0 or not np.isfinite(native).all():
+        return native, np.full_like(native, np.nan), np.nan, False
+    idx_min = int(np.argmin(native))
+    idx_max = int(np.argmax(native))
+    amp_min = abs(float(native[idx_min]))
+    amp_max = abs(float(native[idx_max]))
+    inverted = bool(amp_max > amp_min and (idx_max < idx_min or amp_min < 0.25 * amp_max))
     if inverted:
         native = -native
     trough_amplitude = float(abs(np.min(native)))
@@ -154,7 +162,8 @@ def _interpolated_waveform_shape_features(
         float(time_ms[-1]),
         (len(time_ms) - 1) * int(upsample_factor) + 1,
     )
-    fine_values = CubicSpline(time_ms, values)(fine_time_ms)
+    spline = CubicSpline(time_ms, values)
+    fine_values = spline(fine_time_ms)
 
     reasons: list[str] = []
     edge_count = max(2, int(upsample_factor))
@@ -199,11 +208,21 @@ def _interpolated_waveform_shape_features(
             reasons.append("half_width_crossing_missing")
 
     peak_to_trough_ratio = peak_height / trough_depth if trough_depth > 0 else np.nan
-    normalized_slope = (
-        (peak - trough) / trough_depth / trough_to_peak_ms
-        if trough_depth > 0 and trough_to_peak_ms > 0
-        else np.nan
-    )
+    if trough_depth > 0 and peak_index > trough_index:
+        # Peak instantaneous rising repolarization rate normalized by trough depth:
+        # strictly invariant to linear amplitude scaling yet geometrically distinct
+        # from the secant identity (1 + peak_to_trough_ratio) / trough_to_peak_ms.
+        rising_deriv = np.asarray(
+            spline(fine_time_ms[trough_index : peak_index + 1], 1), dtype=float
+        )
+        max_rising_slope = float(np.max(rising_deriv)) if rising_deriv.size else np.nan
+        normalized_slope = (
+            max_rising_slope / trough_depth
+            if np.isfinite(max_rising_slope) and max_rising_slope > 0
+            else np.nan
+        )
+    else:
+        normalized_slope = np.nan
     if not np.isfinite(peak_to_trough_ratio):
         reasons.append("nonfinite_peak_to_trough_ratio")
     if (
@@ -367,27 +386,41 @@ def extract_template_features(
     locations = analyzer.get_extension("unit_locations").get_data()
     channel_ids = np.asarray(analyzer.channel_ids)
     channel_locations = np.asarray(analyzer.get_channel_locations(), dtype=float)
+    analyzer_rec = getattr(analyzer, "recording", None)
+    has_scale = bool(
+        getattr(analyzer, "return_in_uV", getattr(analyzer, "return_scaled", False))
+        and (
+            analyzer_rec is None
+            or getattr(analyzer_rec, "has_scaleable_traces", lambda: True)()
+        )
+    )
+    amplitude_unit = "uV" if has_scale else "adc_counts"
     rows: list[dict[str, Any]] = []
     normalized_waveforms: list[np.ndarray] = []
     for unit_index, unit_id in enumerate(analyzer.unit_ids):
         template = np.asarray(templates[unit_index], dtype=float)
         channel_ptp = np.ptp(template, axis=0)
         main_index = int(np.argmax(channel_ptp))
-        native, _, _, _ = _canonical_waveform(template[:, main_index])
+        native, _, _, inverted = _canonical_waveform(template[:, main_index])
         normalized_waveforms.append(_pca_normalized_waveform(template[:, main_index]))
         features = _waveform_shape_features(
-            native,
+            template[:, main_index],
             analyzer.sampling_frequency,
             upsample_factor=waveform_upsample_factor,
         )
+        features["waveform_polarity"] = (
+            "positive_first_inverted" if inverted else "negative_trough_first"
+        )
 
         distances = np.linalg.norm(channel_locations - channel_locations[main_index][None, :], axis=1)
-        weights = np.maximum(channel_ptp, 0.0)
+        main_ptp = float(channel_ptp[main_index])
+        spread_thresh = 0.10 * main_ptp
+        weights = np.where(channel_ptp >= spread_thresh, np.maximum(channel_ptp, 0.0), 0.0)
         weight_sum = float(weights.sum())
         spatial_spread_um = (
             float(np.sqrt(np.sum(weights * distances**2) / weight_sum)) if weight_sum > 0 else np.nan
         )
-        footprint_threshold = 0.2 * float(channel_ptp[main_index])
+        footprint_threshold = 0.2 * main_ptp
         footprint_channel_count_20pct = int(np.sum(channel_ptp >= footprint_threshold))
         rows.append(
             {
@@ -399,16 +432,44 @@ def extract_template_features(
                 "unit_y_um": float(locations[unit_index, 1]),
                 "spatial_spread_um": spatial_spread_um,
                 "footprint_channel_count_20pct": footprint_channel_count_20pct,
+                "amplitude_unit": amplitude_unit,
                 **features,
             }
         )
 
-    result = pd.DataFrame(rows)
+    if rows:
+        result = pd.DataFrame(rows)
+    else:
+        result = pd.DataFrame(
+            columns=[
+                "unit_id",
+                "main_channel_id",
+                "main_channel_x_um",
+                "main_channel_y_um",
+                "unit_x_um",
+                "unit_y_um",
+                "spatial_spread_um",
+                "footprint_channel_count_20pct",
+                "amplitude_unit",
+                "trough_to_peak_ms",
+                "half_width_ms",
+                "trough_to_peak_ms_upsampled",
+                "negative_half_width_ms_upsampled",
+                "peak_to_trough_ratio_upsampled",
+                "repolarization_slope_per_ms",
+                "waveform_valid",
+                "waveform_metric_valid",
+            ]
+        )
     matrix = np.asarray(normalized_waveforms, dtype=float)
     valid = np.isfinite(matrix).all(axis=1) if len(matrix) else np.zeros(0, dtype=bool)
     fit = valid.copy()
     if fit_unit_ids is not None:
         fit &= np.isin(np.asarray(analyzer.unit_ids).astype(str), list(fit_unit_ids))
+    if "waveform_valid" in result.columns and len(fit):
+        valid_wf = result["waveform_valid"].fillna(False).to_numpy(bool)
+        if int(np.count_nonzero(fit & valid_wf)) >= 2:
+            fit &= valid_wf
     max_components = min(5, max(0, int(fit.sum()) - 1), matrix.shape[1] if matrix.ndim == 2 else 0)
     for component in range(1, 6):
         result[f"waveform_pc{component}"] = np.nan
@@ -420,16 +481,39 @@ def extract_template_features(
         ]
     )
     if max_components:
-        pca = PCA(n_components=max_components, random_state=0)
-        scores = pca.fit(matrix[fit]).transform(matrix[valid])
-        for component in range(max_components):
+        # Align valid waveforms to their trough sample on the shared interior span before PCA,
+        # preventing small spike-time jitter from masquerading as waveform morphology.
+        n_samp = matrix.shape[1]
+        sample_idx = np.arange(n_samp, dtype=float)
+        valid_indices = np.flatnonzero(valid)
+        troughs = np.array([int(np.argmin(matrix[i])) for i in valid_indices], dtype=int)
+        fit_troughs = troughs[fit[valid_indices]]
+        left_span = int(np.min(fit_troughs)) if len(fit_troughs) else 0
+        right_span = int(np.min((n_samp - 1) - fit_troughs)) if len(fit_troughs) else 0
+        if left_span + right_span >= 4:
+            rel_grid = np.arange(-left_span, right_span + 1, dtype=float)
+            aligned_valid = np.vstack(
+                [
+                    np.interp(rel_grid, sample_idx - float(troughs[pos]), matrix[i])
+                    for pos, i in enumerate(valid_indices)
+                ]
+            )
+            fit_in_valid = fit[valid_indices]
+            use_components = min(max_components, aligned_valid.shape[1])
+            pca = PCA(n_components=use_components, random_state=0)
+            scores = pca.fit(aligned_valid[fit_in_valid]).transform(aligned_valid)
+        else:
+            use_components = max_components
+            pca = PCA(n_components=use_components, random_state=0)
+            scores = pca.fit(matrix[fit]).transform(matrix[valid])
+        for component in range(use_components):
             result.loc[valid, f"waveform_pc{component + 1}"] = scores[:, component]
         pca_diagnostics = pd.DataFrame(
             {
-                "component": np.arange(1, max_components + 1),
+                "component": np.arange(1, use_components + 1),
                 "explained_variance_fraction": pca.explained_variance_ratio_,
                 "n_pca_fit_units": int(fit.sum()),
-                "selected_for_default_clustering": (np.arange(1, max_components + 1) <= 3),
+                "selected_for_default_clustering": (np.arange(1, use_components + 1) <= 3),
             }
         )
     result.attrs["waveform_pca_explained_variance"] = pca_diagnostics
@@ -443,6 +527,7 @@ WAVEFORM_PCA_COLUMNS = [f"waveform_pc{component}" for component in range(1, 6)]
 def pool_waveform_tables(
     tables: list[pd.DataFrame],
     fallback_recording_ids: list[str] | None = None,
+    recordings: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Concatenate per-recording waveform tables into one keyed cohort."""
     if not tables:
@@ -483,6 +568,19 @@ def pool_waveform_tables(
         raise ValueError("recording_id/unit_id keys are not unique across waveform tables")
     if "quality_tier" not in combined:
         raise ValueError("Waveform tables must include quality_tier")
+    if recordings is not None and not recordings.empty and "recording_id" in recordings.columns:
+        meta_cols = [
+            col
+            for col in ("subject_id", "animal_id", "donor_id")
+            if col in recordings.columns and col not in combined.columns
+        ]
+        if meta_cols:
+            rec_meta = (
+                recordings[["recording_id", *meta_cols]]
+                .assign(recording_id=recordings["recording_id"].astype(str))
+                .drop_duplicates("recording_id")
+            )
+            combined = combined.merge(rec_meta, on="recording_id", how="left", validate="many_to_one")
     return combined
 
 
@@ -575,6 +673,13 @@ def refit_pooled_waveform_pca(
         trough_time = float(times[int(np.argmin(values))])
         aligned_parts.append((str(unit_key), times - trough_time, values))
     fit_parts = [part for part in aligned_parts if fit_unit_ids is None or part[0] in fit_unit_ids]
+    if "waveform_valid" in combined.columns:
+        valid_wf_ids = set(
+            combined.loc[combined["waveform_valid"].fillna(False).astype(bool), "unit_id"].astype(str)
+        )
+        valid_fit_parts = [part for part in fit_parts if part[0] in valid_wf_ids]
+        if len(valid_fit_parts) >= 2:
+            fit_parts = valid_fit_parts
     if len(fit_parts) < 2:
         return (
             combined.drop(
@@ -1371,25 +1476,43 @@ def cluster_waveform_features_detailed(
     diagnostic_table["bic_improvement_vs_k1"] = np.nan
     diagnostic_table["null_bic"] = np.nan
     diagnostic_table["null_bic_covariance_type"] = pd.NA
-    best_null_bic, best_null_family, _ = best_k1_null_bic(
-        alt_values,
-        covariance_types=covariance_types,
-        seed=random_seed,
-        gmm_reg_covar=float(config.get("gmm_reg_covar", 1e-6)),
-        gmm_n_init=20,
-    )
-    if np.isfinite(best_null_bic):
-        target = (
-            diagnostic_table["method"].eq("gmm")
-            & diagnostic_table["feature_set"].eq(primary_feature_set)
-            & diagnostic_table["fit_cohort"].eq(primary_fit_cohort)
-            & diagnostic_table["bic"].notna()
+    gmm_reg = float(config.get("gmm_reg_covar", 1e-6))
+    for (fset_name, cohort_name), grp_idx in diagnostic_table.groupby(
+        ["feature_set", "fit_cohort"], sort=False, observed=True
+    ).groups.items():
+        if fset_name == primary_feature_set and cohort_name == primary_fit_cohort:
+            mat = alt_values
+        else:
+            f_cols = feature_sets.get(str(fset_name))
+            c_mask = cohorts.get(str(cohort_name))
+            if not f_cols or c_mask is None:
+                continue
+            finite_m = np.isfinite(table[f_cols].to_numpy(float)).all(axis=1)
+            sub_mask = c_mask & finite_m & assignment_mask
+            sub_idx = table.index[sub_mask]
+            if len(sub_idx) < 2:
+                continue
+            sub_scaler = scaler_factory()
+            sub_weights = waveform_feature_weights(str(fset_name), f_cols, config)
+            mat = sub_scaler.fit_transform(table.loc[sub_idx, f_cols]) * sub_weights
+        n_bic, n_fam, _ = best_k1_null_bic(
+            mat,
+            covariance_types=covariance_types,
+            seed=random_seed,
+            gmm_reg_covar=gmm_reg,
+            gmm_n_init=20,
         )
-        diagnostic_table.loc[target, "bic_improvement_vs_k1"] = (
-            best_null_bic - diagnostic_table.loc[target, "bic"]
-        )
-        diagnostic_table.loc[target, "null_bic"] = best_null_bic
-        diagnostic_table.loc[target, "null_bic_covariance_type"] = best_null_family
+        if np.isfinite(n_bic):
+            sub_target = (
+                diagnostic_table.index.isin(grp_idx)
+                & diagnostic_table["method"].eq("gmm")
+                & diagnostic_table["bic"].notna()
+            )
+            diagnostic_table.loc[sub_target, "bic_improvement_vs_k1"] = (
+                n_bic - diagnostic_table.loc[sub_target, "bic"]
+            )
+            diagnostic_table.loc[sub_target, "null_bic"] = n_bic
+            diagnostic_table.loc[sub_target, "null_bic_covariance_type"] = n_fam
 
     diagnostic_table = add_scientific_gates(diagnostic_table, gate_thresholds)
     min_size = _minimum_cluster_size(len(alt_indices), config)

@@ -1,0 +1,11 @@
+include LICENSE
+include VERSION
+include CHANGELOG.md
+include README.md
+include environment.yml
+recursive-include configs *.yaml
+recursive-include templates *.yaml
+recursive-include scripts *.py
+recursive-include workflows *.py
+recursive-include tests *.py
+recursive-include docs *

@@ -20,9 +20,141 @@ from sklearn.preprocessing import RobustScaler
 
 from ..group import _bh_adjust
 
+bh_adjust = _bh_adjust
+
 _ENTITY_LEVEL_FORBIDDEN_COLUMNS = frozenset(
     {"unit_id", "unit_key", "channel_id", "electrode_id", "spike_index"}
 )
+
+_NON_ENDPOINT_NUMERIC_COLS = frozenset(
+    {
+        "inference_unit_id",
+        "inference_unit_type",
+        "group",
+        "analysis_label",
+        "treatment_arm",
+        "n_recordings_in_unit",
+        "n_entities_aggregated",
+        "n_observable_entities",
+        "start_s",
+        "stop_s",
+        "center_s",
+        "declared_start_s",
+        "declared_stop_s",
+        "declared_duration_s",
+        "in_recording_duration_s",
+        "valid_duration_s",
+        "excluded_duration_s",
+        "n_valid_intervals",
+        "n_spikes",
+        "n_bursts",
+        "n_clean_pulses",
+        "n_scheduled_pulses",
+        "concentration_nM",
+        "valid_fraction",
+        "epoch_time_offset_s",
+        "epoch_rel_start_s",
+        "epoch_rel_stop_s",
+        "epoch_bin_index",
+        "time_bin_index",
+        "vehicle_match_n_obs",
+    }
+)
+_NON_ENDPOINT_SUFFIXES = (
+    "_baseline",
+    "_expected_rundown",
+    "_within_entity_scaled",
+)
+
+
+def _is_default_endpoint_column(df: pd.DataFrame, col: str, extra_exclude: set[str] | None = None) -> bool:
+    if col in _NON_ENDPOINT_NUMERIC_COLS or (extra_exclude and col in extra_exclude):
+        return False
+    if any(col.endswith(sfx) for sfx in _NON_ENDPOINT_SUFFIXES):
+        return False
+    return bool(pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]))
+
+
+def _wilcoxon_two_sided_exact_ties(deltas: np.ndarray) -> float:
+    """Exact two-sided signed-rank p-value with zero-tie pre-filtering & small-N tie exactness.
+
+    Pre-filters zero differences so SciPy never abandons the exact distribution on a single
+    zero tie, and enumerates all 2^k sign combinations for k <= 16 so rank ties at small N
+    remain mathematically exact rather than falling back to an anti-conservative normal approx.
+    """
+    arr = np.asarray(deltas, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    nz = arr[np.abs(arr) > 1e-12]
+    k = len(nz)
+    if k == 0:
+        return 1.0
+    if k <= 16:
+        ranks = stats.rankdata(np.abs(nz), method="average")
+        w_obs = abs(float(np.sum(np.sign(nz) * ranks)))
+        masks = np.arange(1 << k, dtype=np.uint32)[:, None]
+        bits = (masks >> np.arange(k, dtype=np.uint32)) & np.uint32(1)
+        signs = np.where(bits == 1, 1.0, -1.0)
+        w_all = np.abs(signs @ ranks)
+        return float(np.mean(w_all >= w_obs - 1e-12))
+    return float(stats.wilcoxon(nz, zero_method="wilcox", alternative="two-sided").pvalue)
+
+
+def _stratified_partially_paired_permutation_p(
+    d_veh_p: np.ndarray,
+    d_trt_p: np.ndarray,
+    d_veh_u: np.ndarray,
+    d_trt_u: np.ndarray,
+    *,
+    n_perm: int = 9999,
+    seed: int = 0,
+) -> float:
+    """Block-stratified rank permutation test for partially-paired two-arm contrasts.
+
+    Independently flips arm signs within each paired biological subject (P) and
+    permutes arm labels across the disjoint unpaired biological subjects (U_V, U_T),
+    never pooling the same subject into both arms of an independent-samples test.
+    """
+    n_p = len(d_veh_p)
+    n_uv = len(d_veh_u)
+    n_ut = len(d_trt_u)
+    pooled = np.concatenate([d_veh_p, d_trt_p, d_veh_u, d_trt_u]).astype(float)
+    if len(pooled) == 0 or np.allclose(pooled, pooled[0]):
+        return 1.0
+    ranks = stats.rankdata(pooled, method="average")
+    r_veh_p = ranks[:n_p]
+    r_trt_p = ranks[n_p : 2 * n_p]
+    r_u = ranks[2 * n_p :]
+    r_p_diff = r_trt_p - r_veh_p
+    w_u = (2.0 * n_uv * n_ut) / float(n_uv + n_ut)
+    n_u = n_uv + n_ut
+    sum_r_u = float(np.sum(r_u))
+    scale_u = w_u * (float(n_u) / float(n_ut * n_uv))
+    offset_u = w_u * (sum_r_u / float(n_uv))
+    t_obs = abs(float(np.sum(r_p_diff)) + float(np.sum(r_u[n_uv:])) * scale_u - offset_u)
+
+    rng = np.random.default_rng(int(seed))
+    signs = rng.choice(np.array([-1.0, 1.0]), size=(n_perm, n_p))
+    t_p_perm = signs @ r_p_diff
+    keys = rng.random((n_perm, n_u))
+    trt_idx = np.argpartition(keys, n_ut - 1, axis=1)[:, :n_ut]
+    sum_trt_u_perm = np.sum(r_u[trt_idx], axis=1)
+    t_u_perm = sum_trt_u_perm * scale_u - offset_u
+    t_perm = np.abs(t_p_perm + t_u_perm)
+    return float((1 + int(np.count_nonzero(t_perm >= t_obs - 1e-12))) / float(n_perm + 1))
+
+
+def _hodges_lehmann(values: np.ndarray) -> float:
+    """True Hodges-Lehmann location estimator (median of all pairwise Walsh averages)."""
+    arr = np.asarray(values, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n = len(arr)
+    if n == 0:
+        return float("nan")
+    if n == 1:
+        return float(arr[0])
+    i_idx, j_idx = np.triu_indices(n)
+    walsh = 0.5 * (arr[i_idx] + arr[j_idx])
+    return float(np.median(walsh))
 
 
 def assert_inference_unit_table(
@@ -30,6 +162,8 @@ def assert_inference_unit_table(
     *,
     unit_column: str = "inference_unit_id",
     label_column: str = "analysis_label",
+    stratum_columns: Sequence[str] = ("treatment_arm", "group"),
+    extra_stratum_columns: Sequence[str] = (),
 ) -> None:
     """Refuse tables at neuron/electrode granularity or with unaggregated repeated slices."""
     if table is None or table.empty:
@@ -44,11 +178,15 @@ def assert_inference_unit_table(
     for req in (unit_column, label_column):
         if req not in table.columns:
             raise ValueError(f"Inference table is missing required column {req!r}")
-    dups = table.duplicated([unit_column, label_column], keep=False)
+    all_strata = list(dict.fromkeys([*stratum_columns, *extra_stratum_columns]))
+    dedup_cols = [unit_column, label_column] + [
+        c for c in all_strata if c in table.columns and c not in {unit_column, label_column}
+    ]
+    dups = table.duplicated(dedup_cols, keep=False)
     if dups.any():
-        offending = table.loc[dups, [unit_column, label_column]].drop_duplicates().to_dict(orient="records")
+        offending = table.loc[dups, dedup_cols].drop_duplicates().to_dict(orient="records")
         raise ValueError(
-            f"Pseudoreplication violation: multiple rows share the same ({unit_column}, {label_column}): "
+            f"Pseudoreplication violation: multiple rows share the same {tuple(dedup_cols)}: "
             f"{offending[:5]}. Roll multiple slices/recordings per animal up to one row per subject first."
         )
 
@@ -153,14 +291,25 @@ class SubjectInferenceEngine:
             c for c in df.columns if c not in exclude_meta and pd.api.types.is_bool_dtype(df[c])
         ]
 
-        # Stage A: Collapse entity rows (units / electrodes) within each (recording_id, analysis_label)
+        # Stage A: Collapse entity rows (units / electrodes) within each (recording_id, analysis_label).
+        # If multiple windows share the same (recording_id, analysis_label, entity), collapse windows
+        # per entity first so high-activity units cannot outvote sparse units across windows.
         if entity_cols:
             ent_col = entity_cols[0]
+            if df.duplicated(["recording_id", "analysis_label", ent_col]).any():
+                unit_agg_spec: dict[str, Any] = {c: "mean" for c in numeric_cols + bool_cols}
+                unit_level = (
+                    df.groupby(["recording_id", "analysis_label", ent_col], observed=True)
+                    .agg(unit_agg_spec)
+                    .reset_index()
+                )
+            else:
+                unit_level = df
             agg_spec: dict[str, Any] = {c: entity_agg for c in numeric_cols}
             for bc in bool_cols:
                 agg_spec[bc] = "mean"
             rec_level = (
-                df.groupby(["recording_id", "analysis_label"], observed=True)
+                unit_level.groupby(["recording_id", "analysis_label"], observed=True)
                 .agg(agg_spec)
                 .reset_index()
             )
@@ -221,25 +370,30 @@ class SubjectInferenceEngine:
         merged["inference_unit_id"] = merged[self.unit_source_column].astype(str)
         merged["inference_unit_type"] = self.inference_unit_type
 
-        # Stage B: Collapse multiple slices/recordings per animal (inference_unit_id) by mean
-        group_keys = ["inference_unit_id", "inference_unit_type", "group", "analysis_label"] + [
-            c for c in passthrough_recording_cols if c in merged.columns
-        ]
+        # Stage B: 3-stage rollup when subject_id combines slices with multiple technical recordings
+        extra_pass = [c for c in passthrough_recording_cols if c in merged.columns]
+        group_keys = ["inference_unit_id", "inference_unit_type", "group", "analysis_label", *extra_pass]
         meas_cols = [
             c
             for c in merged.columns
             if c not in set(group_keys) | {"recording_id", "experimental_unit_id", "subject_id", "event_id", "window_id", "condition", "phase", "role"}
             and pd.api.types.is_numeric_dtype(merged[c])
         ]
-        subject_df = merged.groupby(group_keys, observed=True)[meas_cols].mean().reset_index()
+        if self.unit_source_column == "subject_id" and "experimental_unit_id" in merged.columns:
+            slice_keys = ["inference_unit_id", "inference_unit_type", "experimental_unit_id", "group", "analysis_label", *extra_pass]
+            slice_df = merged.groupby(slice_keys, observed=True)[meas_cols].mean().reset_index()
+            subject_df = slice_df.groupby(group_keys, observed=True)[meas_cols].mean().reset_index()
+        else:
+            subject_df = merged.groupby(group_keys, observed=True)[meas_cols].mean().reset_index()
+        count_keys = ["inference_unit_id", "group", "analysis_label", *extra_pass]
         n_slices = (
-            merged.groupby(["inference_unit_id", "analysis_label"], observed=True)["recording_id"]
+            merged.groupby(count_keys, observed=True)["recording_id"]
             .nunique()
             .rename("n_recordings_in_unit")
             .reset_index()
         )
-        subject_df = subject_df.merge(n_slices, on=["inference_unit_id", "analysis_label"], how="left")
-        assert_inference_unit_table(subject_df)
+        subject_df = subject_df.merge(n_slices, on=count_keys, how="left")
+        assert_inference_unit_table(subject_df, extra_stratum_columns=extra_pass)
         return subject_df
 
     def paired_contrasts(
@@ -249,95 +403,127 @@ class SubjectInferenceEngine:
         *,
         endpoints: Sequence[str] | None = None,
         group_filter: str | None = None,
+        stratify_by: Sequence[str] | None = None,
     ) -> pd.DataFrame:
         """Within-subject paired Wilcoxon & Hodges-Lehmann contrasts with underpowered N gating."""
-        assert_inference_unit_table(inference_table)
+        assert_inference_unit_table(inference_table, extra_stratum_columns=stratify_by or ())
         work = inference_table.copy()
         if group_filter is not None:
             work = work.loc[work["group"].astype(str) == str(group_filter)].copy()
 
-        meta = {
-            "inference_unit_id",
-            "inference_unit_type",
-            "group",
-            "analysis_label",
-            "treatment_arm",
-            "n_recordings_in_unit",
-            "n_entities_aggregated",
-            "n_observable_entities",
-        }
-        cols = list(endpoints) if endpoints is not None else [
-            c for c in work.columns if c not in meta and pd.api.types.is_numeric_dtype(work[c])
-        ]
+        strat_cols = [c for c in (stratify_by or ()) if c in work.columns]
+        # Auto-stratify by treatment_arm on split-animal block designs where the
+        # same animal contributes sibling slices to different treatment arms, and
+        # by group when a split-subject/isogenic donor spans multiple groups.
+        if (
+            "treatment_arm" not in strat_cols
+            and "treatment_arm" in work.columns
+            and work["treatment_arm"].nunique(dropna=True) > 1
+            and work.duplicated(["inference_unit_id", "analysis_label"]).any()
+        ):
+            strat_cols = [*strat_cols, "treatment_arm"]
+        if (
+            "group" not in strat_cols
+            and group_filter is None
+            and "group" in work.columns
+            and work["group"].nunique(dropna=True) > 1
+            and work.duplicated(["inference_unit_id", "analysis_label", *strat_cols]).any()
+        ):
+            strat_cols = ["group", *strat_cols]
+        extra_meta = set(strat_cols)
+        cols = (
+            list(endpoints)
+            if endpoints is not None
+            else [c for c in work.columns if _is_default_endpoint_column(work, c, extra_meta)]
+        )
+
+        if strat_cols:
+            strata: list[tuple[dict[str, str], pd.DataFrame]] = []
+            for key_vals, sub in work.groupby(strat_cols, sort=True, observed=True):
+                if not isinstance(key_vals, tuple):
+                    key_vals = (key_vals,)
+                strata.append(({c: str(v) for c, v in zip(strat_cols, key_vals, strict=True)}, sub))
+        else:
+            strata = [({}, work)]
+
         rows: list[dict[str, Any]] = []
-        for item in contrasts:
-            if isinstance(item, dict):
-                ref_label, comp_label = str(item["reference"]), str(item["comparison"])
-                c_name = str(item.get("name") or f"{comp_label}_vs_{ref_label}")
-            else:
-                ref_label, comp_label = str(item[0]), str(item[1])
-                c_name = f"{comp_label}_vs_{ref_label}"
+        for strat_meta, sub_work in strata:
+            for item in contrasts:
+                if isinstance(item, dict):
+                    ref_label, comp_label = str(item["reference"]), str(item["comparison"])
+                    c_name = str(item.get("name") or f"{comp_label}_vs_{ref_label}")
+                else:
+                    ref_label, comp_label = str(item[0]), str(item[1])
+                    c_name = f"{comp_label}_vs_{ref_label}"
 
-            ref_df = work.loc[work["analysis_label"] == ref_label].set_index("inference_unit_id")
-            comp_df = work.loc[work["analysis_label"] == comp_label].set_index("inference_unit_id")
-            shared_ids = sorted(set(ref_df.index) & set(comp_df.index))
+                ref_df = sub_work.loc[sub_work["analysis_label"] == ref_label].set_index("inference_unit_id")
+                comp_df = sub_work.loc[sub_work["analysis_label"] == comp_label].set_index("inference_unit_id")
+                shared_ids = sorted(set(ref_df.index) & set(comp_df.index))
 
-            for col in cols:
-                if not shared_ids or col not in work.columns:
+                for col in cols:
+                    if not shared_ids or col not in sub_work.columns:
+                        rows.append(
+                            {
+                                **strat_meta,
+                                "contrast": c_name,
+                                "reference": ref_label,
+                                "comparison": comp_label,
+                                "endpoint": col,
+                                "inference_unit_type": self.inference_unit_type,
+                                "n_pairs": 0,
+                                "n_nonzero_pairs": 0,
+                                "reference_median": np.nan,
+                                "comparison_median": np.nan,
+                                "median_paired_delta": np.nan,
+                                "hodges_lehmann_delta": np.nan,
+                                "mean_paired_delta": np.nan,
+                                "p_value": np.nan,
+                                "test_status": "no_shared_subjects",
+                            }
+                        )
+                        continue
+                    pair_df = pd.DataFrame(
+                        {
+                            "ref": pd.to_numeric(ref_df.loc[shared_ids, col], errors="coerce"),
+                            "comp": pd.to_numeric(comp_df.loc[shared_ids, col], errors="coerce"),
+                        }
+                    ).dropna()
+                    n_pairs = len(pair_df)
+                    deltas = (pair_df["comp"] - pair_df["ref"]).to_numpy(float)
+                    n_nonzero = int(np.count_nonzero(np.abs(deltas) > 1e-12))
+                    eff_min_n = max(4, self.minimum_n_for_test)
+                    if n_pairs == 0:
+                        p_val = np.nan
+                        status = "all_nan"
+                    elif n_pairs < eff_min_n:
+                        p_val = np.nan
+                        status = f"descriptive_underpowered_n<{eff_min_n}"
+                    elif n_nonzero == 0:
+                        p_val = 1.0
+                        status = "tested_wilcoxon_all_zero_ties"
+                    else:
+                        p_val = _wilcoxon_two_sided_exact_ties(deltas)
+                        status = "tested_wilcoxon_paired"
+
                     rows.append(
                         {
+                            **strat_meta,
                             "contrast": c_name,
                             "reference": ref_label,
                             "comparison": comp_label,
                             "endpoint": col,
-                            "n_pairs": 0,
-                            "n_nonzero_pairs": 0,
-                            "reference_median": np.nan,
-                            "comparison_median": np.nan,
-                            "median_paired_delta": np.nan,
-                            "mean_paired_delta": np.nan,
-                            "p_value": np.nan,
-                            "test_status": "no_shared_subjects",
+                            "inference_unit_type": self.inference_unit_type,
+                            "n_pairs": n_pairs,
+                            "n_nonzero_pairs": n_nonzero,
+                            "reference_median": float(pair_df["ref"].median()) if n_pairs else np.nan,
+                            "comparison_median": float(pair_df["comp"].median()) if n_pairs else np.nan,
+                            "median_paired_delta": float(np.median(deltas)) if n_pairs else np.nan,
+                            "hodges_lehmann_delta": _hodges_lehmann(deltas) if n_pairs else np.nan,
+                            "mean_paired_delta": float(np.mean(deltas)) if n_pairs else np.nan,
+                            "p_value": p_val,
+                            "test_status": status,
                         }
                     )
-                    continue
-                pair_df = pd.DataFrame(
-                    {
-                        "ref": pd.to_numeric(ref_df.loc[shared_ids, col], errors="coerce"),
-                        "comp": pd.to_numeric(comp_df.loc[shared_ids, col], errors="coerce"),
-                    }
-                ).dropna()
-                n_pairs = len(pair_df)
-                deltas = (pair_df["comp"] - pair_df["ref"]).to_numpy(float)
-                n_nonzero = int(np.count_nonzero(np.abs(deltas) > 1e-12))
-                if n_pairs == 0:
-                    p_val = np.nan
-                    status = "all_nan"
-                elif n_nonzero < self.minimum_n_for_test:
-                    p_val = np.nan
-                    status = f"descriptive_underpowered_n<{self.minimum_n_for_test}"
-                else:
-                    res = stats.wilcoxon(deltas, zero_method="wilcox", alternative="two-sided")
-                    p_val = float(res.pvalue)
-                    status = "tested_wilcoxon_paired"
-
-                rows.append(
-                    {
-                        "contrast": c_name,
-                        "reference": ref_label,
-                        "comparison": comp_label,
-                        "endpoint": col,
-                        "inference_unit_type": self.inference_unit_type,
-                        "n_pairs": n_pairs,
-                        "n_nonzero_pairs": n_nonzero,
-                        "reference_median": float(pair_df["ref"].median()) if n_pairs else np.nan,
-                        "comparison_median": float(pair_df["comp"].median()) if n_pairs else np.nan,
-                        "median_paired_delta": float(np.median(deltas)) if n_pairs else np.nan,
-                        "mean_paired_delta": float(np.mean(deltas)) if n_pairs else np.nan,
-                        "p_value": p_val,
-                        "test_status": status,
-                    }
-                )
         out = pd.DataFrame(rows)
         if not out.empty:
             out["fdr_q_value"] = _bh_adjust(out["p_value"])
@@ -359,50 +545,207 @@ class SubjectInferenceEngine:
         Eliminates physiological slice rundown bias when comparing a Drug cohort
         against a concurrent Vehicle control cohort over identical recording durations.
         """
-        assert_inference_unit_table(inference_table)
+        assert_inference_unit_table(inference_table, extra_stratum_columns=(arm_column,))
         if arm_column not in inference_table.columns:
             raise ValueError(f"arm_column {arm_column!r} not found in inference_table")
 
-        pre_df = inference_table.loc[inference_table["analysis_label"] == str(pre_label)].set_index("inference_unit_id")
-        post_df = inference_table.loc[inference_table["analysis_label"] == str(post_label)].set_index("inference_unit_id")
-        shared = sorted(set(pre_df.index) & set(post_df.index))
-        if not shared:
+        # Filter by arm BEFORE indexing on inference_unit_id so split-animal block
+        # designs (same subject contributing Vehicle and Drug sibling slices) do
+        # not collide on duplicate inference_unit_id indices. If a split-donor
+        # cohort also spans multiple groups within the same arm, pair on (subject, group).
+        veh_tbl = inference_table.loc[inference_table[arm_column].astype(str) == str(vehicle_arm)].copy()
+        trt_tbl = inference_table.loc[inference_table[arm_column].astype(str) == str(treatment_arm)].copy()
+        use_group_key = bool(
+            "group" in inference_table.columns
+            and (
+                veh_tbl.duplicated(["inference_unit_id", "analysis_label"]).any()
+                or trt_tbl.duplicated(["inference_unit_id", "analysis_label"]).any()
+            )
+        )
+        if use_group_key:
+            veh_tbl["_did_key"] = veh_tbl["inference_unit_id"].astype(str) + "::" + veh_tbl["group"].astype(str)
+            trt_tbl["_did_key"] = trt_tbl["inference_unit_id"].astype(str) + "::" + trt_tbl["group"].astype(str)
+            idx_col = "_did_key"
+        else:
+            idx_col = "inference_unit_id"
+        pre_veh = veh_tbl.loc[veh_tbl["analysis_label"].astype(str) == str(pre_label)].set_index(idx_col)
+        post_veh = veh_tbl.loc[veh_tbl["analysis_label"].astype(str) == str(post_label)].set_index(idx_col)
+        pre_trt = trt_tbl.loc[trt_tbl["analysis_label"].astype(str) == str(pre_label)].set_index(idx_col)
+        post_trt = trt_tbl.loc[trt_tbl["analysis_label"].astype(str) == str(post_label)].set_index(idx_col)
+
+        shared_veh = sorted(set(pre_veh.index) & set(post_veh.index))
+        shared_trt = sorted(set(pre_trt.index) & set(post_trt.index))
+        if not shared_veh and not shared_trt:
             raise ValueError(f"No subjects have both pre_label={pre_label!r} and post_label={post_label!r}")
 
-        meta = {
-            "inference_unit_id",
-            "inference_unit_type",
-            "group",
-            "analysis_label",
-            arm_column,
-            "n_recordings_in_unit",
-            "n_entities_aggregated",
-            "n_observable_entities",
-        }
-        cols = list(endpoints) if endpoints is not None else [
-            c for c in inference_table.columns if c not in meta and pd.api.types.is_numeric_dtype(inference_table[c])
-        ]
-        arms = pre_df.loc[shared, arm_column].astype(str)
+        paired_block_ids = sorted(set(shared_veh) & set(shared_trt))
+        unpaired_veh_ids = sorted(set(shared_veh) - set(paired_block_ids))
+        unpaired_trt_ids = sorted(set(shared_trt) - set(paired_block_ids))
+        all_paired = bool(
+            paired_block_ids
+            and not unpaired_veh_ids
+            and not unpaired_trt_ids
+        )
+        is_partially_paired = bool(paired_block_ids and not all_paired)
+        eff_min_n = max(4, self.minimum_n_for_test)
+
+        cols = (
+            list(endpoints)
+            if endpoints is not None
+            else [c for c in inference_table.columns if _is_default_endpoint_column(inference_table, c, {arm_column})]
+        )
 
         rows: list[dict[str, Any]] = []
         for col in cols:
-            delta_s = pd.to_numeric(post_df.loc[shared, col], errors="coerce") - pd.to_numeric(
-                pre_df.loc[shared, col], errors="coerce"
-            )
-            d_veh = delta_s.loc[arms == str(vehicle_arm)].dropna().to_numpy(float)
-            d_trt = delta_s.loc[arms == str(treatment_arm)].dropna().to_numpy(float)
-            n_veh, n_trt = len(d_veh), len(d_trt)
-
-            if n_veh == 0 or n_trt == 0:
-                p_val = np.nan
-                status = "missing_arm_subjects"
-            elif min(n_veh, n_trt) < max(3, self.minimum_n_for_test // 2):
-                p_val = np.nan
-                status = "descriptive_underpowered"
+            if all_paired:
+                d_veh_s = pd.to_numeric(post_veh.loc[paired_block_ids, col], errors="coerce") - pd.to_numeric(
+                    pre_veh.loc[paired_block_ids, col], errors="coerce"
+                )
+                d_trt_s = pd.to_numeric(post_trt.loc[paired_block_ids, col], errors="coerce") - pd.to_numeric(
+                    pre_trt.loc[paired_block_ids, col], errors="coerce"
+                )
+                pair_did = pd.DataFrame({"veh": d_veh_s, "trt": d_trt_s}).dropna()
+                d_veh = pair_did["veh"].to_numpy(float)
+                d_trt = pair_did["trt"].to_numpy(float)
+                did_vals = d_trt - d_veh
+                n_pairs = len(did_vals)
+                n_veh, n_trt = n_pairs, n_pairs
+                n_nonzero = int(np.count_nonzero(np.abs(did_vals) > 1e-12))
+                if n_pairs == 0:
+                    p_val = np.nan
+                    status = "missing_arm_subjects"
+                elif n_pairs < eff_min_n:
+                    p_val = np.nan
+                    status = "descriptive_underpowered"
+                elif n_nonzero == 0:
+                    p_val = 1.0
+                    status = "tested_wilcoxon_paired_did_all_zero_ties"
+                else:
+                    p_val = _wilcoxon_two_sided_exact_ties(did_vals)
+                    status = "tested_wilcoxon_paired_did"
+                hl_did = _hodges_lehmann(did_vals) if n_pairs else np.nan
+                did_med_shift = float(np.median(did_vals)) if n_pairs else np.nan
+                did_mean_shift = float(np.mean(did_vals)) if n_pairs else np.nan
+            elif is_partially_paired:
+                d_veh_p_s = pd.to_numeric(post_veh.loc[paired_block_ids, col], errors="coerce") - pd.to_numeric(
+                    pre_veh.loc[paired_block_ids, col], errors="coerce"
+                )
+                d_trt_p_s = pd.to_numeric(post_trt.loc[paired_block_ids, col], errors="coerce") - pd.to_numeric(
+                    pre_trt.loc[paired_block_ids, col], errors="coerce"
+                )
+                pair_did = pd.DataFrame({"veh": d_veh_p_s, "trt": d_trt_p_s}).dropna()
+                d_veh_p = pair_did["veh"].to_numpy(float)
+                d_trt_p = pair_did["trt"].to_numpy(float)
+                d_veh_u = (
+                    (
+                        pd.to_numeric(post_veh.loc[unpaired_veh_ids, col], errors="coerce")
+                        - pd.to_numeric(pre_veh.loc[unpaired_veh_ids, col], errors="coerce")
+                    )
+                    .dropna()
+                    .to_numpy(float)
+                    if unpaired_veh_ids
+                    else np.empty(0, dtype=float)
+                )
+                d_trt_u = (
+                    (
+                        pd.to_numeric(post_trt.loc[unpaired_trt_ids, col], errors="coerce")
+                        - pd.to_numeric(pre_trt.loc[unpaired_trt_ids, col], errors="coerce")
+                    )
+                    .dropna()
+                    .to_numpy(float)
+                    if unpaired_trt_ids
+                    else np.empty(0, dtype=float)
+                )
+                n_p = len(d_veh_p)
+                n_uv, n_ut = len(d_veh_u), len(d_trt_u)
+                if n_p > 0 and (n_uv == 0 or n_ut == 0):
+                    # One unpaired side is empty: test strictly on the paired block without
+                    # violating two-sample independence.
+                    d_veh, d_trt = d_veh_p, d_trt_p
+                    did_vals = d_trt_p - d_veh_p
+                    n_pairs = n_p
+                    n_veh, n_trt = n_p, n_p
+                    n_nonzero = int(np.count_nonzero(np.abs(did_vals) > 1e-12))
+                    if n_p < eff_min_n:
+                        p_val = np.nan
+                        status = "descriptive_underpowered"
+                    elif n_nonzero == 0:
+                        p_val = 1.0
+                        status = "tested_wilcoxon_paired_did_all_zero_ties"
+                    else:
+                        p_val = _wilcoxon_two_sided_exact_ties(did_vals)
+                        status = "tested_wilcoxon_paired_did_unpaired_excluded"
+                    hl_did = _hodges_lehmann(did_vals)
+                    did_med_shift = float(np.median(did_vals))
+                    did_mean_shift = float(np.mean(did_vals))
+                elif n_p == 0:
+                    d_veh, d_trt = d_veh_u, d_trt_u
+                    n_veh, n_trt, n_pairs = n_uv, n_ut, 0
+                    if n_veh == 0 or n_trt == 0:
+                        p_val = np.nan
+                        status = "missing_arm_subjects"
+                    elif min(n_veh, n_trt) < eff_min_n:
+                        p_val = np.nan
+                        status = "descriptive_underpowered"
+                    else:
+                        p_val = float(stats.mannwhitneyu(d_trt, d_veh, alternative="two-sided").pvalue)
+                        status = "tested_mannwhitney_did"
+                    hl_did = float(np.median(d_trt[:, None] - d_veh[None, :])) if (n_veh and n_trt) else np.nan
+                    did_med_shift = float(np.median(d_trt) - np.median(d_veh)) if (n_veh and n_trt) else np.nan
+                    did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh)) if (n_veh and n_trt) else np.nan
+                else:
+                    # Both paired block (P) and disjoint unpaired arms (U_V, U_T) present:
+                    # run a block-stratified rank permutation test respecting subject blocks.
+                    d_veh = np.concatenate([d_veh_p, d_veh_u])
+                    d_trt = np.concatenate([d_trt_p, d_trt_u])
+                    n_veh, n_trt, n_pairs = len(d_veh), len(d_trt), n_p
+                    if min(n_veh, n_trt) < eff_min_n:
+                        p_val = np.nan
+                        status = "descriptive_underpowered"
+                    else:
+                        p_val = _stratified_partially_paired_permutation_p(
+                            d_veh_p, d_trt_p, d_veh_u, d_trt_u, n_perm=9999, seed=self.random_seed
+                        )
+                        status = "tested_stratified_permutation_partially_paired_did"
+                    hl_did = float(np.median(d_trt[:, None] - d_veh[None, :]))
+                    did_med_shift = float(np.median(d_trt) - np.median(d_veh))
+                    did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh))
             else:
-                res = stats.mannwhitneyu(d_trt, d_veh, alternative="two-sided")
-                p_val = float(res.pvalue)
-                status = "tested_mannwhitney_did"
+                d_veh = (
+                    (
+                        pd.to_numeric(post_veh.loc[shared_veh, col], errors="coerce")
+                        - pd.to_numeric(pre_veh.loc[shared_veh, col], errors="coerce")
+                    )
+                    .dropna()
+                    .to_numpy(float)
+                    if shared_veh
+                    else np.empty(0, dtype=float)
+                )
+                d_trt = (
+                    (
+                        pd.to_numeric(post_trt.loc[shared_trt, col], errors="coerce")
+                        - pd.to_numeric(pre_trt.loc[shared_trt, col], errors="coerce")
+                    )
+                    .dropna()
+                    .to_numpy(float)
+                    if shared_trt
+                    else np.empty(0, dtype=float)
+                )
+                n_veh, n_trt = len(d_veh), len(d_trt)
+                n_pairs = 0
+                if n_veh == 0 or n_trt == 0:
+                    p_val = np.nan
+                    status = "missing_arm_subjects"
+                elif min(n_veh, n_trt) < eff_min_n:
+                    p_val = np.nan
+                    status = "descriptive_underpowered"
+                else:
+                    res = stats.mannwhitneyu(d_trt, d_veh, alternative="two-sided")
+                    p_val = float(res.pvalue)
+                    status = "tested_mannwhitney_did"
+                hl_did = float(np.median(d_trt[:, None] - d_veh[None, :])) if (n_veh and n_trt) else np.nan
+                did_med_shift = float(np.median(d_trt) - np.median(d_veh)) if (n_veh and n_trt) else np.nan
+                did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh)) if (n_veh and n_trt) else np.nan
 
             rows.append(
                 {
@@ -413,10 +756,12 @@ class SubjectInferenceEngine:
                     "treatment_arm": str(treatment_arm),
                     "n_vehicle_subjects": n_veh,
                     "n_treatment_subjects": n_trt,
+                    "n_paired_subjects": n_pairs,
                     "vehicle_median_delta": float(np.median(d_veh)) if n_veh else np.nan,
                     "treatment_median_delta": float(np.median(d_trt)) if n_trt else np.nan,
-                    "did_median_shift": float(np.median(d_trt) - np.median(d_veh)) if (n_veh and n_trt) else np.nan,
-                    "did_mean_shift": float(np.mean(d_trt) - np.mean(d_veh)) if (n_veh and n_trt) else np.nan,
+                    "did_median_shift": did_med_shift,
+                    "hodges_lehmann_did": hl_did,
+                    "did_mean_shift": did_mean_shift,
                     "hedges_g_did": _hedges_g(d_trt, d_veh) if (n_veh >= 2 and n_trt >= 2) else np.nan,
                     "p_value": p_val,
                     "test_status": status,
@@ -458,7 +803,7 @@ class SubjectInferenceEngine:
         3. Non-specific network silencing or pathological hypersynchrony triggers
            `P_abnormal > 0` so neurotoxic suppression is penalized, never rewarded.
         """
-        assert_inference_unit_table(inference_table)
+        assert_inference_unit_table(inference_table, extra_stratum_columns=(arm_column,))
         feats = list(feature_columns)
         if len(feats) < 2:
             raise ValueError("At least 2 feature_columns are required to define a multivariate rescue space")
@@ -466,15 +811,34 @@ class SubjectInferenceEngine:
         if missing:
             raise ValueError(f"feature_columns missing from inference_table: {missing}")
 
-        # 1. Strictly isolate baseline rows of healthy_group and disease_group
+        # 1. Strictly isolate baseline rows of healthy_group and disease_group,
+        # collapsing to 1 baseline row per biological subject so split-animal cohorts
+        # (1 mouse contributing slices to multiple drug arms) never multi-weight mice
+        # or pseudoreplicate baseline OOF ROC AUC.
         base_df = inference_table.loc[
             (inference_table["analysis_label"].astype(str) == str(baseline_label))
             & (inference_table["group"].astype(str).isin({str(healthy_group), str(disease_group)}))
         ].copy()
         base_df = base_df.dropna(subset=feats).reset_index(drop=True)
+        if base_df.duplicated(["inference_unit_id", "group"]).any():
+            extra_num = [
+                c
+                for c in (activity_floor_column, synchrony_column)
+                if c and c in base_df.columns and c not in feats
+            ]
+            agg_cols = list(dict.fromkeys([*feats, *extra_num]))
+            base_df = (
+                base_df.groupby(["inference_unit_id", "group"], as_index=False, observed=True)[agg_cols]
+                .mean()
+                .reset_index(drop=True)
+            )
 
-        n_healthy = int((base_df["group"] == str(healthy_group)).sum())
-        n_disease = int((base_df["group"] == str(disease_group)).sum())
+        n_healthy = int(
+            base_df.loc[base_df["group"].astype(str) == str(healthy_group), "inference_unit_id"].nunique()
+        )
+        n_disease = int(
+            base_df.loc[base_df["group"].astype(str) == str(disease_group), "inference_unit_id"].nunique()
+        )
         if n_healthy < 3 or n_disease < 3:
             raise ValueError(
                 f"Disease-axis training requires >=3 baseline subjects in both {healthy_group!r} ({n_healthy}) "
@@ -494,6 +858,7 @@ class SubjectInferenceEngine:
                 "solver": "saga",
                 "l1_ratio": 0.5,
                 "C": 1.0,
+                "class_weight": "balanced",
                 "max_iter": 5000,
                 "tol": 1e-3,
                 "random_state": self.random_seed,
@@ -505,6 +870,7 @@ class SubjectInferenceEngine:
         # Out-of-fold baseline AUC evaluation (subject-grouped; scaler fitted strictly inside each training fold)
         n_splits = min(5, n_healthy, n_disease)
         oof_probs = np.full(len(y_train), np.nan, dtype=float)
+        fold_models_by_uid: dict[str, tuple[RobustScaler, LogisticRegression]] = {}
         cv = StratifiedGroupKFold(n_splits=max(2, n_splits))
         for tr_idx, va_idx in cv.split(X_train, y_train, groups_train):
             fold_scaler = RobustScaler()
@@ -513,6 +879,8 @@ class SubjectInferenceEngine:
             clf_cv = _make_elastic_logreg()
             clf_cv.fit(Z_tr, y_train[tr_idx])
             oof_probs[va_idx] = clf_cv.predict_proba(Z_va)[:, 1]
+            for v_i in va_idx:
+                fold_models_by_uid[str(groups_train[v_i])] = (fold_scaler, clf_cv)
 
         from sklearn.metrics import roc_auc_score
 
@@ -537,13 +905,38 @@ class SubjectInferenceEngine:
             diff = Z - healthy_centroid[None, :]
             return np.sqrt(np.maximum(0.0, np.einsum("ij,jk,ik->i", diff, precision, diff)))
 
-        # Healthy physiological bounds for abnormal-state penalty
-        healthy_base_df = base_df.loc[base_df["group"] == str(healthy_group)]
-        healthy_act_med = (
-            float(healthy_base_df[activity_floor_column].median())
-            if activity_floor_column and activity_floor_column in healthy_base_df.columns
-            else None
-        )
+        # Leave-one-healthy-subject-out (LOO) Mahalanobis calibration prevents in-sample
+        # nullspace collapse when n_healthy <= p (where in-sample healthy residuals vanish
+        # orthogonally while post-treatment / new observations carry full p-dim variance).
+        healthy_base_df = base_df.loc[base_df["group"].astype(str) == str(healthy_group)].reset_index(drop=True)
+        loo_mahal_by_key: dict[tuple[str, str], tuple[np.ndarray, np.ndarray]] = {}
+        loo_healthy_dists = np.empty(len(Z_healthy), dtype=float)
+        p_dim = int(Z_healthy.shape[1])
+        for h_i in range(len(Z_healthy)):
+            z_loo = np.delete(Z_healthy, h_i, axis=0)
+            c_h = np.mean(z_loo, axis=0)
+            if len(z_loo) >= 2:
+                lw_h = LedoitWolf().fit(z_loo)
+                cov_h = lw_h.covariance_ + 0.05 * np.eye(p_dim, dtype=float)
+            else:
+                cov_h = 0.05 * np.eye(p_dim, dtype=float)
+            prec_h = np.linalg.pinv(cov_h)
+            h_uid = str(healthy_base_df.loc[h_i, "inference_unit_id"])
+            h_grp = str(healthy_base_df.loc[h_i, "group"])
+            loo_mahal_by_key[(h_uid, h_grp)] = (c_h, prec_h)
+            diff_h = Z_healthy[h_i] - c_h
+            loo_healthy_dists[h_i] = float(np.sqrt(max(0.0, float(diff_h @ prec_h @ diff_h))))
+
+        healthy_act_med = None
+        if activity_floor_column and activity_floor_column in healthy_base_df.columns:
+            act_vals = pd.to_numeric(healthy_base_df[activity_floor_column], errors="coerce").dropna().to_numpy(float)
+            if len(act_vals) > 0:
+                med_act = float(np.median(act_vals))
+                if med_act > 0:
+                    healthy_act_med = med_act
+                else:
+                    mean_act = float(np.mean(act_vals))
+                    healthy_act_med = mean_act if mean_act > 0 else 1.0
         healthy_sync_med, healthy_sync_mad = (None, None)
         if synchrony_column and synchrony_column in healthy_base_df.columns:
             s_vals = healthy_base_df[synchrony_column].dropna().to_numpy(float)
@@ -551,85 +944,156 @@ class SubjectInferenceEngine:
                 healthy_sync_med = float(np.median(s_vals))
                 healthy_sync_mad = max(1e-6, float(1.4826 * np.median(np.abs(s_vals - healthy_sync_med))))
 
-        healthy_mahal_p99 = max(3.5, float(np.quantile(_mahal_to_healthy(Z_healthy), 0.95)) * 1.5)
+        healthy_mahal_p99 = max(3.0, float(np.quantile(loo_healthy_dists, 0.95)) * 1.35)
 
-        # 2. Project paired (baseline_label -> post_label) trajectories
-        pre_rows = (
-            inference_table.loc[inference_table["analysis_label"].astype(str) == str(baseline_label)]
-            .dropna(subset=feats)
-            .set_index("inference_unit_id")
-        )
-        post_rows = (
-            inference_table.loc[inference_table["analysis_label"].astype(str) == str(post_label)]
-            .dropna(subset=feats)
-            .set_index("inference_unit_id")
-        )
-        paired_ids = sorted(set(pre_rows.index) & set(post_rows.index))
-        if not paired_ids:
+        # 2. Project paired (baseline_label -> post_label) trajectories using composite
+        #    (inference_unit_id, group, arm_column) keys so split-animal and split-donor
+        #    multi-group designs stay uniquely paired without silent overwrites.
+        use_composite_key = arm_column in inference_table.columns
+        pre_src = inference_table.loc[
+            inference_table["analysis_label"].astype(str) == str(baseline_label)
+        ].dropna(subset=feats).copy()
+        post_src = inference_table.loc[
+            inference_table["analysis_label"].astype(str) == str(post_label)
+        ].copy()
+        # Retain silenced post-treatment rows whose conditional features (e.g. mean_sttc,
+        # cv2_median) are NaN so long as at least one trajectory feature is finite.
+        if not post_src.empty:
+            has_any_feat = post_src[feats].notna().any(axis=1)
+            post_src = post_src.loc[has_any_feat].copy()
+
+        has_group_col = "group" in pre_src.columns and "group" in post_src.columns
+        key_cols = ["inference_unit_id"]
+        if has_group_col:
+            key_cols.append("group")
+        if use_composite_key:
+            key_cols.append(arm_column)
+        for kc in key_cols:
+            pre_src[kc] = pre_src[kc].astype(str)
+            post_src[kc] = post_src[kc].astype(str)
+        pre_idx_map = {
+            tuple(row): pos for pos, row in enumerate(pre_src[key_cols].itertuples(index=False, name=None))
+        }
+        post_idx_map = {
+            tuple(row): pos for pos, row in enumerate(post_src[key_cols].itertuples(index=False, name=None))
+        }
+        paired_keys = sorted(set(pre_idx_map) & set(post_idx_map))
+        if not paired_keys:
             raise ValueError(f"No subjects carry complete features at both {baseline_label!r} and {post_label!r}")
 
-        Z_pre = scaler.transform(pre_rows.loc[paired_ids, feats].to_numpy(float))
-        Z_post = scaler.transform(post_rows.loc[paired_ids, feats].to_numpy(float))
+        pre_aligned = pre_src.iloc[[pre_idx_map[k] for k in paired_keys]].reset_index(drop=True)
+        post_aligned = post_src.iloc[[post_idx_map[k] for k in paired_keys]].reset_index(drop=True)
+        paired_uids = pre_aligned["inference_unit_id"].astype(str).tolist()
+        X_pre_raw = pre_aligned[feats].to_numpy(float)
+        X_post_raw = post_aligned[feats].to_numpy(float)
+        nan_post_mask = ~np.isfinite(X_post_raw)
+        n_post_missing = np.sum(nan_post_mask, axis=1).astype(int)
+        # Missing conditional post-treatment features hold their baseline coordinate
+        # (Z_post[nan] == Z_pre[nan]) so unmeasurable features add zero synthetic displacement.
+        X_post_aligned = np.where(nan_post_mask, X_pre_raw, X_post_raw)
+
+        Z_pre = scaler.transform(X_pre_raw)
+        Z_post = scaler.transform(X_post_aligned)
         delta_Z = Z_post - Z_pre
 
-        prob_pre = clf_frozen.predict_proba(Z_pre)[:, 1]
-        prob_post = clf_frozen.predict_proba(Z_post)[:, 1]
+        # Predict BOTH prob_pre and prob_post through the SAME held-out fold model for
+        # training subjects so X_post == X_pre guarantees R_disease == 0.0 with zero bias.
+        prob_pre = np.empty(len(paired_keys), dtype=float)
+        prob_post = np.empty(len(paired_keys), dtype=float)
+        prob_pre_source: list[str] = []
+        for i, uid in enumerate(paired_uids):
+            if uid in fold_models_by_uid:
+                f_scaler, f_clf = fold_models_by_uid[uid]
+                z_pre_f = f_scaler.transform(X_pre_raw[i : i + 1])
+                z_post_f = f_scaler.transform(X_post_aligned[i : i + 1])
+                prob_pre[i] = float(f_clf.predict_proba(z_pre_f)[0, 1])
+                prob_post[i] = float(f_clf.predict_proba(z_post_f)[0, 1])
+                prob_pre_source.append("oof_cv")
+            else:
+                prob_pre[i] = float(clf_frozen.predict_proba(Z_pre[i : i + 1])[0, 1])
+                prob_post[i] = float(clf_frozen.predict_proba(Z_post[i : i + 1])[0, 1])
+                prob_pre_source.append("frozen_model")
         r_disease = prob_pre - prob_post
 
-        dist_pre = _mahal_to_healthy(Z_pre)
-        dist_post = _mahal_to_healthy(Z_post)
+        # Reference Ketamine rescue vector (computed on Disease + reference_rescue_arm subjects)
+        arms_vec = (
+            post_aligned[arm_column].astype(str).to_numpy()
+            if arm_column in post_aligned.columns
+            else np.array(["unknown"] * len(paired_keys), dtype=object)
+        )
+        groups_vec = post_aligned["group"].astype(str).to_numpy()
+
+        dist_pre = np.empty(len(paired_keys), dtype=float)
+        dist_post = np.empty(len(paired_keys), dtype=float)
+        for i in range(len(paired_keys)):
+            h_key = (paired_uids[i], str(groups_vec[i]))
+            if h_key in loo_mahal_by_key:
+                c_i, prec_i = loo_mahal_by_key[h_key]
+            else:
+                c_i, prec_i = healthy_centroid, precision
+            d_pre_i = Z_pre[i] - c_i
+            d_post_i = Z_post[i] - c_i
+            dist_pre[i] = float(np.sqrt(max(0.0, float(d_pre_i @ prec_i @ d_pre_i))))
+            dist_post[i] = float(np.sqrt(max(0.0, float(d_post_i @ prec_i @ d_post_i))))
         # Scale distance improvement relative to baseline disease-to-healthy separation
         characteristic_dist = max(1.0, float(np.median(_mahal_to_healthy(Z_train[y_train == 1]))))
         r_distance = (dist_pre - dist_post) / characteristic_dist
 
-        # Reference Ketamine rescue vector (computed on Disease + reference_rescue_arm subjects)
-        arms_vec = (
-            post_rows.loc[paired_ids, arm_column].astype(str).to_numpy()
-            if arm_column in post_rows.columns
-            else np.array(["unknown"] * len(paired_ids), dtype=object)
-        )
-        groups_vec = post_rows.loc[paired_ids, "group"].astype(str).to_numpy()
-
-        ref_mask = (groups_vec == str(disease_group)) & (arms_vec == str(reference_rescue_arm)) if reference_rescue_arm else np.zeros(len(paired_ids), dtype=bool)
-        if np.any(ref_mask):
+        ref_mask = (groups_vec == str(disease_group)) & (arms_vec == str(reference_rescue_arm)) if reference_rescue_arm else np.zeros(len(paired_keys), dtype=bool)
+        n_ref_subjects = int(np.count_nonzero(ref_mask))
+        centroid_fallback_dir = healthy_centroid - np.mean(Z_train[y_train == 1], axis=0)
+        if n_ref_subjects > 0:
             v_ket = np.mean(delta_Z[ref_mask], axis=0)
-            v_ket_norm = float(np.linalg.norm(v_ket))
         else:
             # Fallback direction: vector from Disease baseline centroid to Healthy baseline centroid
-            v_ket = healthy_centroid - np.mean(Z_train[y_train == 1], axis=0)
-            v_ket_norm = float(np.linalg.norm(v_ket))
+            v_ket = centroid_fallback_dir
 
-        r_ket = np.zeros(len(paired_ids), dtype=float)
-        if v_ket_norm > 1e-9:
-            norms = np.linalg.norm(delta_Z, axis=1)
-            valid_n = norms > 1e-9
-            raw_cos = (delta_Z[valid_n] @ v_ket) / (norms[valid_n] * v_ket_norm)
-            step_ratio = norms[valid_n] / v_ket_norm
-            # Fractional progress up to 1.0x reference rescue step; exponential damping for >1.25x overshoot
-            mag_weight = np.minimum(1.0, step_ratio) * np.exp(-np.maximum(0.0, step_ratio - 1.25))
-            r_ket[valid_n] = raw_cos * mag_weight
+        r_ket = np.zeros(len(paired_keys), dtype=float)
+        for i in range(len(paired_keys)):
+            if ref_mask[i] and n_ref_subjects >= 2:
+                # Leave-one-subject-out reference vector prevents self-inclusion inflation for Ketamine subjects
+                other_ref = ref_mask.copy()
+                other_ref[i] = False
+                v_ref_i = np.mean(delta_Z[other_ref], axis=0)
+            elif ref_mask[i] and n_ref_subjects == 1:
+                # Single reference subject must not compare delta_Z[i] against itself (1.0 tautology)
+                v_ref_i = centroid_fallback_dir
+            else:
+                v_ref_i = v_ket
+            v_norm_i = float(np.linalg.norm(v_ref_i))
+            norm_i = float(np.linalg.norm(delta_Z[i]))
+            if v_norm_i > 1e-9 and norm_i > 1e-9:
+                raw_cos = float((delta_Z[i] @ v_ref_i) / (norm_i * v_norm_i))
+                step_ratio = norm_i / v_norm_i
+                if raw_cos > 0.0:
+                    # Fractional progress up to 1.0x reference rescue step; exponential damping only for >1.25x rescue overshoot
+                    mag_weight = min(1.0, step_ratio) * float(np.exp(-max(0.0, step_ratio - 1.25)))
+                else:
+                    # Disease worsening (raw_cos <= 0) must NOT be damped toward 0 when magnitude is large
+                    mag_weight = min(1.5, step_ratio)
+                r_ket[i] = raw_cos * mag_weight
 
         # Abnormal-state / neurotoxicity penalty P_abnormal
-        p_abnormal = np.zeros(len(paired_ids), dtype=float)
+        p_abnormal = np.zeros(len(paired_keys), dtype=float)
         abnormal_reasons: list[str] = []
-        for idx, uid in enumerate(paired_ids):
+        for idx in range(len(paired_keys)):
             reasons_i: list[str] = []
             pen_i = 0.0
-            if healthy_act_med is not None and healthy_act_med > 0 and activity_floor_column in post_rows.columns:
-                post_act = float(post_rows.loc[uid, activity_floor_column])
+            if healthy_act_med is not None and healthy_act_med > 0 and activity_floor_column in post_aligned.columns:
+                post_act = float(post_aligned.loc[idx, activity_floor_column])
                 floor_val = silence_floor_fraction_of_healthy * healthy_act_med
                 if np.isfinite(post_act) and post_act < floor_val:
                     # Log-octave silencing severity captures multiplicative collapse (e.g. 5 Hz -> 0.03 Hz)
                     octaves_below_floor = np.log2((floor_val + 0.02) / (max(0.0, post_act) + 0.02))
                     pen_i += float(np.clip(0.5 + 0.35 * octaves_below_floor, 0.0, 2.5))
                     reasons_i.append("severe_activity_silencing")
-            if healthy_sync_med is not None and healthy_sync_mad is not None and synchrony_column in post_rows.columns:
-                post_sync = float(post_rows.loc[uid, synchrony_column])
+            if healthy_sync_med is not None and healthy_sync_mad is not None and synchrony_column in post_aligned.columns:
+                post_sync = float(post_aligned.loc[idx, synchrony_column])
                 sync_z = (post_sync - healthy_sync_med) / healthy_sync_mad
                 if np.isfinite(sync_z) and sync_z > hypersynchrony_z_max:
                     pen_i += float(np.clip((sync_z - hypersynchrony_z_max) / hypersynchrony_z_max, 0.0, 1.5))
                     reasons_i.append("pathological_hypersynchrony")
-            if dist_post[idx] > healthy_mahal_p99:
+            if dist_post[idx] > healthy_mahal_p99 and dist_post[idx] > dist_pre[idx] + 0.25:
                 pen_i += float(np.clip((dist_post[idx] - healthy_mahal_p99) / healthy_mahal_p99, 0.0, 1.5))
                 reasons_i.append("off_manifold_excursion")
             p_abnormal[idx] = pen_i
@@ -645,15 +1109,16 @@ class SubjectInferenceEngine:
         if ket_med is not None and (ket_med - veh_med) > 1e-6:
             norm_rescue = (raw_rescue - veh_med) / (ket_med - veh_med)
         else:
-            norm_rescue = np.full(len(paired_ids), np.nan, dtype=float)
+            norm_rescue = np.full(len(paired_keys), np.nan, dtype=float)
 
         scores_df = pd.DataFrame(
             {
-                "inference_unit_id": paired_ids,
+                "inference_unit_id": paired_uids,
                 "inference_unit_type": self.inference_unit_type,
                 "group": groups_vec,
                 arm_column: arms_vec,
                 "disease_score_pre": prob_pre,
+                "prob_pre_source": prob_pre_source,
                 "disease_score_post": prob_post,
                 "R_disease": r_disease,
                 "mahal_distance_to_healthy_pre": dist_pre,
@@ -662,6 +1127,7 @@ class SubjectInferenceEngine:
                 "R_ket_cosine": r_ket,
                 "P_abnormal": p_abnormal,
                 "abnormal_flags": abnormal_reasons,
+                "n_post_features_missing": n_post_missing,
                 "rescue_score_raw": raw_rescue,
                 "rescue_score_assay_normalized": norm_rescue,
                 "claim_boundary": "exploratory_assay_score;external_cohort_and_viability_required",
@@ -675,6 +1141,8 @@ class SubjectInferenceEngine:
             "n_healthy_baseline_subjects": n_healthy,
             "n_disease_baseline_subjects": n_disease,
             "baseline_oof_roc_auc": oof_auc,
+            "weak_baseline_separation_warning": bool(not np.isfinite(oof_auc) or oof_auc < 0.65),
+            "reference_rescue_vector_loo_applied": bool(n_ref_subjects >= 2),
             "feature_columns": feats,
             "weights": {"w_disease": w1, "w_distance": w2, "w_ket": w3, "w_abnormal": w4},
             "reference_rescue_vector_source": (
@@ -684,5 +1152,11 @@ class SubjectInferenceEngine:
             "reference_rescue_median_raw_score": ket_med,
             "oof_scaling_scope": "fold_local_train_subjects_only",
             "intervention_rows_in_disease_axis_fit": 0,
+            "activity_floor_evaluated": bool(
+                healthy_act_med is not None and activity_floor_column in post_aligned.columns
+            ),
+            "synchrony_evaluated": bool(
+                healthy_sync_med is not None and synchrony_column in post_aligned.columns
+            ),
         }
         return scores_df, model_info

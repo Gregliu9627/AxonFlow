@@ -13,6 +13,37 @@ from .preprocessing import apply_ap_signal_processing, build_ap_recording
 from .sorting import load_prepared_binary, load_saved_sorting
 
 
+class _EmptyExtensionStub:
+    def __init__(self, data: np.ndarray) -> None:
+        self._data = data
+
+    def get_data(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        return self._data
+
+
+class _EmptySortingAnalyzer:
+    """Minimal SpikeInterface SortingAnalyzer stand-in for 0-unit sortings."""
+
+    def __init__(self, recording: Any, sorting: Any, duplicate_pairs: pd.DataFrame) -> None:
+        self.recording = recording
+        self.sorting = sorting
+        self.unit_ids = np.asarray([], dtype=object)
+        self.channel_ids = np.asarray(recording.channel_ids)
+        self.sampling_frequency = float(recording.sampling_frequency)
+        self.return_in_uV = False
+        self._maxone_duplicate_candidate_pairs = duplicate_pairs
+
+    def get_channel_locations(self) -> np.ndarray:
+        return np.asarray(self.recording.get_channel_locations(), dtype=float)
+
+    def get_extension(self, name: str) -> Any:
+        if name == "templates":
+            return _EmptyExtensionStub(np.empty((0, 0, len(self.channel_ids)), dtype=float))
+        if name == "unit_locations":
+            return _EmptyExtensionStub(np.empty((0, 2), dtype=float))
+        return None
+
+
 def analyze_sorting(
     h5_path: str | Path,
     sorting_path: str | Path,
@@ -26,6 +57,7 @@ def analyze_sorting(
     bad_intervals: pd.DataFrame | None = None,
     recording_id: str | None = None,
     events: pd.DataFrame | None = None,
+    pulses: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, Any]:
     """Compute SpikeInterface analyzer extensions and quality metrics.
 
@@ -48,6 +80,9 @@ def analyze_sorting(
     # Kilosort templates are evaluated on a controlled AP-band/CAR recording,
     # while the sorter itself uses its native high-pass/CAR/whitening path.
     sorting_path = Path(sorting_path)
+    from .io import split_recording_paths
+
+    resolved_rec_id = str(recording_id or split_recording_paths(h5_path)[0].stem)
     summary_path = sorting_path.parent / "sorting_summary.json"
     sorting_context = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
     if prepared_binary_path is not None:
@@ -73,14 +108,125 @@ def analyze_sorting(
             duration_s=sorting_context.get("duration_s"),
             max_channels=sorting_context.get("max_channels"),
             apply_signal_processing=True,
-            recording_id=recording_id or Path(h5_path).stem,
+            recording_id=resolved_rec_id,
+            pulses=pulses,
         )
     sorting = load_saved_sorting(sorting_path)
     analyzer_dir = Path(analyzer_dir)
+    if int(sorting.get_num_units()) == 0:
+        empty_metrics = pd.DataFrame(
+            columns=[
+                "unit_id",
+                "num_spikes",
+                "firing_rate",
+                "presence_ratio",
+                "snr",
+                "isi_violations_ratio",
+                "isi_violations_count",
+                "amplitude_cutoff",
+                "total_duration_s",
+                "valid_duration_s",
+                "snr_valid_noise",
+                "isi_violations_ratio_valid_time",
+                "presence_ratio_valid_time",
+                "quality_tier",
+                "quality_tier_enhanced",
+                "duplicate_candidate_exclude",
+                "duplicate_candidate_partner_count",
+                "duplicate_unevaluated_partner_count",
+            ]
+        )
+        empty_dups = pd.DataFrame(
+            columns=[
+                "unit_id_a",
+                "unit_id_b",
+                "template_similarity",
+                "pair_distance_um",
+                "pair_geometry_source",
+                "pair_evaluation_reason",
+                "pair_status",
+                "shared_exposure_s",
+                "shared_exposure_definition",
+                "n_spikes_in_overlap_a",
+                "n_spikes_in_overlap_b",
+                "coincidence_fraction_a",
+                "coincidence_fraction_b",
+                "coincidence_fraction_smaller_train",
+                "coincidence_fraction_in_overlap",
+                "n_coincident_spikes",
+                "n_coincident_spikes_in_overlap",
+                "duplicate_candidate",
+                "recommended_keep_unit_id",
+                "recommended_exclude_unit_id",
+                "final_excluded_unit_id",
+            ]
+        )
+        return empty_metrics, _EmptySortingAnalyzer(recording, sorting, empty_dups)
+
+    import hashlib
+    import json as _json
+    import shutil as _shutil
+
+    from .provenance import input_fingerprint
+
+    bad_sig = ""
+    if bad_intervals is not None and not bad_intervals.empty:
+        bad_sig = hashlib.sha256(
+            pd.util.hash_pandas_object(bad_intervals.reset_index(drop=True), index=False).to_numpy().tobytes()
+        ).hexdigest()
+    pulses_sig = ""
+    if pulses is not None and not pulses.empty:
+        pulses_sig = hashlib.sha256(
+            pd.util.hash_pandas_object(pulses.reset_index(drop=True), index=False).to_numpy().tobytes()
+        ).hexdigest()
+    prep_sig = hashlib.sha256(
+        _json.dumps(preprocessing_config or {}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    post_fp_keys = (
+        "sparsity_radius_um",
+        "sparsity_spikes_per_unit",
+        "random_spikes_per_unit",
+        "waveform_ms_before",
+        "waveform_ms_after",
+        "compute_spike_locations",
+        "spike_location_method",
+        "compute_principal_components",
+        "principal_components_n_components",
+        "principal_components_mode",
+        "principal_components_whiten",
+        "duplicate_template_max_lag_ms",
+    )
+    post_sig = hashlib.sha256(
+        _json.dumps(
+            {k: postprocessing_config.get(k) for k in post_fp_keys},
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    expected_fp = {
+        "sorting": input_fingerprint(sorting_path),
+        "n_frames": int(recording.get_num_frames()),
+        "channel_ids": [str(c) for c in recording.channel_ids],
+        "bad_intervals_sha256": bad_sig,
+        "pulses_sha256": pulses_sig,
+        "preprocessing_config_sha256": prep_sig,
+        "postprocessing_config_sha256": post_sig,
+        "sparsity_radius_um": float(postprocessing_config.get("sparsity_radius_um", 70.0)),
+    }
+    fp_path = analyzer_dir / "analyzer_fingerprint.json"
+    cache_valid = False
+    if analyzer_dir.is_dir() and fp_path.is_file():
+        try:
+            saved_fp = _json.loads(fp_path.read_text(encoding="utf-8"))
+            cache_valid = saved_fp == expected_fp
+        except (OSError, ValueError):
+            cache_valid = False
+    if analyzer_dir.is_dir() and not cache_valid:
+        _shutil.rmtree(analyzer_dir)
     if analyzer_dir.is_dir():
         # A failed downstream export must not force several hours of waveform
-        # extraction to be repeated.  Load a compatible on-disk analyzer and
-        # compute only extensions that are still missing.
+        # extraction to be repeated.  Load a fingerprint-verified on-disk analyzer
+        # and compute only extensions that are still missing.
         analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
     else:
         analyzer = si.create_sorting_analyzer(
@@ -97,6 +243,7 @@ def analyze_sorting(
             progress_bar=True,
             overwrite=False,
         )
+        fp_path.write_text(_json.dumps(expected_fp, indent=2, sort_keys=True), encoding="utf-8")
 
     def compute_if_missing(extension_name: str, **kwargs: Any) -> None:
         if analyzer.get_extension(extension_name) is None:
@@ -240,7 +387,7 @@ def analyze_sorting(
         extremum_amplitude_by_unit=extremum_amplitude_by_unit,
         extremum_channel_index_by_unit=extremum_channel_index_by_unit,
         bad_intervals=bad_intervals,
-        recording_id=recording_id or Path(h5_path).stem,
+        recording_id=resolved_rec_id,
         postprocessing_config=postprocessing_config,
         return_in_uV=bool(
             getattr(analyzer, "return_in_uV", getattr(analyzer, "return_scaled", False))
@@ -275,7 +422,7 @@ def analyze_sorting(
         duplicate_config,
         unit_positions_um=main_channel_positions_um,
         bad_intervals=bad_intervals,
-        recording_id=recording_id or Path(h5_path).stem,
+        recording_id=resolved_rec_id,
     )
     metrics = metrics.merge(
         duplicate_unit_flags, on="unit_id", how="left", validate="one_to_one"
@@ -388,6 +535,8 @@ def presence_ratio_valid_time(
     if bin_duration_s <= 0 or not 0 < min_valid_bin_fraction <= 1:
         raise ValueError("presence needs positive bins and a valid fraction in (0, 1]")
     edges = np.arange(int(np.floor(total_duration_s / bin_duration_s)) + 1) * bin_duration_s
+    if len(edges) < 2:
+        return float("nan")
     clean_times = spike_times_s[mask_times_to_intervals(spike_times_s, valid_intervals_s)]
     counts, _ = np.histogram(clean_times[clean_times < edges[-1]], bins=edges)
     included = occupied = 0
@@ -444,14 +593,22 @@ def resolve_curation_reference_intervals(
             return None
         selected_rows = ev.loc[ref_mask]
     else:
-        default_keywords = ("challenge_depolarizing", "viability_positive_control", "high_k", "highk", "kcl")
+        default_keywords = (
+            "challenge_depolarizing",
+            "viability_positive_control",
+            "high_k",
+            "highk",
+            "kcl",
+            "4-ap",
+            "4ap",
+        )
         is_challenge = (
             role_col.isin({"challenge_depolarizing", "viability_positive_control"})
             | phase_col.str.lower().isin(explicit_chal)
             | cond_col.str.lower().isin(explicit_chal)
             | phase_col.str.lower().map(lambda s: any(tok in s for tok in default_keywords))
             | cond_col.str.lower().map(lambda s: any(tok in s for tok in default_keywords))
-        )
+        ) & ~role_col.eq("baseline")
         if not is_challenge.any():
             return None
         selected_rows = ev.loc[~is_challenge]
@@ -492,6 +649,43 @@ def amplitude_cv_range_in_intervals(
     lo, hi = np.percentile(kept_amps, [float(percentile_low), float(percentile_high)])
     # Normalize by 2 * 1.64485 * med to match SpikeInterface's normal-calibrated range CV scale
     return float((hi - lo) / (2.0 * 1.6448536269514722 * med))
+
+
+def amplitude_cutoff_in_intervals(
+    spike_times_s: np.ndarray,
+    spike_amplitudes: np.ndarray,
+    intervals_s: list[tuple[float, float]],
+    *,
+    num_histogram_bins: int = 500,
+    histogram_smoothing_value: int = 3,
+    min_spikes: int = 50,
+) -> float:
+    """Estimate fraction of missing spikes below detection threshold inside reference spans."""
+    from scipy.ndimage import gaussian_filter1d
+
+    times = np.asarray(spike_times_s, dtype=float)
+    amps = np.asarray(spike_amplitudes, dtype=float)
+    if len(times) != len(amps) or len(times) == 0 or not intervals_s:
+        return float("nan")
+    keep = mask_times_to_intervals(times, intervals_s) & np.isfinite(amps)
+    kept_amps = np.abs(amps[keep])
+    if len(kept_amps) < int(min_spikes):
+        return float("nan")
+    if float(np.ptp(kept_amps)) <= 0.0:
+        return 0.0
+    n_bins = max(10, min(int(num_histogram_bins), len(kept_amps) // 2))
+    h, b = np.histogram(kept_amps, bins=n_bins, density=True)
+    pdf = gaussian_filter1d(h.astype(float), float(histogram_smoothing_value))
+    support = b[:-1]
+    peak_index = int(np.argmax(pdf))
+    # Mirror lower edge density against upper tail beyond the distribution mode
+    tail = pdf[peak_index:]
+    if len(tail) == 0:
+        return float("nan")
+    G = int(np.argmin(np.abs(tail - pdf[0]))) + peak_index
+    bin_size = float(np.mean(np.diff(support))) if len(support) > 1 else 1.0
+    fraction_missing = float(np.sum(pdf[G:]) * bin_size)
+    return float(min(max(fraction_missing, 0.0), 0.5))
 
 
 def append_valid_time_quality_metrics(
@@ -579,7 +773,7 @@ def append_valid_time_quality_metrics(
             if amplitude is None or channel is None:
                 return float("nan")
             noise = float(valid_noise[int(channel)])
-            return float(amplitude) / noise if noise > 0 else float("nan")
+            return abs(float(amplitude)) / noise if noise > 0 else float("nan")
 
         result["snr_valid_noise"] = [
             unit_snr(unit_id) for unit_id in result["unit_id"].astype(str)
@@ -603,15 +797,19 @@ def append_valid_time_quality_metrics(
         recording_id=recording_id,
         postprocessing_config=config,
     )
-    if ref_intervals is not None:
+    if ref_intervals is not None and len(ref_intervals) > 0:
+        ref_start = min(start for start, _ in ref_intervals)
         ref_stop = max(stop for _, stop in ref_intervals)
-        result["curation_reference_duration_s"] = total_interval_duration(ref_intervals)
+        shifted_ref_intervals = [(start - ref_start, stop - ref_start) for start, stop in ref_intervals]
+        ref_span_s = max(0.0, ref_stop - ref_start)
+        ref_valid_dur = total_interval_duration(ref_intervals)
+        result["curation_reference_duration_s"] = ref_valid_dur
         result["presence_ratio_reference_span"] = [
             presence_ratio_valid_time(
-                spike_times_s_by_unit.get(unit_id, np.empty(0)),
-                ref_stop,
-                ref_intervals,
-                bin_duration_s=min(bin_duration_s, max(5.0, total_interval_duration(ref_intervals))),
+                spike_times_s_by_unit.get(unit_id, np.empty(0)) - ref_start,
+                ref_span_s,
+                shifted_ref_intervals,
+                bin_duration_s=min(bin_duration_s, max(5.0, ref_valid_dur)),
             )
             for unit_id in result["unit_id"].astype(str)
         ]
@@ -622,6 +820,15 @@ def append_valid_time_quality_metrics(
                     spike_amplitudes_by_unit.get(unit_id, np.empty(0)),
                     ref_intervals,
                     min_spikes=int(config.get("reference_amplitude_cv_min_spikes", 20)),
+                )
+                for unit_id in result["unit_id"].astype(str)
+            ]
+            result["amplitude_cutoff_reference_span"] = [
+                amplitude_cutoff_in_intervals(
+                    spike_times_s_by_unit.get(unit_id, np.empty(0)),
+                    spike_amplitudes_by_unit.get(unit_id, np.empty(0)),
+                    ref_intervals,
+                    min_spikes=int(config.get("reference_amplitude_cutoff_min_spikes", 50)),
                 )
                 for unit_id in result["unit_id"].astype(str)
             ]
@@ -794,6 +1001,25 @@ def _count_spikes_in_intervals(
     return total
 
 
+def _filter_spikes_in_intervals(
+    spike_frames: np.ndarray, intervals_s: list[tuple[float, float]], fs: float
+) -> np.ndarray:
+    """Select spikes within `intervals_s` using endpoint-inclusive bounds matching `_count_spikes_in_intervals`."""
+    if len(spike_frames) == 0 or not intervals_s:
+        return np.empty(0, dtype=np.int64)
+    chunks: list[np.ndarray] = []
+    for start_s, stop_s in intervals_s:
+        left = int(np.searchsorted(spike_frames, start_s * fs, side="left"))
+        right = int(np.searchsorted(spike_frames, stop_s * fs, side="right"))
+        if right > left:
+            chunks.append(spike_frames[left:right])
+    if not chunks:
+        return np.empty(0, dtype=np.int64)
+    if len(chunks) == 1:
+        return chunks[0]
+    return np.unique(np.concatenate(chunks))
+
+
 def identify_duplicate_unit_candidates(
     analyzer,
     quality_metrics: pd.DataFrame,
@@ -871,7 +1097,9 @@ def identify_duplicate_unit_candidates(
         "coincidence_fraction_a",
         "coincidence_fraction_b",
         "coincidence_fraction_smaller_train",
+        "coincidence_fraction_in_overlap",
         "n_coincident_spikes",
+        "n_coincident_spikes_in_overlap",
         "duplicate_candidate",
         "recommended_keep_unit_id",
         "recommended_exclude_unit_id",
@@ -880,10 +1108,10 @@ def identify_duplicate_unit_candidates(
     unit_ids = [str(unit_id) for unit_id in analyzer.unit_ids]
     empty_flags = pd.DataFrame(
         {
-            "unit_id": unit_ids,
-            "duplicate_candidate_exclude": False,
-            "duplicate_candidate_partner_count": 0,
-            "duplicate_unevaluated_partner_count": 0,
+            "unit_id": pd.Series(unit_ids, dtype="object"),
+            "duplicate_candidate_exclude": pd.Series([False] * len(unit_ids), dtype=bool),
+            "duplicate_candidate_partner_count": pd.Series([0] * len(unit_ids), dtype="int64"),
+            "duplicate_unevaluated_partner_count": pd.Series([0] * len(unit_ids), dtype="int64"),
             "duplicate_resolution_order": pd.Series(
                 [pd.NA] * len(unit_ids), dtype="Int64"
             ),
@@ -1034,21 +1262,29 @@ def identify_duplicate_unit_candidates(
         # would read as "measured, and they never fire together".
         fraction_a = fraction_b = np.nan
         smaller_train_fraction = np.nan
+        overlap_smaller_fraction = np.nan
         n_matches: Any = pd.NA
+        overlap_matches: Any = pd.NA
         duplicate = False
         if pair_status == PAIR_STATUS_EVALUATED:
+            # Full-train directional coincidence statistics remain intact for auditability
+            # (e.g. contained duplicates), while overlap-restricted coincidence catches
+            # drifting / partial-overlap split units whose spikes coincide inside shared time.
             fraction_a, fraction_b, n_matches = _coincidence_fractions(
                 spikes_a, spikes_b, tolerance_frames
             )
-            # The shared match count divided by the smaller train's spike count
-            # is the larger directional fraction; it detects contained
-            # duplicates that min() misses when one unit captures only part of
-            # the other's spikes.
             smaller_train_fraction = max(fraction_a, fraction_b)
+            overlap_a = _filter_spikes_in_intervals(spikes_a, shared_intervals, fs)
+            overlap_b = _filter_spikes_in_intervals(spikes_b, shared_intervals, fs)
+            ov_frac_a, ov_frac_b, overlap_matches = _coincidence_fractions(
+                overlap_a, overlap_b, tolerance_frames
+            )
+            overlap_smaller_fraction = max(ov_frac_a, ov_frac_b)
             # Template similarity stays a REQUIRED condition: spatial adjacency
             # widened the evaluation universe, it did not soften the call.
             duplicate = bool(
-                is_similar and smaller_train_fraction >= coincidence_threshold
+                is_similar
+                and max(smaller_train_fraction, overlap_smaller_fraction) >= coincidence_threshold
             )
         else:
             unevaluated_counts[unit_a] += 1
@@ -1083,7 +1319,9 @@ def identify_duplicate_unit_candidates(
                 "coincidence_fraction_a": fraction_a,
                 "coincidence_fraction_b": fraction_b,
                 "coincidence_fraction_smaller_train": smaller_train_fraction,
+                "coincidence_fraction_in_overlap": overlap_smaller_fraction,
                 "n_coincident_spikes": n_matches,
+                "n_coincident_spikes_in_overlap": overlap_matches,
                 "duplicate_candidate": duplicate,
                 "recommended_keep_unit_id": keep,
                 "recommended_exclude_unit_id": exclude,
@@ -1125,6 +1363,9 @@ def identify_duplicate_unit_candidates(
         pairs["n_coincident_spikes"] = pd.array(
             pairs["n_coincident_spikes"], dtype="Int64"
         )
+        pairs["n_coincident_spikes_in_overlap"] = pd.array(
+            pairs["n_coincident_spikes_in_overlap"], dtype="Int64"
+        )
         pairs["final_excluded_unit_id"] = [
             (
                 ";".join(
@@ -1140,7 +1381,7 @@ def identify_duplicate_unit_candidates(
         ]
     flags = pd.DataFrame(
         {
-            "unit_id": unit_ids,
+            "unit_id": pd.Series(unit_ids, dtype="object"),
             "duplicate_candidate_exclude": [
                 unit_id in exclusion_order for unit_id in unit_ids
             ],

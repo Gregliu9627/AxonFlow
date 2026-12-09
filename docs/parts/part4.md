@@ -7,7 +7,7 @@ MaxLab 在采集时就做了一件事：对每个路由电极的实时信号设�
 `vendor-mua` 阶段（`vendor_spikes.py` 的 `export_vendor_spikes`）把这条流转成四份产物：
 
 ```
-DERIVATIVES/<RECORDING_ID>/vendor_mua/
+DERIVATIVES/recordings/<RECORDING_ID>/vendor_mua/
 ├── vendor_mua_spikes.parquet            # 每次穿越一行，含 condition/event_id/掩膜标记
 ├── vendor_mua_condition_rates.parquet   # 电极 × 事件窗的计数与速率
 ├── vendor_population_rate_1s.parquet    # 1 秒分箱的群体速率
@@ -17,7 +17,7 @@ DERIVATIVES/<RECORDING_ID>/vendor_mua/
 
 之所以值得单独跑这一步，是因为它的成本与分选完全不在一个量级：不需要 GPU、不需要写几百 GB 的中间二进制、不依赖任何分选器版本。在还没有决定分选参数之前，MUA 就能告诉你"这片切片在给药阶段整体是不是安静下来了"。它也是一条独立于分选的旁证：如果 SUA 的速率变化和 MUA 的速率变化方向相反，那多半是分选或者 curation 的问题，而不是生物学。
 
-这里有一个容易被忽略的时间轴陷阱，代码用硬失败挡住了。Vendor spike 的时间来自采集端的**墙钟帧号**，而 `bad_intervals`、分选、LFP 全部活在**存储样本**的时间轴上。一旦采集过程中丢过帧，两条时间轴就此错开，并且错开量会一直保持到记录结束。`check_frame_drop_alignment` 把丢帧数换算成秒，默认容忍 `max_offset_s = 0.005`（5 ms）。如果同时提供了 `--bad-intervals` 而偏移超过阈值，`export_vendor_spikes` 直接抛错而不是继续算。理由很直白：错位之后，被掩膜标为"坏"的那段其实是干净数据，而真正饱和的那段被算进了好时间——分母和分子同时错，而且错得看不出来。此时的正确做法是不带 `--bad-intervals` 导出未掩膜的 MUA，并在报告里说明，而不是调大容忍度。
+这里有一个容易被忽略的时间轴陷阱，代码用单调映射加硬门控挡住了。Vendor spike 的时间来自采集端的**墙钟帧号**，而 `bad_intervals`、分选、LFP 全部活在**存储样本**的时间轴上。`export_vendor_spikes` 先用 `np.searchsorted(frame_nos, frames)` 将帧号单调映射回存储样本索引（并排除已知刺激脉冲消隐窗），同时用 `check_frame_drop_alignment` 量化掉帧偏移。一旦采集过程中掉过帧且掉帧超过允许阈值、又同时传入了 `--bad-intervals`（且未显式允许未掩膜掉帧），`export_vendor_spikes` 直接抛错而不是继续算。理由很直白：错位之后，被掩膜标为"坏"的那段其实是干净数据，而真正饱和的那段被算进了好时间——分母和分子同时错，而且错得看不出来。此时的正确做法是不带 `--bad-intervals` 导出未掩膜的 MUA，并在报告里说明，而不是盲目绕过。
 
 ## 9.2 好时间分母与零计数通道
 
@@ -80,9 +80,9 @@ H5 的 settings 里确实有 `gain` 和 `lsb`（`io.py` 的 `RecordingInfo` 把�
 
 所以管线的做法是：把整段记录预处理成一条连续的 AP 流，一次分选到底，事件窗只在**特征阶段**才被用来切分。`unit-features` 拿到的是同一个 sorting 对象，对每个 `unit_id` × `event_id` 组合各出一行，`sorted_unit_spikes.parquet` 则保留全时程的 spike 表并带上 `time_is_good` 标记。单元身份是唯一的、贯穿全程的。
 
-推论是：**任何改变了原始数据、掩膜策略或预处理参数的操作都会作废分选**，而仅仅改 events.csv 不会。`workflow.md` 的再入规则把这条写成了可操作的判据——事件表变了就作废事件对齐的特征、网络汇总和图，但分选可以保留；伪影策略变了则从 `prepare` 开始全部重做。
+推论是：**任何改变了原始数据、掩膜策略或预处理参数的操作都会作废分选**，而仅仅改 events.csv 不会。第 27.3 节的重入规则把这条写成了可操作的判据——事件表变了就作废事件对齐的特征、网络汇总和图，但分选可以保留；伪影策略变了则从 `prepare` 开始全部重做。
 
-## 10.2 无符号计数、居中与掩膜静默
+## 10.2 原生刺激消隐、无符号居中与余弦渐变掩膜
 
 `build_ap_recording` 的顺序是刻意的，每一步换位置都会出问题：
 
@@ -90,11 +90,12 @@ H5 的 settings 里确实有 `gain` 和 `lsb`（`io.py` 的 `RecordingInfo` 把�
 load_recording
   → 校验通道几何（require_channel_geometry）
   → duration_s / max_channels 子集（仅冒烟测试）
-  → channel_qc 选通道
+  → channel_qc 选通道（优先消费闭环降级后的 channel_qc_effective）
+  → wrap_stimulus_blanking_recording（存在电/光脉冲时，在原始 ADC 计数域完成平滑桥接与削顶恢复外扫）
   → unsigned_to_signed（仅当 dtype 是无符号整型）
   → center(mode="median")   ← 仅 sorter-native 路径
-  → apply_ap_signal_processing  ← 仅外部滤波路径
-  → silence_periods(mode="zeros")
+  → apply_ap_signal_processing  ← 仅外部滤波路径（如 MountainSort5）
+  → TaperedBlankingRecording（对坏区间施加默认 3 ms 余弦渐变置零，抑制零相位滤波边界振铃）
 ```
 
 几何校验放在最前面：没有 Probe 坐标就没有 `max_channel_distance`、没有空间模板，Kilosort 的近邻通道逻辑失去意义，所以宁可在读数据之前就报错。
@@ -103,7 +104,7 @@ load_recording
 
 `silence_period_frames` 有一个容易被忽略但很致命的守卫：它先按 `recording_id` 过滤 `bad_intervals`，如果传进来的表非空却在这个 `recording_id` 上一行都没有，直接报错并列出表里有哪些 recording。原因是拼接过的多记录掩膜表如果不过滤，会用**另一次记录**的伪影时刻去静默这次记录里健康的数据——静默是静默了，只是位置全错。
 
-`silence_mode` 默认 `zeros`：被置零的段落不会产生 spike，但它仍然进入噪声统计。这就是伪影掩膜必须保守的原因——`hard_mask_candidate_reasons` 默认只有 `saturation`。
+`silence_mode` 默认 `zeros`：被置零的段落不会产生 spike，但它仍然进入噪声统计。这就是伪影掩膜必须保守的原因——`hard_mask_candidate_reasons` 默认为 `[saturation, flat_top_clipping]`，同步的非饱和跨通道事件默认仅作候选记录而不直接硬掩膜。
 
 ## 10.3 Kilosort4 原生预处理路径
 
@@ -202,9 +203,9 @@ SortingAnalyzer 以稀疏方式创建：`method="radius"`、`sparsity_radius_um:
 
 | 规则集 | `num_spikes_min` | `snr_min` | `isi_violations_ratio_max` | `amplitude_cutoff_max` | 额外 |
 | --- | --- | --- | --- | --- | --- |
-| `lenient` | 100 | 3.0 | 0.05 | — | — |
-| `strict` | 500 | 5.0 | 0.01 | 0.15 | — |
-| `enhanced_strict` | 500 | 5.0 | 0.01 | 0.15 | `amplitude_cv_range_max: 0.50`、`presence_ratio_min: 0.80`、`drift_ptp_max: 50.0`、`isolation_distance_min: 20.0`、`l_ratio_max: 0.20`、`nn_hit_rate_min: 0.90`、`nn_miss_rate_max: 0.10` |
+| `lenient` | 100 | 3.0 | 0.5 | — | — |
+| `strict` | 500 | 5.0 | 0.1 | 0.15 | — |
+| `enhanced_strict` | 500 | 5.0 | 0.1 | 0.15 | `amplitude_cv_range_max: 0.50`、`presence_ratio_min: 0.80`、`drift_ptp_max: 50.0`、`isolation_distance_min: 20.0`、`l_ratio_max: 0.20`、`nn_hit_rate_min: 0.90`、`nn_miss_rate_max: 0.10` |
 
 主列 `quality_tier` 取值 `SUA_strict` / `SUA_lenient` / `multi_unit_or_noise`，逻辑是：strict 全过就是 strict；否则 lenient 全过就是 lenient，`quality_tier_reason` 记下它在 strict 上败在哪；两者都不过就是 `multi_unit_or_noise`。同时给出布尔列 `passes_sua_strict` / `passes_sua_lenient`。
 
@@ -240,7 +241,7 @@ SortingAnalyzer 以稀疏方式创建：`method="radius"`、`sparsity_radius_um:
 
 指标表上则合并两列摘要：`duplicate_candidate_exclude` 和 `duplicate_candidate_partner_count`。
 
-必须强调：**这是标记，不是自动合并**。代码注释写得明白——这是一个可审计的敏感性标志，不是不可逆的自动合并。`waveform_clustering.exclude_duplicate_candidates` 默认还是 `false`，也就是说重复候选默认仍然进入波形聚类。合并两个单元是一个不可逆的科学判断，应该由看过波形和相关图的人来做。
+必须强调：**这是标记，不是自动合并**。代码注释写得明白——这是一个可审计的敏感性标志，不是不可逆的自动合并。在默认配置中 `waveform_clustering.exclude_duplicate_candidates: true`，以避免同一神经元的分裂副本把单峰分布拉成假双峰（如需保留重复候选作敏感性对照，可显式改为 `false`）。合并两个单元是一个不可逆的科学判断，应该由看过波形和相关图的人来做。
 
 ## 11.5 指标缺失时 fail-closed
 
@@ -273,7 +274,11 @@ elif not predicate(float(row[column]), float(threshold)):
 它是**必经**步骤：`export-waveform-review` 在默认阶段里，驱动跑到 `postprocess` 之后渲染审核页并停下（退出码 3，`run_provenance.json` 记为 `awaiting_manual_review`），在每条记录都有一份绑定当前 postprocess 结果的已应用审核之前，任何读取分选单元的阶段都不会运行。自动质量层只是指标筛选，不等于审核过的单元。
 
 ```bash
-python SKILL_DIR/scripts/run_pipeline.py ... \
+# 推荐高层入口：运行至生成人工审核页后自动停机
+mea upstream ./my_study
+
+# 或调用底层驱动指定阶段
+python -m maxone_mea.bundled_workflows.run_mea_pipeline ... \
   --stages postprocess,export-waveform-review
 ```
 
@@ -348,7 +353,11 @@ python -m maxone_mea.cli apply-waveform-curation \
 传播靠两条路。其一，`unit-features` 与 `array-waveform-map` 在**执行时**调用共享闸门 `resolve_quality_metrics()`：curated 文件存在且其 `source_metrics_sha256` 与当前自动表一致就用它，过期则直接报错，所以从 `unit-features` 重跑就会带上剔除结果。驱动器在生成命令时只传自动表的路径，不替下游做选择——否则同一次调用里 `postprocess` 重写了自动表，下游仍会拿到绑定旧 unit id 的 curated 表。其二，`cluster-waveforms-group` 直接读波形表而不经过质量表，因此驱动器额外把决定传给它——否则群体波形聚类会看不到这些剔除。
 
 ```bash
-python SKILL_DIR/scripts/run_pipeline.py ... \
+# 推荐高层入口：应用审核 CSV 并锁定 Canonical MEA Bundle
+mea resume ./my_study --review-csv ~/Downloads/manual_waveform_review.csv
+
+# 或调用底层驱动继续运行下游阶段
+python -m maxone_mea.bundled_workflows.run_mea_pipeline ... \
   --stages cluster-waveforms-group,unit-features,network
 ```
 

@@ -240,10 +240,16 @@ def apply_cosine_tapered_blanking(
     return work.astype(orig_dtype, copy=False)
 
 
-from spikeinterface.preprocessing.basepreprocessor import (
-    BasePreprocessor,
-    BasePreprocessorSegment,
-)
+try:
+    from spikeinterface.preprocessing.basepreprocessor import (
+        BasePreprocessor,
+        BasePreprocessorSegment,
+    )
+    _HAS_SPIKEINTERFACE = True
+except ImportError:
+    BasePreprocessor = object  # type: ignore[misc,assignment]
+    BasePreprocessorSegment = object  # type: ignore[misc,assignment]
+    _HAS_SPIKEINTERFACE = False
 
 
 class TaperedBlankingSegment(BasePreprocessorSegment):
@@ -299,6 +305,10 @@ class TaperedBlankingRecording(BasePreprocessor):
         local_periods_by_col: dict[str | int, list[list[int]] | np.ndarray] | None = None,
         taper_ms: float = 0.0,
     ) -> None:
+        if not _HAS_SPIKEINTERFACE:
+            raise ImportError(
+                "spikeinterface is required to construct TaperedBlankingRecording"
+            )
         super().__init__(recording)
         fs = float(recording.sampling_frequency)
         taper_frames = max(0, int(round(float(taper_ms) * fs / 1000.0)))
@@ -368,8 +378,10 @@ def build_ap_recording(
        followed by exact shared-mask zero restoration so masked frames never carry CMR leakage.
     """
     import spikeinterface.preprocessing as spre
+    from .io import split_recording_paths
 
-    rec_id = recording_id or Path(h5_path).stem
+    parts = split_recording_paths(h5_path)
+    rec_id = recording_id or parts[0].stem
     recording = load_recording(
         h5_path,
         reader=str(config.get("reader", "auto")),
@@ -401,16 +413,9 @@ def build_ap_recording(
     if max_channels is not None and recording.get_num_channels() > max_channels:
         recording = recording.select_channels(recording.channel_ids[:max_channels])
 
-    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
-        recording = spre.unsigned_to_signed(recording)
-    if bool(config.get("center_before_native_sorter", True)):
-        recording = spre.center(
-            recording,
-            mode="median",
-            dtype="float32" if apply_signal_processing else str(config.get("native_sorter_dtype", "int16")),
-            seed=int(config.get("centering_seed", 20260715)),
-        )
-
+    # Apply stimulus pulse blanking in native raw ADC count domain BEFORE
+    # unsigned_to_signed (-32768 shift) and DC median centering so rail recovery
+    # thresholds [adc_min_count, adc_max_count] match raw traces accurately.
     if pulses is not None and not pulses.empty:
         from .stim_blanking import wrap_stimulus_blanking_recording
 
@@ -419,6 +424,16 @@ def build_ap_recording(
             pulses=pulses,
             recording_id=rec_id,
             config=config,
+        )
+
+    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
+        recording = spre.unsigned_to_signed(recording)
+    if bool(config.get("center_before_native_sorter", True)):
+        recording = spre.center(
+            recording,
+            mode="median",
+            dtype="float32" if apply_signal_processing else str(config.get("native_sorter_dtype", "int16")),
+            seed=int(config.get("centering_seed", 20260715)),
         )
 
     retained_ids = [str(ch) for ch in recording.channel_ids]

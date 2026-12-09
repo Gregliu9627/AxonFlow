@@ -15,7 +15,15 @@ def bad_for_recording(bad_intervals: pd.DataFrame | None, recording_id: str,
     if channel_ids is not None and "channel_id" in result:
         ids = result["channel_id"]
         result = result.loc[ids.isna() | ids.astype(str).isin(channel_ids)]
-    result = result[["start_s", "stop_s"]].sort_values("start_s").reset_index(drop=True)
+    result = result[["start_s", "stop_s"]].copy()
+    result["start_s"] = pd.to_numeric(result["start_s"], errors="coerce")
+    result["stop_s"] = pd.to_numeric(result["stop_s"], errors="coerce")
+    valid = (
+        np.isfinite(result["start_s"].to_numpy(float))
+        & np.isfinite(result["stop_s"].to_numpy(float))
+        & (result["stop_s"].to_numpy(float) > result["start_s"].to_numpy(float))
+    )
+    result = result.loc[valid].sort_values("start_s").reset_index(drop=True)
     if len(result) < 2:
         return result
     groups = result["start_s"] > result["stop_s"].astype(float).cummax().shift(fill_value=-np.inf)
@@ -53,9 +61,16 @@ def subtract_bad_intervals(
     cursor = float(start_s)
     if bad_intervals is None or bad_intervals.empty:
         return [(cursor, float(stop_s))]
-    for bad in bad_intervals.itertuples(index=False):
+    bad_ordered = (
+        bad_intervals.sort_values("start_s")
+        if len(bad_intervals) > 1
+        else bad_intervals
+    )
+    for bad in bad_ordered.itertuples(index=False):
         bad_start = max(float(bad.start_s), start_s)
         bad_stop = min(float(bad.stop_s), stop_s)
+        if not (np.isfinite(bad_start) and np.isfinite(bad_stop)) or bad_stop <= bad_start:
+            continue
         if bad_stop <= cursor or bad_start >= stop_s:
             continue
         if bad_start > cursor:
@@ -70,11 +85,81 @@ def subtract_bad_intervals(
 
 def mask_times_to_intervals(times_s: np.ndarray, intervals: list[tuple[float, float]]) -> np.ndarray:
     times_s = np.asarray(times_s, dtype=float)
+    if len(times_s) == 0 or not intervals:
+        return np.zeros(len(times_s), dtype=bool)
+    # Sort and merge intervals in O(M log M) so searchsorted is exact even on unsorted/overlapping inputs.
+    valid_iv = sorted(
+        (float(s), float(e))
+        for s, e in intervals
+        if np.isfinite(s) and np.isfinite(e) and float(e) > float(s)
+    )
+    if not valid_iv:
+        return np.zeros(len(times_s), dtype=bool)
+    merged_starts: list[float] = [valid_iv[0][0]]
+    merged_stops: list[float] = [valid_iv[0][1]]
+    for s, e in valid_iv[1:]:
+        if s <= merged_stops[-1]:
+            if e > merged_stops[-1]:
+                merged_stops[-1] = e
+        else:
+            merged_starts.append(s)
+            merged_stops.append(e)
+    starts = np.asarray(merged_starts, dtype=float)
+    stops = np.asarray(merged_stops, dtype=float)
+    idx = np.searchsorted(starts, times_s, side="right") - 1
+    in_bounds = (idx >= 0) & np.isfinite(times_s)
     keep = np.zeros(len(times_s), dtype=bool)
-    for start_s, stop_s in intervals:
-        keep |= (times_s >= start_s) & (times_s < stop_s)
+    if np.any(in_bounds):
+        valid_idx = idx[in_bounds]
+        keep[in_bounds] = times_s[in_bounds] < stops[valid_idx]
     return keep
 
 
 def total_interval_duration(intervals: list[tuple[float, float]]) -> float:
     return float(sum(stop - start for start, stop in intervals))
+
+
+def pulse_blank_intervals(
+    pulses: pd.DataFrame | None,
+    recording_id: str,
+    default_before_ms: float = 0.2,
+    default_after_ms: float = 1.5,
+) -> pd.DataFrame:
+    """Convert stimulus pulse timestamps into half-open blanking intervals ``[start_s, stop_s)``."""
+    if pulses is None or pulses.empty:
+        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    rows = pulses
+    if "recording_id" in rows.columns:
+        rows = rows.loc[rows["recording_id"].astype(str) == str(recording_id)]
+    if rows.empty:
+        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    t_col = "pulse_time_s" if "pulse_time_s" in rows.columns else "time_s"
+    if t_col not in rows.columns:
+        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    times = pd.to_numeric(rows[t_col], errors="coerce").to_numpy(float)
+    before_s = (
+        pd.to_numeric(rows["blank_before_ms"], errors="coerce")
+        .fillna(default_before_ms)
+        .to_numpy(float)
+        / 1000.0
+        if "blank_before_ms" in rows.columns
+        else np.full(len(times), default_before_ms / 1000.0, dtype=float)
+    )
+    after_s = (
+        pd.to_numeric(rows["blank_after_ms"], errors="coerce")
+        .fillna(default_after_ms)
+        .to_numpy(float)
+        / 1000.0
+        if "blank_after_ms" in rows.columns
+        else np.full(len(times), default_after_ms / 1000.0, dtype=float)
+    )
+    valid = np.isfinite(times) & (after_s + before_s > 0)
+    if not np.any(valid):
+        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    return pd.DataFrame(
+        {
+            "recording_id": str(recording_id),
+            "start_s": times[valid] - before_s[valid],
+            "stop_s": times[valid] + after_s[valid],
+        }
+    )

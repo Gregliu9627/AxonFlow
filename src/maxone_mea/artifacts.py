@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .io import load_recording
-from .intervals import bad_for_recording, mask_times_to_intervals, subtract_bad_intervals
+from .intervals import bad_for_recording, subtract_bad_intervals
 
 
 def merge_intervals(intervals: pd.DataFrame, duration_s: float, merge_gap_s: float) -> pd.DataFrame:
@@ -129,7 +129,9 @@ def build_bad_intervals_from_candidates(
     interval_rows: list[dict[str, Any]] = []
     pad_before = float(config["pad_before_s"])
     pad_after = float(config["pad_after_s"])
-    hard_mask_reasons = set(config.get("hard_mask_candidate_reasons", ["saturation"]))
+    hard_mask_reasons = set(
+        config.get("hard_mask_candidate_reasons", ["saturation", "flat_top_clipping"])
+    )
     exempt_spans = _pulse_exemption_spans(pulses, recording_id, config)
     excluded_set = {str(ch) for ch in (excluded_channel_ids or set())}
 
@@ -139,36 +141,57 @@ def build_bad_intervals_from_candidates(
         work = work.loc[~is_excluded_local].copy()
 
     if not work.empty and exempt_spans:
+        exempt_df = pd.DataFrame(exempt_spans, columns=["start_s", "stop_s"])
         keep_rows: list[dict[str, Any]] = []
         for row in work.to_dict(orient="records"):
             s, e = float(row["start_s"]), float(row["stop_s"])
             if candidate_requires_hard_mask(str(row["reason"]), hard_mask_reasons):
-                remnants = subtract_bad_intervals(
-                    s,
-                    e,
-                    pd.DataFrame(exempt_spans, columns=["start_s", "stop_s"]),
+                matched_ex = next(
+                    ((ex_l, ex_r) for ex_l, ex_r in exempt_spans if (ex_l - 1e-6) <= s <= (ex_r + 1e-6)),
+                    None,
                 )
+                if matched_ex is not None and e <= matched_ex[1] + 0.003:
+                    # Brief stimulus RC recovery tail (<=3 ms past exemption window) is handled
+                    # by pre-filter stim_blanking recovery and must not trigger wide hard masks.
+                    continue
+                remnants = subtract_bad_intervals(s, e, exempt_df)
                 for rem_s, rem_e in remnants:
                     cloned = dict(row)
                     cloned["start_s"] = rem_s
                     cloned["stop_s"] = rem_e
+                    cloned["_pulse_clipped_left"] = bool(
+                        matched_ex is not None and rem_s >= matched_ex[1] - 1e-6
+                    )
                     keep_rows.append(cloned)
             else:
-                keep_rows.append(row)
-        work = pd.DataFrame(keep_rows, columns=candidates.columns) if keep_rows else candidates.iloc[0:0].copy()
+                cloned = dict(row)
+                cloned["_pulse_clipped_left"] = False
+                keep_rows.append(cloned)
+        out_cols = list(candidates.columns) + (
+            ["_pulse_clipped_left"] if "_pulse_clipped_left" not in candidates.columns else []
+        )
+        work = pd.DataFrame(keep_rows, columns=out_cols) if keep_rows else candidates.iloc[0:0].copy()
 
     hard_candidates = work.loc[
         work["reason"].map(
             lambda reason: candidate_requires_hard_mask(reason, hard_mask_reasons)
         )
     ] if not work.empty else work
+    ex_starts = [ex_l for ex_l, _ in exempt_spans]
     for row in hard_candidates.itertuples(index=False):
+        clipped_left = bool(getattr(row, "_pulse_clipped_left", False))
+        s_pad = float(row.start_s) if clipped_left else float(row.start_s) - pad_before
+        e_pad = float(row.stop_s) + pad_after
+        if clipped_left and ex_starts:
+            next_ex_l = next((xl for xl in ex_starts if xl >= float(row.stop_s) - 1e-9), None)
+            if next_ex_l is not None:
+                e_pad = min(e_pad, max(float(row.stop_s), next_ex_l - 1e-4))
         interval_rows.append(
             {
                 "recording_id": recording_id,
                 "channel_id": getattr(row, "channel_id", None),
-                "start_s": row.start_s - pad_before,
-                "stop_s": row.stop_s + pad_after,
+                "start_s": s_pad,
+                "stop_s": e_pad,
                 "reason": row.reason,
                 "source": row.source,
             }
@@ -290,13 +313,29 @@ def reconcile_channel_qc_with_artifacts(
 
     noise_win_counts: dict[str, int] = {}
     if not candidates.empty and "source" in candidates.columns:
-        noise_cands = candidates.loc[
-            candidates["channel_id"].notna() & (candidates["source"] == "channel_noise_review")
-        ]
+        noise_mask = candidates["channel_id"].notna() & (candidates["source"] == "channel_noise_review")
+        if "reason" in candidates.columns:
+            # Only elevated RMS (contact degradation/noise drift) demotes channels;
+            # low_rms can reflect biological pharmacological silencing (e.g. TTX/anesthetics).
+            noise_mask = noise_mask & (candidates["reason"].astype(str) == "high_rms")
+        noise_cands = candidates.loc[noise_mask]
         if not noise_cands.empty:
             noise_win_counts = (
                 noise_cands["channel_id"].astype(str).value_counts().to_dict()
             )
+
+    if "qc_label" not in effective_qc.columns:
+        effective_qc["qc_label"] = pd.Series(["good"] * len(effective_qc), index=effective_qc.index, dtype=object)
+    else:
+        effective_qc["qc_label"] = (
+            effective_qc["qc_label"].where(effective_qc["qc_label"].notna(), "good").astype(object)
+        )
+    if "exclusion_reason" not in effective_qc.columns:
+        effective_qc["exclusion_reason"] = pd.Series([""] * len(effective_qc), index=effective_qc.index, dtype=object)
+    else:
+        effective_qc["exclusion_reason"] = (
+            effective_qc["exclusion_reason"].where(effective_qc["exclusion_reason"].notna(), "").astype(object)
+        )
 
     demoted_ids: list[str] = []
     demote_reasons: dict[str, list[str]] = {}
@@ -320,13 +359,15 @@ def reconcile_channel_qc_with_artifacts(
             demoted_ids.append(ch)
             demote_reasons[ch] = reasons
             demoted_flags.append(True)
-            effective_qc.at[idx, "is_good"] = False
-            prev_label = str(row.get("qc_label", "good"))
+            effective_qc.loc[idx, "is_good"] = False
+            raw_lbl = row.get("qc_label", "good")
+            prev_label = "" if pd.isna(raw_lbl) else str(raw_lbl).strip()
             new_tokens = ([] if prev_label == "good" or not prev_label else prev_label.split("+")) + reasons
-            effective_qc.at[idx, "qc_label"] = "+".join(dict.fromkeys(new_tokens))
-            prev_reason = str(row.get("exclusion_reason", ""))
+            effective_qc.loc[idx, "qc_label"] = "+".join(dict.fromkeys(new_tokens))
+            raw_rsn = row.get("exclusion_reason", "")
+            prev_reason = "" if pd.isna(raw_rsn) else str(raw_rsn).strip()
             reason_tokens = ([prev_reason] if prev_reason else []) + reasons
-            effective_qc.at[idx, "exclusion_reason"] = ";".join(dict.fromkeys(reason_tokens))
+            effective_qc.loc[idx, "exclusion_reason"] = ";".join(dict.fromkeys(reason_tokens))
         else:
             demoted_flags.append(False)
 
@@ -357,6 +398,9 @@ def reconcile_channel_qc_with_artifacts(
         "max_channel_noise_window_fraction": max_noise_win_frac,
         "n_demoted_channels": len(demoted_ids),
         "demoted_channel_ids": sorted(demoted_ids),
+        "effective_good_channel_ids": sorted(
+            effective_qc.loc[effective_qc["is_good"], "channel_id"].astype(str).tolist()
+        ),
         "demotion_reasons_by_channel": demote_reasons,
         "n_good_channels_before": int(channel_qc["is_good"].sum()),
         "n_good_channels_after": int(effective_qc["is_good"].sum()),
@@ -378,12 +422,16 @@ def scan_artifacts(
     pulses: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Scan the complete time axis for rails, analog flat-tops, drift, and common-mode events."""
-    h5_path = Path(h5_path)
-    recording_id = recording_id or h5_path.stem
+    from .io import split_recording_paths
+
+    parts = split_recording_paths(h5_path)
+    recording_id = recording_id or parts[0].stem
     adc_min = config.get("adc_min_count")
     adc_max = config.get("adc_max_count")
     saturation_detection_enabled = adc_min is not None and adc_max is not None
-    hard_mask_reasons = set(config.get("hard_mask_candidate_reasons", ["saturation"]))
+    hard_mask_reasons = set(
+        config.get("hard_mask_candidate_reasons", ["saturation", "flat_top_clipping"])
+    )
     if "saturation" in hard_mask_reasons and not saturation_detection_enabled:
         raise ValueError(
             "hard_mask_candidate_reasons includes 'saturation' but adc_min_count/"
@@ -431,6 +479,9 @@ def scan_artifacts(
     saturation_threshold = float(config["saturation_occupancy_threshold"])
     burst_hf_min = float(config.get("burst_hf_occupancy_min", 0.10))
     exempt_spans = _pulse_exemption_spans(pulses, recording_id, config)
+    exempt_df = (
+        pd.DataFrame(exempt_spans, columns=["start_s", "stop_s"]) if exempt_spans else None
+    )
     candidate_rows: list[dict[str, Any]] = []
 
     all_ids = good_qc["channel_id"].tolist()
@@ -444,7 +495,17 @@ def scan_artifacts(
     review_ratio = float(config.get("rms_review_ratio", 3.0))
     if not np.isfinite(review_ratio) or review_ratio <= 1:
         raise ValueError("rms_review_ratio must be greater than 1")
-    rms_reference = good_qc["rms_count"].to_numpy(float) if "rms_count" in good_qc else None
+    use_hpf_rms = bool("rms_hpf_count" in good_qc and fs >= 1500.0)
+    hpf_sos = None
+    if use_hpf_rms:
+        from scipy.signal import butter
+
+        rms_reference = good_qc["rms_hpf_count"].to_numpy(float)
+        hpf_sos = butter(3, 300.0 / (fs / 2.0), btype="highpass", output="sos")
+    elif "rms_count" in good_qc:
+        rms_reference = good_qc["rms_count"].to_numpy(float)
+    else:
+        rms_reference = None
 
     flat_top_min_s_cfg = config.get("flat_top_min_s")
     flat_top_enabled = flat_top_min_s_cfg is not None and float(flat_top_min_s_cfg) > 0
@@ -464,15 +525,16 @@ def scan_artifacts(
         raise ValueError("local_saturation_min_s must be positive")
     min_run = max(1, int(np.ceil(min_run_s * fs)))
 
-    def _triage_for_span(s_sec: float, e_sec: float, default_triage: str) -> str:
-        return "known_stimulus_pulse" if _overlaps_any_span(s_sec, e_sec, exempt_spans) else default_triage
+    def _is_fully_exempt(s_sec: float, e_sec: float) -> bool:
+        return bool(exempt_spans) and not subtract_bad_intervals(s_sec, e_sec, exempt_df)
 
     def finish_run(ch: int, end: int) -> None:
         start = int(open_run[ch])
         if end - start >= min_run:
             s_sec, e_sec = start / fs, end / fs
-            triage = _triage_for_span(s_sec, e_sec, "rail_or_clipping")
-            reason = "known_stimulus_pulse" if triage == "known_stimulus_pulse" else "saturation"
+            fully_exempt = _is_fully_exempt(s_sec, e_sec)
+            triage = "known_stimulus_pulse" if fully_exempt else "rail_or_clipping"
+            reason = "known_stimulus_pulse" if fully_exempt else "saturation"
             candidate_rows.append(
                 dict(
                     recording_id=recording_id,
@@ -491,8 +553,9 @@ def scan_artifacts(
         start = max(0, int(open_flat_run[ch]) - 1)
         if end - start >= flat_top_min_frames:
             s_sec, e_sec = start / fs, end / fs
-            triage = _triage_for_span(s_sec, e_sec, "rail_or_clipping")
-            reason = "known_stimulus_pulse" if triage == "known_stimulus_pulse" else "flat_top_clipping"
+            fully_exempt = _is_fully_exempt(s_sec, e_sec)
+            triage = "known_stimulus_pulse" if fully_exempt else "rail_or_clipping"
+            reason = "known_stimulus_pulse" if fully_exempt else "flat_top_clipping"
             candidate_rows.append(
                 dict(
                     recording_id=recording_id,
@@ -516,7 +579,17 @@ def scan_artifacts(
             return_in_uV=False,
         )
         if rms_reference is not None:
-            rms = np.std(raw, axis=0, dtype=np.float32)
+            if use_hpf_rms and hpf_sos is not None and len(raw) >= 64:
+                from scipy.signal import sosfiltfilt
+
+                raw_hpf_in = raw.astype(np.float32, copy=False)
+                centered_hpf = raw_hpf_in - np.median(raw_hpf_in, axis=0)
+                padlen = min(len(centered_hpf) - 1, 3 * (2 * len(hpf_sos) + 1))
+                hp = sosfiltfilt(hpf_sos, centered_hpf, axis=0, padlen=padlen).astype(np.float32, copy=False)
+                hp_med = np.median(hp, axis=0, keepdims=True)
+                rms = np.sqrt(np.mean(np.square(hp - hp_med), axis=0, dtype=np.float64)).astype(np.float32)
+            else:
+                rms = np.std(raw, axis=0, dtype=np.float32)
             ratios = np.divide(rms, rms_reference, out=np.full(len(all_ids), np.nan),
                                where=rms_reference > 0)
             for ch in np.flatnonzero((ratios >= review_ratio) | (ratios <= 1 / review_ratio)):
@@ -588,6 +661,20 @@ def scan_artifacts(
             hf_active = fast_dv >= (4.5 * np.sqrt(2.0) * noise[None, :])
         else:
             hf_active = np.zeros_like(traces_f, dtype=bool)
+        chunk_exempt_mask: np.ndarray | None = None
+        if exempt_spans:
+            chunk_exempt_mask = np.zeros(len(traces), dtype=bool)
+            chunk_t0 = chunk_start / fs
+            chunk_t1 = chunk_stop / fs
+            for ex_s, ex_e in exempt_spans:
+                if ex_e <= chunk_t0:
+                    continue
+                if ex_s >= chunk_t1:
+                    break
+                i0 = max(0, int(np.floor(ex_s * fs)) - chunk_start)
+                i1 = min(len(traces), int(np.ceil(ex_e * fs)) - chunk_start)
+                if i1 > i0:
+                    chunk_exempt_mask[i0:i1] = True
         for local_start in range(0, len(traces), bin_frames):
             local_stop = min(len(traces), local_start + bin_frames)
             max_occupancy = float(np.max(occupancy[local_start:local_stop]))
@@ -604,7 +691,15 @@ def scan_artifacts(
                 absolute_start = (chunk_start + local_start) / fs
                 absolute_stop = (chunk_start + local_stop) / fs
                 hf_occ = float(np.mean(np.any(hf_active[local_start:local_stop], axis=0)))
-                if _overlaps_any_span(absolute_start, absolute_stop, exempt_spans):
+                overlaps_pulse = _overlaps_any_span(absolute_start, absolute_stop, exempt_spans)
+                has_non_exempt_sat = False
+                if overlaps_pulse and "saturation" in reasons and chunk_exempt_mask is not None:
+                    non_exempt = ~chunk_exempt_mask[local_start:local_stop]
+                    if np.any(non_exempt):
+                        has_non_exempt_sat = bool(
+                            np.any(saturation[local_start:local_stop][non_exempt] >= saturation_threshold)
+                        )
+                if overlaps_pulse and not has_non_exempt_sat:
                     triage = "known_stimulus_pulse"
                     reason_str = "known_stimulus_pulse"
                 elif "saturation" in reasons:
@@ -701,7 +796,7 @@ def scan_artifacts(
         "bad_fraction": masked_seconds / scan_stop_s if scan_stop_s else 0.0,
     }
     if bool(config.get("closed_loop_channel_demotion", False)):
-        _, merged, demotion_report = reconcile_channel_qc_with_artifacts(
+        effective_qc, merged, demotion_report = reconcile_channel_qc_with_artifacts(
             channel_qc=qc,
             candidates=candidates,
             scan_summary=summary,
@@ -709,6 +804,12 @@ def scan_artifacts(
             events=events,
             pulses=pulses,
         )
+        demotion_report = {
+            **demotion_report,
+            "effective_good_channel_ids": sorted(
+                effective_qc.loc[effective_qc["is_good"], "channel_id"].astype(str).tolist()
+            ),
+        }
         shared_time_mask = bad_for_recording(merged, recording_id)
         masked_seconds = float((shared_time_mask.stop_s - shared_time_mask.start_s).sum())
         shared_only = bad_for_recording(merged, recording_id, channel_ids=())
@@ -722,6 +823,7 @@ def scan_artifacts(
                 "n_bad_intervals": len(merged),
                 "bad_duration_s": masked_seconds,
                 "bad_fraction": masked_seconds / scan_stop_s if scan_stop_s else 0.0,
+                "n_effective_good_channels": int(effective_qc["is_good"].sum()),
                 "closed_loop_demotion": demotion_report,
             }
         )

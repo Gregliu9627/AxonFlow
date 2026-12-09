@@ -2,26 +2,46 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
 
-def fast_file_hash(path: str | Path, block_size: int = 1024 * 1024) -> str:
-    """Fingerprint size plus first/last blocks; this is not a full-file checksum."""
+_CACHE_OR_RAW_SUFFIXES = {".dat", ".raw", ".h5", ".hdf5", ".nwb", ".bin"}
+
+
+def fast_file_hash(
+    path: str | Path,
+    block_size: int = 1024 * 1024,
+    *,
+    n_blocks: int = 16,
+) -> str:
+    """Fingerprint file size plus up to `n_blocks` evenly strided 1 MiB blocks."""
     path = Path(path)
     size = path.stat().st_size
     digest = hashlib.blake2b(digest_size=32)
     digest.update(str(size).encode())
     with path.open("rb") as handle:
-        digest.update(handle.read(block_size))
-        if size > block_size:
-            handle.seek(max(0, size - block_size))
+        if size <= block_size:
             digest.update(handle.read(block_size))
+        else:
+            max_offset = max(0, size - block_size)
+            n_samples = max(2, int(n_blocks))
+            offsets = sorted(
+                {
+                    int(round(i * max_offset / (n_samples - 1)))
+                    for i in range(n_samples)
+                }
+            )
+            for off in offsets:
+                handle.seek(off)
+                digest.update(handle.read(block_size))
     return digest.hexdigest()
 
 
@@ -44,7 +64,7 @@ def package_versions(names: list[str]) -> dict[str, str | None]:
 
 
 # Tables up to this size are bound by a full content hash; larger inputs (raw
-# H5, prepared binaries) by the size + first/last-block fingerprint.
+# H5, prepared binaries) by size + 16 evenly strided 1 MiB blocks across the file.
 FULL_HASH_MAX_BYTES = 64 * 1024 * 1024
 _DIRECTORY_HASH_MAX_FILES = 5000
 
@@ -80,6 +100,17 @@ def pipeline_git_commit() -> str | None:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
+        if commit:
+            dirty = (
+                subprocess.call(
+                    ["git", "-C", top, "diff-index", "--quiet", "HEAD", "--"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                != 0
+            )
+            if dirty:
+                commit = f"{commit}-dirty"
     except (OSError, subprocess.CalledProcessError):
         return None
     return commit or None
@@ -146,6 +177,11 @@ STAGE_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
     ),
     "sua-cluster-downstream": ("cluster_downstream", "project"),
     "phenotype-signatures": ("phenotype_signatures", "group", "project"),
+    "score-phenotype-signature": ("phenotype_signatures", "group", "project"),
+    "group-summary": ("group", "project"),
+    "inventory": ("events", "project"),
+    "validate": ("events", "project"),
+    "split-maxone-slices": ("spatial_split", "events", "project"),
 }
 
 
@@ -157,6 +193,13 @@ def config_fingerprint(command: str, pipeline_config: dict[str, Any]) -> dict[st
     """
     sections = STAGE_CONFIG_SECTIONS.get(command)
     if sections is None:
+        if command.startswith(("recipe:", "playbook:")):
+            canonical = json.dumps(
+                pipeline_config or {}, sort_keys=True, ensure_ascii=False, default=str
+            )
+            return {
+                "pipeline_config": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            }
         return None
     result: dict[str, str] = {}
     for section in sections:
@@ -229,7 +272,11 @@ def read_run_manifest(path: str | Path) -> dict[str, Any] | None:
     path = Path(path)
     if not path.exists():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def stale_manifest_inputs(manifest_path: str | Path) -> list[dict[str, str]]:
@@ -268,7 +315,24 @@ def stale_manifest_inputs(manifest_path: str | Path) -> list[dict[str, str]]:
         if not isinstance(expected, dict):
             continue
         current = input_fingerprint(input_path)
-        if current.get("kind") == "missing" and manifest.get("command") not in {"sua-detailed", "summary-figures"}:
+        if current.get("kind") == "missing":
+            # Only raw recording files, cleaned binary caches (e.g. recording.dat), and
+            # directories may legitimately be absent after a stage completes. Missing
+            # tables/configs/manifests (.csv, .parquet, .yaml, .json, .xlsx) are stale.
+            suffix = Path(input_path).suffix.lower()
+            is_exempt_missing = (
+                manifest.get("command") not in {"sua-detailed", "summary-figures"}
+                and (expected.get("kind") == "directory" or suffix in _CACHE_OR_RAW_SUFFIXES)
+            )
+            if is_exempt_missing:
+                continue
+            problems.append(
+                {
+                    "status": "changed",
+                    "path": str(input_path),
+                    "reason": "recorded input file is missing on disk",
+                }
+            )
             continue
         if current != expected:
             problems.append(
@@ -326,7 +390,16 @@ def write_run_manifest(
     """
     metadata_paths = {role: str(Path(path).resolve()) for role, path in (metadata_inputs or {}).items()
                       if path is not None}
-    resolved_inputs = [str(Path(item).resolve()) for item in inputs]
+    resolved_inputs: list[str] = []
+    for item in inputs:
+        raw_text = str(item)
+        if ";" in raw_text:
+            for tok in raw_text.split(";"):
+                tok = tok.strip()
+                if tok:
+                    resolved_inputs.append(str(Path(tok).expanduser().resolve()))
+        else:
+            resolved_inputs.append(str(Path(item).resolve()))
     resolved_inputs.extend(path for path in metadata_paths.values() if path not in resolved_inputs)
     payload = {
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -367,4 +440,21 @@ def write_run_manifest(
         payload.update(report_fields)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(output_path.parent),
+        prefix=".tmp_manifest_",
+        suffix=".json",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_name, output_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

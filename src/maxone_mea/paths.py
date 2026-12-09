@@ -369,7 +369,14 @@ _STALE_TOP_LEVEL = (
     "phenotype_signatures",
     "figures",
 )
-_CURRENT_TOP_LEVEL = {"metadata", "validation", RECORDINGS_DIRNAME, GROUP_DIRNAME}
+_CURRENT_TOP_LEVEL = {
+    "metadata",
+    "validation",
+    RECORDINGS_DIRNAME,
+    GROUP_DIRNAME,
+    "recipes",
+    "custom_analysis",
+}
 _STALE_RECORDING_CHILDREN = (
     "qc",
     "artifacts",

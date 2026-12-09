@@ -733,6 +733,15 @@ def cluster_hierarchical_taxonomy(
         # taxon.
         built = build_activity_feature_matrix(stratum_units, config)
         n_eligible = int(len(built.kept))
+        n_eligible_subjects = (
+            int(built.kept[subject_column].dropna().astype(str).nunique())
+            if (
+                subject_column is not None
+                and subject_column in built.kept.columns
+                and not built.kept.empty
+            )
+            else 0
+        )
         manifest = built.feature_manifest.copy()
         manifest.insert(0, "hier_waveform_stratum", stratum_label)
         manifest.insert(1, "hier_waveform_stratum_code", code)
@@ -744,7 +753,7 @@ def cluster_hierarchical_taxonomy(
         manifest["waveform_used_as_level1_stratum_only"] = True
         manifest_parts.append(manifest)
 
-        if n_units < min_stratum_units:
+        if n_units < min_stratum_units or n_eligible < min_stratum_units:
             gate_reason = "stratum_not_subdivided_insufficient_units"
         elif subject_column is None:
             # Independence cannot be verified at all: there is no fully
@@ -752,7 +761,7 @@ def cluster_hierarchical_taxonomy(
             # honest outcome, and it gets its own reason rather than being
             # reported as "too few subjects" (which would imply we counted).
             gate_reason = "stratum_not_subdivided_no_independent_subject_column"
-        elif n_subjects < min_stratum_subjects:
+        elif n_subjects < min_stratum_subjects or n_eligible_subjects < min_stratum_subjects:
             gate_reason = "stratum_not_subdivided_insufficient_subjects"
         else:
             gate_reason = ""
@@ -787,6 +796,7 @@ def cluster_hierarchical_taxonomy(
                     **common,
                     "stratum_subdivided": False,
                     "n_units_fit_eligible": n_eligible,
+                    "n_subjects_fit_eligible": n_eligible_subjects,
                     "level2_outcome": "stratum_not_subdivided",
                     "level2_selection_reason": gate_reason,
                     "level2_selected_model_id": "not_fitted",
@@ -806,6 +816,7 @@ def cluster_hierarchical_taxonomy(
                     **common,
                     "stratum_subdivided": False,
                     "n_units_fit_eligible": n_eligible,
+                    "n_subjects_fit_eligible": n_eligible_subjects,
                     "n_units_terminal_members": n_units,
                     "hier_leaf_labels": code,
                     "hier_leaf_unit_counts": str(n_units),
@@ -886,6 +897,7 @@ def cluster_hierarchical_taxonomy(
                     **common,
                     "stratum_subdivided": False,
                     "n_units_fit_eligible": n_eligible,
+                    "n_subjects_fit_eligible": n_eligible_subjects,
                     "level2_outcome": (
                         "level2_not_estimable"
                         if not_estimable
@@ -917,6 +929,7 @@ def cluster_hierarchical_taxonomy(
                     **common,
                     "stratum_subdivided": False,
                     "n_units_fit_eligible": n_eligible,
+                    "n_subjects_fit_eligible": n_eligible_subjects,
                     "n_units_terminal_members": n_units,
                     "hier_leaf_labels": code,
                     "hier_leaf_unit_counts": str(n_units),

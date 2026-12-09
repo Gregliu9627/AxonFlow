@@ -77,6 +77,11 @@ def _gini(values: pd.Series) -> float:
     )
 
 
+def _observable_active_fraction(values: pd.Series) -> float:
+    arr = pd.to_numeric(values, errors="coerce").dropna().to_numpy(dtype=float)
+    return float(np.mean(arr > 0.0)) if arr.size > 0 else float("nan")
+
+
 def _distribution_summary(
     table: pd.DataFrame,
     *,
@@ -177,11 +182,12 @@ def _aggregate_unit_features(
         include_gini=["firing_rate_hz"],
     )
     grouped = table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)
+    active_col = "firing_rate_hz" if "firing_rate_hz" in table.columns else "n_spikes"
     aggregations: dict[str, tuple] = {
         "sua_n_units": ("unit_id", "nunique"),
         "sua_active_unit_fraction": (
-            "n_spikes",
-            lambda values: float(np.mean(np.asarray(values, dtype=float) > 0)),
+            active_col,
+            _observable_active_fraction,
         ),
     }
     has_valid_duration = "valid_duration_s" in table
@@ -319,14 +325,13 @@ def _aggregate_fixed_unit_classes(
         ).strip("_")
         selected = merged.loc[merged[label_column].astype(str) == label]
         grouped = selected.groupby(list(KEY_COLUMNS), observed=True)
+        active_col = "firing_rate_hz" if "firing_rate_hz" in selected.columns else "n_spikes"
         current = grouped.agg(
             class_units=("unit_id", "nunique"),
             class_firing_rate_median=("firing_rate_hz", "median"),
             class_active_fraction=(
-                "n_spikes",
-                lambda values: float(
-                    np.mean(np.asarray(values, dtype=float) > 0)
-                ),
+                active_col,
+                _observable_active_fraction,
             ),
         ).reset_index()
         current = current.rename(
@@ -445,11 +450,12 @@ def _aggregate_mua(
         include_gini=["firing_rate_hz"],
     )
     grouped = table.groupby(list(KEY_COLUMNS), observed=True, dropna=False)
+    mua_active_col = "firing_rate_hz" if "firing_rate_hz" in table.columns else "n_spikes"
     counts = grouped.agg(
         mua_n_channels=("channel_id", "nunique"),
         mua_active_channel_fraction=(
-            "n_spikes",
-            lambda values: float(np.mean(np.asarray(values, dtype=float) > 0)),
+            mua_active_col,
+            _observable_active_fraction,
         ),
     ).reset_index()
     output = output.merge(counts, on=list(KEY_COLUMNS), how="left", validate="one_to_one")
@@ -743,8 +749,16 @@ def build_phenotype_matrix(
     )
     if inference_unit_column == "auto":
         resolved = "subject_id" if multiple_units_per_subject else "experimental_unit_id"
-    elif inference_unit_column in {"subject_id", "experimental_unit_id"}:
-        resolved = inference_unit_column
+    elif inference_unit_column == "subject_id":
+        resolved = "subject_id"
+    elif inference_unit_column == "experimental_unit_id":
+        if multiple_units_per_subject:
+            raise ValueError(
+                "Pseudoreplication violation: multiple experimental_unit_id slices share a "
+                "subject_id; refusing slice-level inference. Use inference_unit_column='auto' "
+                "or 'subject_id'."
+            )
+        resolved = "experimental_unit_id"
     else:
         raise ValueError(
             "inference_unit_column must be 'auto', 'subject_id', or "
@@ -851,7 +865,9 @@ def _paired_wilcoxon(before: np.ndarray, after: np.ndarray) -> float:
     difference = after - before
     if np.allclose(difference, 0.0):
         return 1.0
-    return float(stats.wilcoxon(after, before).pvalue)
+    from .downstream.inference import _wilcoxon_two_sided_exact_ties
+
+    return _wilcoxon_two_sided_exact_ties(difference)
 
 
 def _pooled_sd(left: np.ndarray, right: np.ndarray) -> float:
@@ -1047,6 +1063,20 @@ def screen_reversible_features(
                 if len(disease_before) and len(healthy_baseline)
                 else np.nan
             )
+            floor_clamped_silencing_suspect = bool(
+                len(healthy_baseline)
+                and len(disease_before)
+                and len(disease_after)
+                and float(np.min(healthy_baseline)) >= 0.0
+                and float(np.min(disease_before)) >= 0.0
+                and float(np.mean(healthy_baseline)) > 1e-9
+                and float(np.mean(disease_before)) > float(np.mean(healthy_baseline))
+                and float(np.mean(disease_after)) <= 0.15 * float(np.mean(healthy_baseline))
+                and (
+                    len(healthy_after) == 0
+                    or float(np.mean(healthy_after)) <= 0.25 * float(np.mean(healthy_baseline))
+                )
+            )
             reversal_denominator_near_zero = bool(
                 np.isfinite(disease_effect)
                 and np.isclose(disease_effect, 0.0)
@@ -1193,6 +1223,10 @@ def screen_reversible_features(
                     "reversal_fraction_denominator_near_zero": (
                         reversal_denominator_near_zero
                     ),
+                    "floor_clamped_silencing_suspect": floor_clamped_silencing_suspect,
+                    "specificity_untestable_no_healthy_intervention": bool(
+                        len(paired_healthy) == 0
+                    ),
                     "bootstrap_reversal_probability": reversal_probability,
                     "bootstrap_reversal_excluded_replicates": bootstrap_excluded,
                     "bootstrap_reversal_fraction_ci_low": bootstrap_ci_low,
@@ -1250,6 +1284,7 @@ def screen_reversible_features(
         & result["healthy_effect_fraction_of_disease_effect"].le(
             maximum_healthy_fraction
         )
+        & ~result["floor_clamped_silencing_suspect"]
     )
     result["within_disease_drug_effect_significant"] = result[
         "drug_effect_in_disease_wilcoxon_p_bh"
@@ -1258,6 +1293,7 @@ def screen_reversible_features(
         result["minimum_n_met"]
         & (result["disease_effect_welch_p_bh"] <= fdr_alpha)
         & result["direction_reversed"]
+        & ~result["floor_clamped_silencing_suspect"]
         & (result["reversal_fraction"] >= min_reversal)
         & (result["bootstrap_reversal_probability"] >= min_probability)
         & (
@@ -1592,6 +1628,9 @@ def _score_with_artifact(
     scored["disease_probability"] = probability
     scored["disease_axis_projection"] = projection
     scored["off_axis_distance"] = off_axis
+    scored["axis_overshoot_past_healthy"] = np.where(
+        np.isfinite(projection), np.maximum(0.0, -projection), np.nan
+    )
     healthy_score = float(artifact["healthy_baseline_probability_median"])
     disease_score = float(artifact["disease_baseline_probability_median"])
     denominator = disease_score - healthy_score
@@ -1618,6 +1657,7 @@ def summarize_intervention_scores(
     artifact: Mapping[str, Any],
     *,
     off_axis_weight: float = 0.25,
+    external_application: bool = False,
 ) -> pd.DataFrame:
     disease_group = str(plan["disease_group"])
     healthy_group = str(plan["healthy_group"])
@@ -1626,7 +1666,34 @@ def summarize_intervention_scores(
         (scored["group"].astype(str) == healthy_group)
         & (scored["analysis_label"].astype(str) == baseline_label)
     ]
-    healthy_q95 = float(healthy_baseline["off_axis_distance"].quantile(0.95))
+    frozen_q95 = artifact.get("healthy_baseline_off_axis_q95")
+    frozen_overshoot_q95 = artifact.get("healthy_baseline_overshoot_q95")
+    use_frozen_ref = bool(
+        (external_application or len(healthy_baseline) == 0)
+        and frozen_q95 is not None
+        and np.isfinite(float(frozen_q95))
+    )
+    if use_frozen_ref:
+        healthy_q95 = float(frozen_q95)
+        healthy_overshoot_q95 = (
+            float(frozen_overshoot_q95)
+            if (frozen_overshoot_q95 is not None and np.isfinite(float(frozen_overshoot_q95)))
+            else 0.0
+        )
+        off_axis_ref_label = "frozen_training_model"
+    else:
+        healthy_q95 = (
+            float(healthy_baseline["off_axis_distance"].quantile(0.95))
+            if len(healthy_baseline)
+            else np.nan
+        )
+        healthy_overshoot_q95 = (
+            float(healthy_baseline["axis_overshoot_past_healthy"].quantile(0.95))
+            if "axis_overshoot_past_healthy" in healthy_baseline.columns
+            and healthy_baseline["axis_overshoot_past_healthy"].notna().any()
+            else 0.0
+        )
+        off_axis_ref_label = "in_sample_final_refit"
     rows = []
     for intervention in _intervention_specs(plan):
         label = str(intervention["label"])
@@ -1646,16 +1713,34 @@ def summarize_intervention_scores(
         median_off_axis = (
             float(disease["off_axis_distance"].median()) if len(disease) else np.nan
         )
+        median_overshoot = (
+            float(disease["axis_overshoot_past_healthy"].median())
+            if len(disease)
+            and "axis_overshoot_past_healthy" in disease.columns
+            and disease["axis_overshoot_past_healthy"].notna().any()
+            else 0.0
+        )
         off_axis_excess = (
             max(0.0, median_off_axis - healthy_q95)
             / (healthy_q95 + np.finfo(float).eps)
             if np.isfinite(median_off_axis) and np.isfinite(healthy_q95)
             else np.nan
         )
+        overshoot_excess = (
+            max(0.0, median_overshoot - healthy_overshoot_q95)
+            / max(healthy_overshoot_q95, 1.0)
+            if np.isfinite(median_overshoot) and np.isfinite(healthy_overshoot_q95)
+            else 0.0
+        )
+        bounded_rescue = (
+            (1.0 - abs(median_rescue - 1.0))
+            if np.isfinite(median_rescue) and median_rescue > 1.0
+            else (float(np.clip(median_rescue, -1.0, 1.0)) if np.isfinite(median_rescue) else np.nan)
+        )
         exploratory_rank = (
-            float(np.clip(median_rescue, -1.0, 1.0))
-            - off_axis_weight * off_axis_excess
-            if np.isfinite(median_rescue) and np.isfinite(off_axis_excess)
+            bounded_rescue
+            - off_axis_weight * (off_axis_excess + overshoot_excess)
+            if np.isfinite(bounded_rescue) and np.isfinite(off_axis_excess)
             else np.nan
         )
         rows.append(
@@ -1675,8 +1760,10 @@ def summarize_intervention_scores(
                 "median_phenotypic_rescue_score": median_rescue,
                 "median_off_axis_distance": median_off_axis,
                 "healthy_baseline_off_axis_q95": healthy_q95,
-                "healthy_baseline_off_axis_reference": "in_sample_final_refit",
+                "healthy_baseline_off_axis_reference": off_axis_ref_label,
                 "off_axis_excess": off_axis_excess,
+                "median_axis_overshoot_past_healthy": median_overshoot,
+                "overshoot_excess": overshoot_excess,
                 "exploratory_rescue_minus_off_axis_score": exploratory_rank,
                 "toxicity_or_viability_assessed": False,
                 "screening_status": (
@@ -1931,13 +2018,12 @@ def fit_disease_signature(
                     else np.nan
                 ),
                 "stable_nonzero_feature": bool(
-                    np.mean(nonzero)
+                    final_sign != 0
+                    and np.any(nonzero)
+                    and np.mean(nonzero)
                     >= float(config.get("minimum_outer_nonzero_fraction", 0.60))
-                    and (
-                        final_sign == 0
-                        or np.mean(np.sign(outer_values[nonzero]) == final_sign)
-                        >= float(config.get("minimum_sign_agreement", 0.80))
-                    )
+                    and np.mean(np.sign(outer_values[nonzero]) == final_sign)
+                    >= float(config.get("minimum_sign_agreement", 0.80))
                 ),
             }
         )
@@ -2024,6 +2110,24 @@ def fit_disease_signature(
         ]
     )
     scored, _ = _score_with_artifact(phenotype, artifact)
+    train_hb = scored.loc[
+        (scored["group"].astype(str) == str(healthy_group))
+        & (scored["analysis_label"].astype(str) == str(baseline_label))
+    ]
+    artifact["healthy_baseline_off_axis_q95"] = (
+        float(train_hb["off_axis_distance"].quantile(0.95))
+        if len(train_hb) and train_hb["off_axis_distance"].notna().any()
+        else float("nan")
+    )
+    artifact["healthy_baseline_overshoot_q95"] = (
+        float(train_hb["axis_overshoot_past_healthy"].quantile(0.95))
+        if (
+            len(train_hb)
+            and "axis_overshoot_past_healthy" in train_hb.columns
+            and train_hb["axis_overshoot_past_healthy"].notna().any()
+        )
+        else 0.0
+    )
     intervention_scores = summarize_intervention_scores(
         scored,
         plan,
@@ -2057,6 +2161,7 @@ def score_external_signature(
             intervention_plan,
             model_artifact,
             off_axis_weight=off_axis_weight,
+            external_application=True,
         )
         summary["model_training_scope"] = "frozen_external_application"
     scored["model_application_scope"] = "frozen_external_application"

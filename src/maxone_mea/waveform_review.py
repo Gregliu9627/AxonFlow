@@ -385,7 +385,7 @@ def snippet_summary(
         raise ValueError("spike_waveforms must be a non-empty (n_spikes, n_samples) array")
     finite = np.isfinite(waveforms).all(axis=1)
     waveforms = waveforms[finite]
-    if not len(waveforms):
+    if len(waveforms) == 0:
         raise ValueError("no finite spike waveforms remain")
     return {
         "n_waveforms": int(len(waveforms)),
@@ -446,7 +446,12 @@ def load_unit_snippets(
             sparse_channel_index = sparse_ids.index(main_channel_id)
         selected = unit_waveforms[:, :, sparse_channel_index]
         if len(selected) > max_spikes_per_unit:
-            selected = selected[:max_spikes_per_unit]
+            idx = np.linspace(0, len(selected) - 1, int(max_spikes_per_unit), dtype=int)
+            selected = selected[idx]
+        # Fall back to single-row main-channel template if 0 finite raw snippets exist
+        # (e.g. every spike landed near a recording boundary).
+        if selected.ndim != 2 or selected.shape[0] == 0 or not np.isfinite(selected).all(axis=1).any():
+            selected = template[:, main_index][None, :]
         snippets[str(unit_id)] = selected
     return snippets
 
@@ -461,6 +466,7 @@ def build_review_units(
     *,
     primary_tiers: Iterable[str] = PRIMARY_TIERS,
     all_units: bool = False,
+    duplicate_pairs: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Join the per-unit tables the reviewer needs to judge a waveform."""
     quality = quality_metrics.copy()
@@ -481,22 +487,72 @@ def build_review_units(
     if channel_qc is not None and not channel_qc.empty:
         qc = channel_qc.copy()
         qc["channel_id"] = qc["channel_id"].astype(str)
-        keep = [c for c in ("channel_id", "electrode_id", "is_good") if c in qc.columns]
         merged["main_channel_id"] = merged["main_channel_id"].astype(str)
-        merged = merged.merge(
-            qc[keep].rename(
-                columns={
-                    "channel_id": "main_channel_id",
-                    "electrode_id": "main_electrode_id",
-                    "is_good": "main_channel_is_good",
-                }
-            ),
-            on="main_channel_id",
-            how="left",
-        )
+        if "recording_id" in qc.columns:
+            qc["recording_id"] = qc["recording_id"].astype(str)
+            keep = [c for c in ("recording_id", "channel_id", "electrode_id", "is_good") if c in qc.columns]
+            qc_sub = qc[keep].drop_duplicates(["recording_id", "channel_id"])
+            merged = merged.merge(
+                qc_sub.rename(
+                    columns={
+                        "channel_id": "main_channel_id",
+                        "electrode_id": "main_electrode_id",
+                        "is_good": "main_channel_is_good",
+                    }
+                ),
+                on=["recording_id", "main_channel_id"],
+                how="left",
+            )
+        else:
+            keep = [c for c in ("channel_id", "electrode_id", "is_good") if c in qc.columns]
+            qc_sub = qc[keep].drop_duplicates(["channel_id"])
+            merged = merged.merge(
+                qc_sub.rename(
+                    columns={
+                        "channel_id": "main_channel_id",
+                        "electrode_id": "main_electrode_id",
+                        "is_good": "main_channel_is_good",
+                    }
+                ),
+                on="main_channel_id",
+                how="left",
+            )
     merged["unit_key"] = [
         unit_key(recording_id, unit)
         for recording_id, unit in zip(merged["recording_id"], merged["unit_id"])
+    ]
+    partners_map_scoped: dict[tuple[str, str], list[str]] = {}
+    partners_map_flat: dict[str, list[str]] = {}
+    if (
+        duplicate_pairs is not None
+        and not duplicate_pairs.empty
+        and {"unit_id_a", "unit_id_b"}.issubset(duplicate_pairs.columns)
+    ):
+        dup_rows = duplicate_pairs
+        if "duplicate_candidate" in dup_rows.columns:
+            dup_rows = dup_rows.loc[dup_rows["duplicate_candidate"].fillna(False).astype(bool)]
+        has_dup_rec = "recording_id" in dup_rows.columns
+        for row in dup_rows.itertuples(index=False):
+            ua = str(row.unit_id_a)
+            ub = str(row.unit_id_b)
+            if has_dup_rec:
+                rid = str(row.recording_id)
+                partners_map_scoped.setdefault((rid, ua), []).append(ub)
+                partners_map_scoped.setdefault((rid, ub), []).append(ua)
+            else:
+                partners_map_flat.setdefault(ua, []).append(ub)
+                partners_map_flat.setdefault(ub, []).append(ua)
+    merged["duplicate_partner_unit_ids"] = [
+        ",".join(
+            sorted(
+                set(
+                    partners_map_scoped.get((str(rid), str(uid)), ())
+                    if partners_map_scoped
+                    else partners_map_flat.get(str(uid), ())
+                )
+            )
+        )
+        for rid, uid in zip(merged["recording_id"], merged["unit_id"])
     ]
     return merged.reset_index(drop=True)
 
@@ -553,6 +609,7 @@ REVIEW_INDEX_COLUMNS = [
     "presence_ratio",
     "isi_violations_ratio",
     "duplicate_candidate_exclude",
+    "duplicate_partner_unit_ids",
     "waveform_valid",
     "n_review_waveforms",
     "manual_decision",
@@ -583,6 +640,17 @@ def build_units_payload(
         summary = snippets[key]
         times = np.asarray(time_ms[key], dtype=float)
         mean = np.asarray(summary["mean"], dtype=float)
+        def _first_finite(*attr_names: str):
+            for attr in attr_names:
+                val = getattr(row, attr, None)
+                if val is not None and not pd.isna(val):
+                    try:
+                        if np.isfinite(float(val)):
+                            return val
+                    except (TypeError, ValueError):
+                        pass
+            return None
+
         payload.append(
             {
                 "no": int(row.no),
@@ -593,11 +661,12 @@ def build_units_payload(
                 "electrode": None if pd.isna(getattr(row, "main_electrode_id", None)) else str(row.main_electrode_id),
                 "tier": str(row.quality_tier),
                 "dup": bool(getattr(row, "duplicate_candidate_exclude", False) or False),
+                "dup_partners": str(getattr(row, "duplicate_partner_unit_ids", "") or ""),
                 "wfok": bool(getattr(row, "waveform_valid", True)),
-                "snr": _round_or_none(getattr(row, "snr", None), 2),
-                "rate": _round_or_none(getattr(row, "firing_rate", None), 3),
-                "pres": _round_or_none(getattr(row, "presence_ratio", None), 3),
-                "isi": _round_or_none(getattr(row, "isi_violations_ratio", None), 4),
+                "snr": _round_or_none(_first_finite("snr_valid_noise", "snr"), 2),
+                "rate": _round_or_none(_first_finite("firing_rate_valid_time", "firing_rate"), 3),
+                "pres": _round_or_none(_first_finite("presence_ratio_reference_span", "presence_ratio_valid_time", "presence_ratio"), 3),
+                "isi": _round_or_none(_first_finite("isi_violations_ratio_valid_time", "isi_violations_ratio"), 4),
                 "n": int(getattr(row, "num_spikes", 0) or 0),
                 "nw": int(summary["n_waveforms"]),
                 "ttp": _round_or_none(getattr(row, "trough_to_peak_ms_upsampled", None), 3),
@@ -873,12 +942,21 @@ def render_review_html(
         # Namespacing the browser storage by content means a re-sorted or
         # re-exported page never silently preloads marks made on other units.
         storage_key = f"maxone_mea_waveform_review_{fingerprint}"
+    import html as _html
+
+    def _safe_script_json(obj: Any) -> str:
+        return (
+            json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+            .replace("</", "<\\/")
+            .replace("<!--", "<\\!--")
+        )
+
     return (
-        _HTML_TEMPLATE.replace("__TITLE__", title)
-        .replace("__STORAGE_KEY__", json.dumps(storage_key))
-        .replace("__FINGERPRINT__", json.dumps(fingerprint))
+        _HTML_TEMPLATE.replace("__TITLE__", _html.escape(str(title)))
+        .replace("__STORAGE_KEY__", _safe_script_json(storage_key))
+        .replace("__FINGERPRINT__", _safe_script_json(fingerprint))
         .replace("__N__", str(len(payload)))
-        .replace("__UNITS_JSON__", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        .replace("__UNITS_JSON__", _safe_script_json(payload))
     )
 
 
@@ -1032,7 +1110,7 @@ function cardHtml(unit) {
       '<span>ch' + esc(unit.ch) + '</span>' +
       (unit.electrode == null ? '' : '<span>electrode ' + esc(unit.electrode) + '</span>') +
       '<span class="pill ' + tierClass(unit.tier) + '">' + esc(unit.tier) + '</span>' +
-      (unit.dup ? '<span class="pill p-dup">duplicate</span>' : '') +
+      (unit.dup ? '<span class="pill p-dup"' + (unit.dup_partners ? ' title="duplicate of u' + esc(unit.dup_partners.replace(/,/g, ", u")) + '"' : '') + '>duplicate' + (unit.dup_partners ? ' (u' + esc(unit.dup_partners) + ')' : '') + '</span>' : '') +
       (unit.wfok ? '' : '<span class="pill p-wf">metric invalid</span>') +
       '<span class="mark"></span></div>' +
     '<div class="metrics">SNR ' + num(unit.snr, 2) + ' · ' + num(unit.rate, 2) + ' Hz · presence ' +
@@ -1098,9 +1176,13 @@ document.getElementById("copy").addEventListener("click", () => {
   out.setAttribute("readonly", "readonly");
 });
 document.getElementById("csv").addEventListener("click", () => {
+  const csvCell = v => {
+    const s = String(v == null ? "" : v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
   const header = "unit_key,no,recording_id,unit_id,manual_decision,review_fingerprint\n";
   const body = UNITS.map(u => [u.key, u.no, u.rec, u.uid,
-    marked.has(u.key) ? "delete" : "pass", FINGERPRINT].join(",")).join("\n");
+    marked.has(u.key) ? "delete" : "pass", FINGERPRINT].map(csvCell).join(",")).join("\n");
   const blob = new Blob(["﻿" + header + body + "\n"], { type: "text/csv;charset=utf-8" });
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");

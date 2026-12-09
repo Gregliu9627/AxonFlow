@@ -139,20 +139,21 @@ class BaselineAnchor:
         min_valid_s_per_half: float = 10.0,
     ) -> dict[str, Any]:
         """Split pre-drug baseline into two halves to catch pre-existing slice crash/ramp."""
-        b_start, b_stop = self.bounds_for(clock.recording_id)
+        raw_start, raw_stop = self.bounds_for(clock.recording_id)
+        b_start = max(0.0, min(float(clock.total_duration_s), raw_start))
+        b_stop = max(b_start, min(float(clock.total_duration_s), raw_stop))
         mid = 0.5 * (b_start + b_stop)
-        halves = pd.DataFrame(
-            [
-                {"recording_id": clock.recording_id, "event_id": "baseline_half1", "start_s": b_start, "stop_s": mid},
-                {"recording_id": clock.recording_id, "event_id": "baseline_half2", "start_s": mid, "stop_s": b_stop},
-            ]
-        )
-        measured = clock.measure_spike_trains(entity_spikes, halves)
-        h1 = measured.loc[measured["event_id"] == "baseline_half1"].set_index("unit_id")
-        h2 = measured.loc[measured["event_id"] == "baseline_half2"].set_index("unit_id")
-
-        dur1 = float(h1["valid_duration_s"].iloc[0]) if not h1.empty else 0.0
-        dur2 = float(h2["valid_duration_s"].iloc[0]) if not h2.empty else 0.0
+        dur1 = float(clock.valid_duration(b_start, mid))
+        dur2 = float(clock.valid_duration(mid, b_stop))
+        if len(entity_spikes) == 0:
+            return {
+                "recording_id": clock.recording_id,
+                "stationarity_status": "NO_CURATED_ENTITIES",
+                "half1_valid_s": dur1,
+                "half2_valid_s": dur2,
+                "population_mean_log2fc_half2_vs_half1": float("nan"),
+                "median_unit_log2fc_half2_vs_half1": float("nan"),
+            }
         if dur1 < min_valid_s_per_half or dur2 < min_valid_s_per_half:
             return {
                 "recording_id": clock.recording_id,
@@ -162,6 +163,16 @@ class BaselineAnchor:
                 "population_mean_log2fc_half2_vs_half1": float("nan"),
                 "median_unit_log2fc_half2_vs_half1": float("nan"),
             }
+
+        halves = pd.DataFrame(
+            [
+                {"recording_id": clock.recording_id, "event_id": "baseline_half1", "start_s": b_start, "stop_s": mid},
+                {"recording_id": clock.recording_id, "event_id": "baseline_half2", "start_s": mid, "stop_s": b_stop},
+            ]
+        )
+        measured = clock.measure_spike_trains(entity_spikes, halves)
+        h1 = measured.loc[measured["event_id"] == "baseline_half1"].set_index("unit_id")
+        h2 = measured.loc[measured["event_id"] == "baseline_half2"].set_index("unit_id")
 
         r1 = h1["firing_rate_hz"].to_numpy(float)
         r2 = h2.loc[h1.index, "firing_rate_hz"].to_numpy(float)
@@ -187,6 +198,51 @@ class BaselineAnchor:
             "median_unit_log2fc_half2_vs_half1": med_fc,
         }
 
+    def _resolve_baseline_mask(self, work: pd.DataFrame, window_id_column: str) -> pd.Series:
+        """Identify verified baseline rows by event_id, parent_event_id, or contained time bounds."""
+        base_keys = set(
+            zip(
+                self.baseline_events["recording_id"].astype(str),
+                self.baseline_events["event_id"].astype(str),
+            )
+        )
+        is_base = pd.Series(
+            [
+                (str(r), str(e)) in base_keys
+                for r, e in zip(work["recording_id"], work[window_id_column])
+            ],
+            index=work.index,
+            dtype=bool,
+        )
+        if "parent_event_id" in work.columns:
+            parent_match = pd.Series(
+                [
+                    (str(r), str(pe)) in base_keys
+                    for r, pe in zip(work["recording_id"], work["parent_event_id"])
+                ],
+                index=work.index,
+                dtype=bool,
+            )
+            is_base = is_base | parent_match
+        if {"start_s", "stop_s"} <= set(work.columns):
+            known_recs = set(self.baseline_events["recording_id"].astype(str))
+            start_num = pd.to_numeric(work["start_s"], errors="coerce")
+            stop_num = pd.to_numeric(work["stop_s"], errors="coerce")
+            for rec_id, grp in work.groupby(work["recording_id"].astype(str), sort=False):
+                if is_base.loc[grp.index].any() or rec_id not in known_recs:
+                    continue
+                b0, b1 = self.bounds_for(rec_id)
+                in_bounds = (start_num.loc[grp.index] >= b0 - 1e-6) & (stop_num.loc[grp.index] <= b1 + 1e-6)
+                matched_idx = grp.index[in_bounds]
+                for r_idx in matched_idx:
+                    row_dict = work.loc[r_idx].to_dict()
+                    try:
+                        _assert_not_contaminated_baseline_row(row_dict)
+                    except ValueError:
+                        continue
+                    is_base.loc[r_idx] = True
+        return is_base
+
     def normalize_features(
         self,
         feature_table: pd.DataFrame,
@@ -204,19 +260,7 @@ class BaselineAnchor:
             if req not in work.columns:
                 raise ValueError(f"feature_table missing required column {req!r}")
 
-        base_keys = set(
-            zip(
-                self.baseline_events["recording_id"].astype(str),
-                self.baseline_events["event_id"].astype(str),
-            )
-        )
-        is_base = pd.Series(
-            [
-                (str(r), str(e)) in base_keys
-                for r, e in zip(work["recording_id"], work[window_id_column])
-            ],
-            index=work.index,
-        )
+        is_base = self._resolve_baseline_mask(work, window_id_column)
         if not is_base.any():
             raise ValueError(
                 "feature_table contains none of the verified baseline event_ids from BaselineAnchor; "
@@ -258,13 +302,20 @@ class BaselineAnchor:
                 work[f"{col}_log2fc_vs_baseline"] = np.log2(
                     (vals + float(rate_floor)) / (ref_vals + float(rate_floor))
                 )
-            max_by_entity = (
-                work.assign(_v=vals)
-                .groupby(["recording_id", entity_column], observed=True)["_v"]
-                .transform("max")
+            # Fit scaling denominator strictly on verified baseline rows (zero post-drug leakage)
+            base_max_col = f"__base_max_{col}"
+            base_max_map = (
+                base_sub.groupby(["recording_id", entity_column], observed=True)["_val"]
+                .max()
+                .rename(base_max_col)
             )
-            denom = np.maximum(max_by_entity, float(rate_floor))
-            work[f"{col}_within_entity_scaled"] = np.where(denom > 0, vals / denom, np.nan)
+            work = work.merge(base_max_map, on=["recording_id", entity_column], how="left")
+            base_max_vals = pd.to_numeric(work[base_max_col], errors="coerce")
+            denom = np.maximum(base_max_vals.fillna(0.0), float(rate_floor))
+            work[f"{col}_within_entity_scaled"] = np.where(
+                base_max_vals.notna() & (denom > 0), vals / denom, np.nan
+            )
+            work = work.drop(columns=[base_max_col])
         return work
 
 
@@ -277,6 +328,7 @@ def detrend_rundown(
     method: str = "baseline_washout_linear",
     washout_event_ids: Sequence[str] | None = None,
     vehicle_reference_table: pd.DataFrame | None = None,
+    recordings_metadata: pd.DataFrame | None = None,
     stage_column: str | None = None,
     time_key_column: str | None = None,
     time_tolerance_s: float = 1e-3,
@@ -301,12 +353,6 @@ def detrend_rundown(
             raise ValueError("window_table requires 'center_s' or ('start_s', 'stop_s') for temporal detrending")
 
     win_col = "event_id" if "event_id" in work.columns else "window_id"
-    base_keys = set(
-        zip(
-            anchor.baseline_events["recording_id"].astype(str),
-            anchor.baseline_events["event_id"].astype(str),
-        )
-    )
 
     if method in {"baseline_washout_linear", "baseline_washout_loglinear"}:
         if washout_event_ids is not None:
@@ -321,11 +367,13 @@ def detrend_rundown(
                 f"detrend_rundown(method={method!r}) requires washout/recovery windows in window_table"
             )
 
-        is_base = pd.Series(
-            [(str(r), str(e)) in base_keys for r, e in zip(work["recording_id"], work[win_col])],
-            index=work.index,
-        )
-        expected = np.full(len(work), np.nan, dtype=float)
+        is_base = anchor._resolve_baseline_mask(work, win_col)
+        if not is_base.any():
+            raise ValueError(
+                f"detrend_rundown(method={method!r}) found no verified baseline windows matching "
+                "BaselineAnchor (checked event_id, parent_event_id, and [start_s, stop_s] bounds)."
+            )
+        expected_s = pd.Series(np.nan, index=work.index, dtype=float)
         group_cols = [c for c in entity_columns if c in work.columns]
         for _, grp in work.groupby(group_cols, sort=False, observed=True):
             b_sub = grp.loc[is_base.loc[grp.index]]
@@ -335,10 +383,22 @@ def detrend_rundown(
                 w_sub = w_sub.iloc[len(w_sub) // 2 :]
             if b_sub.empty or w_sub.empty:
                 continue
-            t0 = float(b_sub["center_s"].mean())
-            y0 = float(pd.to_numeric(b_sub[value_column], errors="coerce").mean())
-            t1 = float(w_sub["center_s"].mean())
-            y1 = float(pd.to_numeric(w_sub[value_column], errors="coerce").mean())
+            def _dur_weighted_mean(sub_df: pd.DataFrame, col_name: str) -> float:
+                v = pd.to_numeric(sub_df[col_name], errors="coerce").to_numpy(float)
+                if "valid_duration_s" in sub_df.columns:
+                    w = pd.to_numeric(sub_df["valid_duration_s"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(float)
+                else:
+                    w = np.ones(len(v), dtype=float)
+                ok = np.isfinite(v) & (w > 0)
+                if not np.any(ok):
+                    ok_v = np.isfinite(v)
+                    return float(np.mean(v[ok_v])) if np.any(ok_v) else float("nan")
+                return float(np.average(v[ok], weights=w[ok]))
+
+            t0 = _dur_weighted_mean(b_sub, "center_s")
+            y0 = _dur_weighted_mean(b_sub, value_column)
+            t1 = _dur_weighted_mean(w_sub, "center_s")
+            y1 = _dur_weighted_mean(w_sub, value_column)
             t_vec = grp["center_s"].to_numpy(float)
             if not (np.isfinite(y0) and np.isfinite(y1)) or t1 <= t0:
                 continue
@@ -346,18 +406,24 @@ def detrend_rundown(
                 slope = (y1 - y0) / (t1 - t0)
                 y_hat = np.maximum(0.0, y0 + slope * (t_vec - t0))
             else:
-                ly0 = np.log(max(y0, 0.0) + float(rate_floor))
-                ly1 = np.log(max(y1, 0.0) + float(rate_floor))
+                if y0 < 0 or y1 < 0:
+                    continue
+                ly0 = np.log(y0 + float(rate_floor))
+                ly1 = np.log(y1 + float(rate_floor))
                 l_slope = (ly1 - ly0) / (t1 - t0)
                 y_hat = np.maximum(0.0, np.exp(ly0 + l_slope * (t_vec - t0)) - float(rate_floor))
-            expected[grp.index.to_numpy()] = y_hat
+            expected_s.loc[grp.index] = y_hat
 
+        expected = expected_s.to_numpy(float)
         vals = pd.to_numeric(work[value_column], errors="coerce").to_numpy(float)
         work[f"{value_column}_expected_rundown"] = expected
         work[f"{value_column}_detrended_delta"] = vals - expected
-        work[f"{value_column}_detrended_log2fc"] = np.log2(
-            (np.maximum(0.0, vals) + float(rate_floor)) / (np.maximum(0.0, expected) + float(rate_floor))
+        nonneg = np.isfinite(vals) & np.isfinite(expected) & (vals >= 0.0) & (expected >= 0.0)
+        detrended_fc = np.full(len(work), np.nan, dtype=float)
+        detrended_fc[nonneg] = np.log2(
+            (vals[nonneg] + float(rate_floor)) / (expected[nonneg] + float(rate_floor))
         )
+        work[f"{value_column}_detrended_log2fc"] = detrended_fc
         work["rundown_detrend_method"] = method
         return work
 
@@ -424,13 +490,78 @@ def detrend_rundown(
             "declared_duration_s",
         } <= set(vehicle_reference_table.columns)
 
+        # Collapse entity-level Vehicle rows to recording-level medians (and subject-level means when
+        # subject metadata is available) so a slice with 200 units cannot outweigh a slice with 10 units.
+        veh_agg_source = veh_finite
+        if not veh_finite.empty and "recording_id" in veh_finite.columns:
+            rec_agg: dict[str, tuple[str, str]] = {fc_col: (fc_col, "median")}
+            if has_rel_bounds:
+                veh_finite["epoch_rel_start_s"] = pd.to_numeric(veh_finite["epoch_rel_start_s"], errors="coerce")
+                veh_finite["epoch_rel_stop_s"] = pd.to_numeric(veh_finite["epoch_rel_stop_s"], errors="coerce")
+                rec_agg["epoch_rel_start_s"] = ("epoch_rel_start_s", "median")
+                rec_agg["epoch_rel_stop_s"] = ("epoch_rel_stop_s", "median")
+            elif has_offset_dur:
+                veh_finite["epoch_time_offset_s"] = pd.to_numeric(veh_finite["epoch_time_offset_s"], errors="coerce")
+                veh_finite["declared_duration_s"] = pd.to_numeric(veh_finite["declared_duration_s"], errors="coerce")
+                rec_agg["epoch_time_offset_s"] = ("epoch_time_offset_s", "median")
+                rec_agg["declared_duration_s"] = ("declared_duration_s", "median")
+            if "experimental_unit_id" in veh_finite.columns:
+                rec_agg["experimental_unit_id"] = ("experimental_unit_id", "first")
+            if "subject_id" in veh_finite.columns:
+                rec_agg["subject_id"] = ("subject_id", "first")
+            veh_rec = (
+                veh_finite.groupby(["recording_id", *match_keys], observed=True)
+                .agg(**rec_agg)
+                .reset_index()
+            )
+            if recordings_metadata is not None and not recordings_metadata.empty and "recording_id" in recordings_metadata.columns:
+                meta_cols = [c for c in ("experimental_unit_id", "subject_id") if c in recordings_metadata.columns and c not in veh_rec.columns]
+                if meta_cols:
+                    s_map = (
+                        recordings_metadata[["recording_id", *meta_cols]]
+                        .assign(recording_id=lambda d: d["recording_id"].astype(str))
+                        .drop_duplicates("recording_id")
+                    )
+                    veh_rec["recording_id"] = veh_rec["recording_id"].astype(str)
+                    veh_rec = veh_rec.merge(s_map, on="recording_id", how="left")
+            if "experimental_unit_id" in veh_rec.columns and veh_rec["experimental_unit_id"].notna().all():
+                eu_agg: dict[str, tuple[str, str]] = {fc_col: (fc_col, "mean")}
+                if has_rel_bounds:
+                    eu_agg["epoch_rel_start_s"] = ("epoch_rel_start_s", "median")
+                    eu_agg["epoch_rel_stop_s"] = ("epoch_rel_stop_s", "median")
+                elif has_offset_dur:
+                    eu_agg["epoch_time_offset_s"] = ("epoch_time_offset_s", "median")
+                    eu_agg["declared_duration_s"] = ("declared_duration_s", "median")
+                if "subject_id" in veh_rec.columns:
+                    eu_agg["subject_id"] = ("subject_id", "first")
+                veh_rec = (
+                    veh_rec.groupby(["experimental_unit_id", *match_keys], observed=True)
+                    .agg(**eu_agg)
+                    .reset_index()
+                )
+            if "subject_id" in veh_rec.columns and veh_rec["subject_id"].notna().all():
+                subj_agg: dict[str, tuple[str, str]] = {fc_col: (fc_col, "mean")}
+                if has_rel_bounds:
+                    subj_agg["epoch_rel_start_s"] = ("epoch_rel_start_s", "median")
+                    subj_agg["epoch_rel_stop_s"] = ("epoch_rel_stop_s", "median")
+                elif has_offset_dur:
+                    subj_agg["epoch_time_offset_s"] = ("epoch_time_offset_s", "median")
+                    subj_agg["declared_duration_s"] = ("declared_duration_s", "median")
+                veh_agg_source = (
+                    veh_rec.groupby(["subject_id", *match_keys], observed=True)
+                    .agg(**subj_agg)
+                    .reset_index()
+                )
+            else:
+                veh_agg_source = veh_rec
+
         agg_spec: dict[str, tuple[str, str]] = {
             "_vehicle_median_log2fc": (fc_col, "median"),
             "_vehicle_n_obs": (fc_col, "count"),
         }
         if has_rel_bounds:
-            veh_finite["epoch_rel_start_s"] = pd.to_numeric(veh_finite["epoch_rel_start_s"], errors="coerce")
-            veh_finite["epoch_rel_stop_s"] = pd.to_numeric(veh_finite["epoch_rel_stop_s"], errors="coerce")
+            veh_agg_source["epoch_rel_start_s"] = pd.to_numeric(veh_agg_source["epoch_rel_start_s"], errors="coerce")
+            veh_agg_source["epoch_rel_stop_s"] = pd.to_numeric(veh_agg_source["epoch_rel_stop_s"], errors="coerce")
             agg_spec["_veh_rel_start_min"] = ("epoch_rel_start_s", "min")
             agg_spec["_veh_rel_start_max"] = ("epoch_rel_start_s", "max")
             agg_spec["_veh_rel_stop_min"] = ("epoch_rel_stop_s", "min")
@@ -438,18 +569,22 @@ def detrend_rundown(
             agg_spec["_veh_rel_start_med"] = ("epoch_rel_start_s", "median")
             agg_spec["_veh_rel_stop_med"] = ("epoch_rel_stop_s", "median")
         elif has_offset_dur:
-            veh_finite["epoch_time_offset_s"] = pd.to_numeric(veh_finite["epoch_time_offset_s"], errors="coerce")
-            veh_finite["declared_duration_s"] = pd.to_numeric(veh_finite["declared_duration_s"], errors="coerce")
+            veh_agg_source["epoch_time_offset_s"] = pd.to_numeric(veh_agg_source["epoch_time_offset_s"], errors="coerce")
+            veh_agg_source["declared_duration_s"] = pd.to_numeric(veh_agg_source["declared_duration_s"], errors="coerce")
             agg_spec["_veh_offset_med"] = ("epoch_time_offset_s", "median")
             agg_spec["_veh_dur_med"] = ("declared_duration_s", "median")
 
-        if veh_finite.empty:
+        if veh_agg_source.empty:
             veh_stats = pd.DataFrame(columns=[*match_keys, *agg_spec.keys()])
         else:
-            veh_stats = veh_finite.groupby(match_keys, observed=True).agg(**agg_spec).reset_index()
+            veh_stats = veh_agg_source.groupby(match_keys, observed=True).agg(**agg_spec).reset_index()
 
         norm_work = norm_work.merge(veh_stats, on=match_keys, how="left")
-        src_vals = pd.to_numeric(norm_work[fc_col], errors="coerce")
+        src_vals = (
+            pd.to_numeric(norm_work[fc_col], errors="coerce")
+            if fc_col in norm_work.columns
+            else pd.Series(np.nan, index=norm_work.index, dtype=float)
+        )
         veh_med = pd.to_numeric(norm_work["_vehicle_median_log2fc"], errors="coerce")
         tol = float(time_tolerance_s)
 
@@ -513,8 +648,17 @@ def verify_terminal_viability(
     min_active_rate_hz: float = 1.0,
     min_recruited_fraction: float = 0.20,
     min_population_fold_over_pre: float = 1.5,
+    clock: ExposureClock | None = None,
+    entity_spikes: Mapping[str, np.ndarray] | None = None,
+    bin_s: float = 10.0,
 ) -> dict[str, Any]:
-    """Evaluate terminal High-K+ / depolarizing positive control to confirm slice survival & coupling."""
+    """Evaluate terminal High-K+ / depolarizing positive control to confirm slice survival & coupling.
+
+    When ``clock`` and ``entity_spikes`` are provided, each viability event is
+    tiled into ``bin_s`` windows (default 10 s) so ``max_by_ent`` measures the
+    transient High-K+ peak firing surge BEFORE physiological depolarization
+    block silences the remaining phase.
+    """
     ev = events.loc[events["recording_id"].astype(str) == str(recording_id)].sort_values("start_s")
     role_s = ev["role"].astype(str).str.lower() if "role" in ev.columns else pd.Series("", index=ev.index)
     phase_s = ev["phase"].astype(str).str.lower() if "phase" in ev.columns else ev["condition"].astype(str).str.lower()
@@ -530,16 +674,124 @@ def verify_terminal_viability(
         }
 
     viab_ids = set(viab_rows["event_id"].astype(str))
+    if entity_spikes is not None and len(entity_spikes) == 0:
+        return {
+            "recording_id": str(recording_id),
+            "viability_control_present": True,
+            "viability_status": "NO_CURATED_ENTITIES",
+            "viability_measurement_mode": "none",
+            "recruited_entity_fraction": float("nan"),
+            "viability_mean_peak_rate_hz": float("nan"),
+            "pre_viability_mean_rate_hz": float("nan"),
+            "fold_over_pre": float("nan"),
+        }
+    if feature_table.empty or "recording_id" not in feature_table.columns:
+        return {
+            "recording_id": str(recording_id),
+            "viability_control_present": True,
+            "viability_status": "NO_CURATED_ENTITIES",
+            "viability_measurement_mode": "none",
+            "recruited_entity_fraction": float("nan"),
+            "viability_mean_peak_rate_hz": float("nan"),
+            "pre_viability_mean_rate_hz": float("nan"),
+            "fold_over_pre": float("nan"),
+        }
     rec_feat = feature_table.loc[feature_table["recording_id"].astype(str) == str(recording_id)]
-    v_sub = rec_feat.loc[rec_feat["event_id"].astype(str).isin(viab_ids)]
+    if rec_feat.empty:
+        return {
+            "recording_id": str(recording_id),
+            "viability_control_present": True,
+            "viability_status": "NO_CURATED_ENTITIES",
+            "viability_measurement_mode": "none",
+            "recruited_entity_fraction": float("nan"),
+            "viability_mean_peak_rate_hz": float("nan"),
+            "pre_viability_mean_rate_hz": float("nan"),
+            "fold_over_pre": float("nan"),
+        }
     pre_rows = ev.loc[ev["stop_s"] <= float(viab_rows["start_s"].min()) + 1e-6]
     pre_id = str(pre_rows.iloc[-1]["event_id"]) if not pre_rows.empty else None
     pre_sub = rec_feat.loc[rec_feat["event_id"].astype(str) == pre_id] if pre_id else pd.DataFrame()
 
-    max_by_ent = v_sub.groupby(entity_column, observed=True)["firing_rate_hz"].max()
-    recruited_frac = float((max_by_ent >= float(min_active_rate_hz)).mean()) if len(max_by_ent) else 0.0
-    viab_mean = float(max_by_ent.mean()) if len(max_by_ent) else 0.0
-    pre_mean = float(pre_sub["firing_rate_hz"].mean()) if not pre_sub.empty else 0.0
+    peak_window_mode = "phase_average_fallback"
+    v_sub = rec_feat.loc[rec_feat["event_id"].astype(str).isin(viab_ids)]
+    pre_peak_by_ent: pd.Series | None = None
+    if clock is not None and entity_spikes is not None and len(entity_spikes) > 0 and float(bin_s) > 0:
+        win_parts: list[pd.DataFrame] = []
+        for idx, row in enumerate(viab_rows.itertuples(index=False), start=1):
+            w_df = clock.build_sliding_windows(
+                float(row.start_s),
+                float(row.stop_s),
+                window_s=float(bin_s),
+                min_valid_fraction=0.25,
+                phase=str(getattr(row, "phase", getattr(row, "condition", "viability"))),
+                role="viability_positive_control",
+                prefix=f"viab_{idx}",
+            )
+            if not w_df.empty:
+                win_parts.append(w_df)
+        if win_parts:
+            all_wins = pd.concat(win_parts, ignore_index=True)
+            v_sub = clock.measure_spike_trains(
+                entity_spikes,
+                all_wins,
+                entity_column=entity_column,
+                window_id_column="window_id",
+            )
+            peak_window_mode = f"sliding_{float(bin_s):g}s_peak"
+            # Match the sliding-window timescale (and estimable bin count) on the immediately
+            # preceding phase so stationary Poisson noise does not pass via extreme-value inflation.
+            if not pre_rows.empty:
+                pre_ev_row = pre_rows.iloc[-1]
+                pre_stop_s = float(pre_ev_row["stop_s"])
+                n_est_wins = max(1, int(all_wins["estimable"].sum())) if "estimable" in all_wins.columns else len(all_wins)
+                viab_span_s = max(float(bin_s), float(n_est_wins) * float(bin_s))
+                pre_start_s = max(float(pre_ev_row["start_s"]), pre_stop_s - viab_span_s)
+                pre_wins = clock.build_sliding_windows(
+                    pre_start_s,
+                    pre_stop_s,
+                    window_s=float(bin_s),
+                    min_valid_fraction=0.25,
+                    phase=str(pre_ev_row.get("phase", pre_ev_row.get("condition", "pre_viability"))),
+                    role=str(pre_ev_row.get("role", "pre_viability")),
+                    prefix="pre_viab",
+                )
+                if not pre_wins.empty:
+                    pre_win_meas = clock.measure_spike_trains(
+                        entity_spikes,
+                        pre_wins,
+                        entity_column=entity_column,
+                        window_id_column="window_id",
+                    )
+                    pre_peak_by_ent = (
+                        pre_win_meas.groupby(entity_column, observed=True)["firing_rate_hz"].max().dropna()
+                    )
+
+    max_by_ent = (
+        v_sub.groupby(entity_column, observed=True)["firing_rate_hz"].max().dropna()
+        if not v_sub.empty and entity_column in v_sub.columns and "firing_rate_hz" in v_sub.columns
+        else pd.Series(dtype=float)
+    )
+    if len(max_by_ent) == 0:
+        return {
+            "recording_id": str(recording_id),
+            "viability_control_present": True,
+            "viability_status": "INSUFFICIENT_VIABILITY_EXPOSURE",
+            "viability_measurement_mode": peak_window_mode,
+            "recruited_entity_fraction": float("nan"),
+            "viability_mean_peak_rate_hz": float("nan"),
+            "pre_viability_mean_rate_hz": (
+                float(pre_peak_by_ent.mean())
+                if pre_peak_by_ent is not None and len(pre_peak_by_ent) > 0
+                else (float(pre_sub["firing_rate_hz"].mean()) if not pre_sub.empty else float("nan"))
+            ),
+            "fold_over_pre": float("nan"),
+        }
+    recruited_frac = float((max_by_ent >= float(min_active_rate_hz)).mean())
+    viab_mean = float(max_by_ent.mean())
+    if pre_peak_by_ent is not None and len(pre_peak_by_ent) > 0:
+        pre_mean = float(pre_peak_by_ent.mean())
+    else:
+        pre_mean = float(pre_sub["firing_rate_hz"].mean()) if not pre_sub.empty else 0.0
     fold = (viab_mean + 0.05) / (pre_mean + 0.05)
 
     passed = (recruited_frac >= float(min_recruited_fraction)) and (
@@ -549,6 +801,7 @@ def verify_terminal_viability(
         "recording_id": str(recording_id),
         "viability_control_present": True,
         "viability_status": "VIABLE_COUPLED" if passed else "COMPROMISED_OR_DECOUPLED",
+        "viability_measurement_mode": peak_window_mode,
         "recruited_entity_fraction": recruited_frac,
         "viability_mean_peak_rate_hz": viab_mean,
         "pre_viability_mean_rate_hz": pre_mean,

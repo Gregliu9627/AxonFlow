@@ -201,12 +201,20 @@ def run_sorting(
     _apply_job_settings(sorter_name, params, sorting_config)
     sorting = _run_configured_sorter(sorter_name, recording, output_dir, params)
     saved = sorting.save(folder=output_dir / "sorting")
+    from .io import split_recording_paths
+
+    resolved_duration_s = (
+        float(duration_s)
+        if duration_s is not None
+        else float(recording.get_num_frames() / float(recording.sampling_frequency))
+    )
     metadata = {
         "sorter_name": sorter_name,
         "sorter_params": params,
         "sorter_param_filter_overrides": filter_overrides,
-        "source_h5": str(Path(h5_path).resolve()),
-        "duration_s": duration_s,
+        "source_h5": ";".join(str(p.resolve()) for p in split_recording_paths(h5_path)),
+        "duration_s": resolved_duration_s,
+        "requested_duration_s": duration_s,
         "max_channels": max_channels,
         "n_units": int(saved.get_num_units()),
         "n_channels": int(recording.get_num_channels()),
@@ -258,11 +266,16 @@ def prepare_sorting_binary(
         recording_id=recording_id,
         pulses=pulses,
     )
+    binary_dtype = (
+        str(preprocessing_config.get("native_sorter_dtype", "int16"))
+        if native_kilosort
+        else str(preprocessing_config.get("filtered_sorter_dtype", "float32"))
+    )
     binary_path = output_dir / "recording.dat"
     si.write_binary_recording(
         recording,
         file_paths=[binary_path],
-        dtype=str(preprocessing_config.get("native_sorter_dtype", "int16")),
+        dtype=binary_dtype,
         n_jobs=int(sorting_config.get("n_jobs", 8)),
         chunk_duration=str(sorting_config.get("chunk_duration", "5s")),
         progress_bar=bool(sorting_config.get("progress_bar", True)),
@@ -278,7 +291,7 @@ def prepare_sorting_binary(
             if native_kilosort
             else "external_ap_filtered_referenced_masked"
         ),
-        binary_dtype=str(preprocessing_config.get("native_sorter_dtype", "int16")),
+        binary_dtype=binary_dtype,
     )
     return binary_path, metadata
 
@@ -301,16 +314,32 @@ def write_prepared_binary_metadata(
         raise ValueError(
             f"Prepared binary size mismatch: expected {expected_bytes}, found {actual_bytes} bytes"
         )
+    from .io import split_recording_paths
+
     channel_ids = [item.item() if isinstance(item, np.generic) else item for item in recording.channel_ids]
+    has_scale = bool(getattr(recording, "has_scaleable_traces", lambda: False)())
+    gain_to_uV = (
+        np.asarray(recording.get_channel_gains(), dtype=float).tolist()
+        if has_scale
+        else None
+    )
+    offset_to_uV = (
+        np.asarray(recording.get_channel_offsets(), dtype=float).tolist()
+        if has_scale
+        else None
+    )
+    source_parts = split_recording_paths(source_h5)
     metadata = {
         "binary_path": str(binary_path),
-        "source_h5": str(Path(source_h5).resolve()),
+        "source_h5": ";".join(str(p) for p in source_parts),
         "sampling_frequency_hz": float(recording.sampling_frequency),
         "dtype": dtype.name,
         "n_channels": int(recording.get_num_channels()),
         "n_frames": int(recording.get_num_frames()),
         "channel_ids": channel_ids,
         "channel_locations_um": recording.get_channel_locations().tolist(),
+        "gain_to_uV": gain_to_uV,
+        "offset_to_uV": offset_to_uV,
         "preprocessing_config": preprocessing_config,
         "signal_preprocessing": signal_preprocessing,
         "expected_bytes": expected_bytes,
@@ -344,6 +373,15 @@ def load_prepared_binary(binary_path: str | Path, metadata_path: str | Path):
         # (sorter wrappers, analyzers) do not treat them as raw wideband data.
         is_filtered=is_externally_filtered(metadata.get("signal_preprocessing")),
     )
+    gains = metadata.get("gain_to_uV")
+    offsets = metadata.get("offset_to_uV")
+    if gains is not None:
+        recording.set_channel_gains(np.asarray(gains, dtype=float))
+        recording.set_channel_offsets(
+            np.asarray(offsets, dtype=float)
+            if offsets is not None
+            else np.zeros(recording.get_num_channels(), dtype=float)
+        )
     recording.set_channel_locations(np.asarray(metadata["channel_locations_um"], dtype=float))
     recording.set_property("group", np.zeros(recording.get_num_channels(), dtype=np.int64))
     return recording, metadata

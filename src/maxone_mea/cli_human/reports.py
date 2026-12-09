@@ -11,7 +11,9 @@ from __future__ import annotations
 from html import escape
 import json
 from pathlib import Path
+import re
 from typing import Any
+from xml.etree import ElementTree as ET
 
 import numpy as np
 import pandas as pd
@@ -54,6 +56,196 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
     if path.is_file():
         return json.loads(path.read_text(encoding="utf-8"))
     return {}
+
+
+_SVG_BLOCKED_TAGS = frozenset(
+    {
+        "script",
+        "foreignobject",
+        "iframe",
+        "object",
+        "embed",
+        "audio",
+        "video",
+        "canvas",
+        "applet",
+        "meta",
+        "link",
+        "base",
+        "set",
+        "animate",
+        "animatemotion",
+        "animatetransform",
+        "animatecolor",
+        "handler",
+        "listener",
+    }
+)
+_XML_PROLOG_RE = re.compile(
+    r"^\s*(?:<\?xml\b[^>]*\?>\s*|<!DOCTYPE\b[^>\[]*(?:\[[^\]]*\])?\s*>\s*)*",
+    re.IGNORECASE | re.DOTALL,
+)
+_URL_CALL_RE = re.compile(r"url\(\s*['\"]?([^)'\"]+)['\"]?\s*\)", re.IGNORECASE)
+_UNSAFE_STYLE_RE = re.compile(
+    r"(?:expression\s*\(|javascript\s*:|@import|@font-face|@charset|@namespace|behavior\s*:|\\)",
+    re.IGNORECASE,
+)
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_SAFE_SCOPED_URL_RE = re.compile(r"url\(\s*#[A-Za-z0-9_.-]+\s*\)", re.IGNORECASE)
+
+
+def _xml_local_name(tag_or_attr: str) -> str:
+    if "}" in tag_or_attr:
+        return tag_or_attr.rsplit("}", 1)[-1].lower()
+    return tag_or_attr.lower()
+
+
+def _sanitize_and_scope_svg(svg_text: str, prefix: str) -> str:
+    """XML-parse, strip unsafe tags/attributes/external URLs, and scope SVG IDs to prevent XSS & collisions."""
+    if re.search(r"<!\s*ENTITY\b", svg_text, re.IGNORECASE):
+        raise ValueError("Refusing inline SVG containing unsafe XML ENTITY declaration")
+    stripped = _XML_PROLOG_RE.sub("", svg_text).strip()
+    if not stripped:
+        return ""
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    try:
+        root = ET.fromstring(stripped)
+    except ET.ParseError as exc:
+        raise ValueError(f"Refusing malformed inline SVG: {exc}") from exc
+    if _xml_local_name(root.tag) != "svg":
+        raise ValueError(f"Inline SVG root element must be <svg>, found <{_xml_local_name(root.tag)}>")
+
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(prefix))
+    orig_ids: set[str] = {
+        str(el.attrib[k])
+        for el in root.iter()
+        for k in el.attrib
+        if _xml_local_name(k) == "id" and str(el.attrib[k]).strip()
+    }
+    root_orig_id = next(
+        (str(root.attrib[k]).strip() for k in root.attrib if _xml_local_name(k) == "id" and str(root.attrib[k]).strip()),
+        "",
+    )
+    svg_root_scoped_id = f"{safe_prefix}_{root_orig_id}" if root_orig_id else f"{safe_prefix}_svg_root"
+    id_selector_re = (
+        re.compile(
+            r"#(" + "|".join(re.escape(i) for i in sorted(orig_ids, key=len, reverse=True)) + r")(?![A-Za-z0-9_-])"
+        )
+        if orig_ids
+        else None
+    )
+
+    def _scope_url_refs(val: str) -> tuple[str, bool]:
+        """Allow only internal `#id` url(...) references and prefix them; reject external/data/js URLs."""
+        if "\\" in val:
+            return "", False
+        ok = True
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal ok
+            target = match.group(1).strip()
+            if not target.startswith("#") or len(target) <= 1 or not re.fullmatch(r"#[A-Za-z0-9_.-]+", target):
+                ok = False
+                return ""
+            return f"url(#{safe_prefix}_{target[1:]})"
+
+        rewritten = _URL_CALL_RE.sub(_repl, val)
+        remainder = _SAFE_SCOPED_URL_RE.sub("", rewritten)
+        if "url(" in remainder.lower():
+            return "", False
+        return rewritten, ok
+
+    def _scope_css_block(css_text: str) -> str | None:
+        cleaned_css = _CSS_COMMENT_RE.sub("", css_text)
+        if _UNSAFE_STYLE_RE.search(cleaned_css):
+            return None
+        rewritten_css, ok = _scope_url_refs(cleaned_css)
+        if not ok:
+            return None
+        if id_selector_re is not None:
+            rewritten_css = id_selector_re.sub(
+                lambda m: f"#{safe_prefix}_{m.group(1)}", rewritten_css
+            )
+        # Scope all top-level CSS rule selectors under the SVG root ID so custom SVG
+        # stylesheets cannot leak into or hide report-level alert banners.
+        def _prefix_rule(match: re.Match[str]) -> str:
+            lead, sel_list = match.group(1), match.group(2)
+            parts: list[str] = []
+            for raw_sel in sel_list.split(","):
+                s = raw_sel.strip()
+                if not s:
+                    continue
+                if s.startswith(f"#{svg_root_scoped_id}"):
+                    parts.append(s)
+                else:
+                    parts.append(f"#{svg_root_scoped_id} {s}")
+            return f"{lead}{', '.join(parts)} {{"
+
+        rewritten_css = re.sub(r"(^|[}\s])([^{}@]+?)\s*\{", _prefix_rule, rewritten_css)
+        return rewritten_css
+
+    def _clean_element(elem: ET.Element) -> None:
+        # Remove blocked child elements recursively and sanitize inline <style> blocks
+        for child in list(elem):
+            child_local = _xml_local_name(child.tag)
+            if child_local in _SVG_BLOCKED_TAGS:
+                elem.remove(child)
+            elif child_local == "style":
+                css_text = "".join(child.itertext())
+                scoped_css = _scope_css_block(css_text)
+                if scoped_css is None:
+                    elem.remove(child)
+                    continue
+                for sub in list(child):
+                    child.remove(sub)
+                child.text = scoped_css
+                for attr_name in list(child.attrib.keys()):
+                    if _xml_local_name(attr_name).startswith("on") or _xml_local_name(attr_name) in {"href", "src"}:
+                        del child.attrib[attr_name]
+            else:
+                _clean_element(child)
+
+        # Whitelist/sanitize attributes
+        for attr_name in list(elem.attrib.keys()):
+            local = _xml_local_name(attr_name)
+            val = str(elem.attrib[attr_name])
+            if local.startswith("on") or local == "src":
+                del elem.attrib[attr_name]
+                continue
+            if local == "href":
+                sval = val.strip()
+                if sval.startswith("#") and len(sval) > 1:
+                    elem.attrib[attr_name] = f"#{safe_prefix}_{sval[1:]}"
+                else:
+                    del elem.attrib[attr_name]
+                continue
+            if local == "style":
+                if _UNSAFE_STYLE_RE.search(val):
+                    del elem.attrib[attr_name]
+                    continue
+                rewritten, ok = _scope_url_refs(val)
+                if not ok:
+                    del elem.attrib[attr_name]
+                else:
+                    elem.attrib[attr_name] = rewritten
+                continue
+            if local == "id":
+                elem.attrib[attr_name] = f"{safe_prefix}_{val}"
+                continue
+            if "url(" in val.lower():
+                rewritten, ok = _scope_url_refs(val)
+                if not ok:
+                    del elem.attrib[attr_name]
+                else:
+                    elem.attrib[attr_name] = rewritten
+            elif "javascript:" in val.lower():
+                del elem.attrib[attr_name]
+
+    _clean_element(root)
+    if not any(_xml_local_name(k) == "id" for k in root.attrib):
+        root.attrib["id"] = svg_root_scoped_id
+    return ET.tostring(root, encoding="unicode")
 
 
 def _inline_sparkline_svg(values_a: list[float], values_b: list[float] | None = None, width: int = 150, height: int = 36) -> str:
@@ -136,9 +328,9 @@ def generate_qc_report_html(
 
         if lfp_elig.get("eligible"):
             n_lfp_ok += 1
-            lfp_badge = f'<span class="badge b-ok">通过 ({lfp_elig.get("hardware_hpf_hz", "?")} Hz)</span>'
+            lfp_badge = f'<span class="badge b-ok">通过 ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz)</span>'
         elif lfp_elig:
-            lfp_badge = f'<span class="badge b-muted">仅AP ({lfp_elig.get("hardware_hpf_hz", "?")} Hz HPF)</span>'
+            lfp_badge = f'<span class="badge b-muted">仅AP ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz HPF)</span>'
         else:
             lfp_badge = '<span class="badge b-muted">未评估</span>'
 
@@ -332,6 +524,37 @@ def _discover_recipes_by_freshness(
     return current, stale
 
 
+def _discover_custom_analyses_by_freshness(
+    root: Path,
+    *,
+    bundle_integrity: tuple[bool, bool, str | None] | None = None,
+) -> tuple[list[Path], list[tuple[Path, str]]]:
+    current: list[Path] = []
+    stale: list[tuple[Path, str]] = []
+    candidate_roots: list[Path] = []
+    for cand in (root / "custom_analysis", root.parent / "custom_analysis"):
+        if cand.is_dir() and cand.resolve() not in {c.resolve() for c in candidate_roots}:
+            candidate_roots.append(cand)
+    if not candidate_roots:
+        return current, stale
+    resolved_integrity = (
+        bundle_integrity if bundle_integrity is not None else _verify_bundle_integrity(root)
+    )
+    seen_dirs: set[Path] = set()
+    for custom_root in candidate_roots:
+        for c_dir in sorted(p for p in custom_root.iterdir() if p.is_dir()):
+            c_res = c_dir.resolve()
+            if c_res in seen_dirs or not run_manifest_path(c_dir).is_file():
+                continue
+            seen_dirs.add(c_res)
+            ok, reason = _recipe_binding_status(root, c_dir, bundle_integrity=resolved_integrity)
+            if ok:
+                current.append(c_dir)
+            else:
+                stale.append((c_dir, reason))
+    return current, stale
+
+
 def build_methods_draft(derivatives: str | Path) -> str:
     """Populate an evidence-driven English Methods draft strictly from executed manifests & lock state."""
     from .. import __version__ as _pkg_version
@@ -349,6 +572,12 @@ def build_methods_draft(derivatives: str | Path) -> str:
 
     fs_vals, hpf_vals, n_ch_vals, n_excl_vals, n_sua_vals = [], [], [], [], []
     trans_before, trans_after = 10.0, 60.0
+    ap_freq_min, ap_freq_max, ap_ref_op = 300.0, 6000.0, "median"
+    ap_filter_dir = "forward-backward"
+    ap_ref_scope = "global"
+    silence_taper_ms = 3.0
+    input_reader = "maxwell"
+    lfp_max_hpf_hz = 5.0
     seed = 20260715
     si_ver, ks_ver = "0.103.0", "4.1.1"
     sorter_name = str(lock.get("sorter") or "")
@@ -394,9 +623,54 @@ def build_methods_draft(derivatives: str | Path) -> str:
             ev_cfg = cfg.get("events", {})
             trans_before = ev_cfg.get("transition_exclude_before_s", trans_before)
             trans_after = ev_cfg.get("transition_exclude_after_s", trans_after)
+            prep_cfg = cfg.get("preprocessing", {})
+            if prep_cfg.get("freq_min_hz") is not None:
+                ap_freq_min = float(prep_cfg["freq_min_hz"])
+            if prep_cfg.get("freq_max_hz") is not None:
+                ap_freq_max = float(prep_cfg["freq_max_hz"])
+            if prep_cfg.get("common_reference") is not None:
+                ap_ref_op = str(prep_cfg["common_reference"])
+            if prep_cfg.get("filter_direction") is not None:
+                ap_filter_dir = str(prep_cfg["filter_direction"])
+            if prep_cfg.get("common_reference_scope") is not None:
+                ap_ref_scope = str(prep_cfg["common_reference_scope"])
+            if prep_cfg.get("silence_taper_ms") is not None:
+                silence_taper_ms = float(prep_cfg["silence_taper_ms"])
+            in_cfg = cfg.get("input", {})
+            if isinstance(in_cfg, dict) and in_cfg.get("reader") not in {None, "", "auto"}:
+                input_reader = str(in_cfg["reader"]).strip().lower()
+            lfp_cfg_m = cfg.get("lfp", {})
+            if isinstance(lfp_cfg_m, dict) and lfp_cfg_m.get("max_hardware_hpf_hz") is not None:
+                lfp_max_hpf_hz = min(10.0, float(lfp_cfg_m["max_hardware_hpf_hz"]))
             pkgs = art_m.get("packages") or {}
             si_ver = pkgs.get("spikeinterface") or si_ver
             ks_ver = pkgs.get("kilosort") or ks_ver
+        for m_cand in (
+            rec_root / "prepared_ap" / "run_manifest.json",
+            (rec_root / "spikes" / sorter_name / "sorting" / "run_manifest.json") if sorter_name else None,
+            (rec_root / "spikes" / sorter_name / "sua" / "run_manifest.json") if sorter_name else None,
+        ):
+            if m_cand is not None and m_cand.is_file():
+                mm = _read_json_safe(m_cand)
+                pkgs_m = mm.get("packages") or {}
+                if pkgs_m.get("spikeinterface"):
+                    si_ver = str(pkgs_m["spikeinterface"])
+                if pkgs_m.get("kilosort"):
+                    ks_ver = str(pkgs_m["kilosort"])
+                p_cfg = (mm.get("config") or {}).get("preprocessing") if isinstance(mm.get("config"), dict) else None
+                if isinstance(p_cfg, dict):
+                    if p_cfg.get("freq_min_hz") is not None:
+                        ap_freq_min = float(p_cfg["freq_min_hz"])
+                    if p_cfg.get("freq_max_hz") is not None:
+                        ap_freq_max = float(p_cfg["freq_max_hz"])
+                    if p_cfg.get("common_reference") is not None:
+                        ap_ref_op = str(p_cfg["common_reference"])
+                    if p_cfg.get("filter_direction") is not None:
+                        ap_filter_dir = str(p_cfg["filter_direction"])
+                    if p_cfg.get("common_reference_scope") is not None:
+                        ap_ref_scope = str(p_cfg["common_reference_scope"])
+                    if p_cfg.get("silence_taper_ms") is not None:
+                        silence_taper_ms = float(p_cfg["silence_taper_ms"])
 
         if has_lock and rid in lock.get("recordings", {}):
             r_entry = lock["recordings"][rid]
@@ -422,6 +696,27 @@ def build_methods_draft(derivatives: str | Path) -> str:
                 except Exception:
                     pass
 
+    if not hpf_vals:
+        hw_audit_csv = root / "metadata" / "hardware_audit.csv"
+        if hw_audit_csv.is_file():
+            try:
+                hw_df = read_table(hw_audit_csv)
+                for hcol in ("hpf_hz", "hardware_hpf_hz"):
+                    if hcol in hw_df.columns:
+                        nums = pd.to_numeric(hw_df[hcol], errors="coerce").dropna()
+                        if not nums.empty:
+                            hpf_vals.extend(float(x) for x in nums.tolist())
+                            break
+            except Exception:
+                pass
+    if not hpf_vals and not mdf.empty:
+        for hcol in ("hpf_hz", "hardware_hpf_hz"):
+            if hcol in mdf.columns:
+                nums = pd.to_numeric(mdf[hcol], errors="coerce").dropna()
+                if not nums.empty:
+                    hpf_vals.extend(float(x) for x in nums.tolist())
+                    break
+
     n_recs = len(rec_ids)
     n_subjects = n_recs
     if not mdf.empty and "subject_id" in mdf.columns:
@@ -435,6 +730,21 @@ def build_methods_draft(derivatives: str | Path) -> str:
     ver_str = str(lock.get("pipeline_version") or _pkg_version)
 
     # 1. QC & Drift section (driven by actual QC / scan-artifacts / drift-audit completion)
+    platform_desc = (
+        "a MaxWell CMOS HD-MEA"
+        if input_reader in {"maxwell", "auto"}
+        else f"an extracellular MEA system (reader: {input_reader})"
+    )
+    filter_dir_desc = (
+        "zero-phase"
+        if ap_filter_dir == "forward-backward"
+        else f"{ap_filter_dir}-direction"
+    )
+    ref_desc = (
+        f"{ap_ref_scope} common-{ap_ref_op} referencing"
+        if ap_ref_op and ap_ref_op.lower() != "none"
+        else "no cross-channel referencing"
+    )
     if n_recs > 0 and n_qc_done == n_recs and n_art_done == n_recs:
         drift_sentence = (
             " Longitudinal background MAD, multi-threshold (-4/-5/-6 sigma) offline MUA, and spike-amplitude "
@@ -446,14 +756,14 @@ def build_methods_draft(derivatives: str | Path) -> str:
         qc_section = (
             f"Extracellular HD-MEA Recording and Quality Control.\n"
             f"Extracellular recordings ({n_recs} recording(s) across {n_subjects} biological replicate(s)) were "
-            f"processed with AxonFlow (v{ver_str}; random seed {seed}). Signals were acquired on a MaxWell "
-            f"MaxOne CMOS HD-MEA (~{ch_str} routed channels per recording, {fs_str} kHz sampling rate, hardware "
+            f"processed with AxonFlow (v{ver_str}; random seed {seed}). Signals were acquired on {platform_desc} "
+            f"(~{ch_str} routed channels per recording, {fs_str} kHz sampling rate, hardware "
             f"high-pass filter {hpf_str} Hz). Explicit half-open experimental phase intervals were validated against "
-            f"measured HDF5 frame counts. A two-stage closed-loop quality-control pass combined distributed chunk "
+            f"measured recording frame counts. A two-stage closed-loop quality-control pass combined distributed chunk "
             f"noise screening with a full-duration per-channel rail, flat-top clipping, and RMS drift scan; {excl_str} "
             f"chronically noisy, flat, or intermittently saturating channels across the cohort were excluded prior to "
             f"array-wide masking so individual unstable electrodes could not blank healthy channels. Verified saturation "
-            f"intervals (with 3 ms raised-cosine boundary tapers) and reviewed solution-exchange transition buffers "
+            f"intervals (with {silence_taper_ms:g} ms raised-cosine boundary tapers) and reviewed solution-exchange transition buffers "
             f"(-{trans_before:g} s to +{trans_after:g} s) were excluded from downstream rate denominators."
             f"{drift_sentence}"
         )
@@ -502,8 +812,8 @@ def build_methods_draft(derivatives: str | Path) -> str:
         sorting_section = (
             "Spike Sorting and Automated Curation (Manual Review Bypassed).\n"
             f"One whole-recording action-potential stream per preparation ({n_recs}/{n_recs} recordings) was sorted "
-            f"across all experimental phases using {sorter_detail}. Waveforms were extracted with zero-phase band-pass "
-            "filtering (300-6000 Hz) and common-median referencing; contamination ratios, SNR, and presence ratios "
+            f"across all experimental phases using {sorter_detail}. Waveforms were extracted with {filter_dir_desc} band-pass "
+            f"filtering ({ap_freq_min:g}-{ap_freq_max:g} Hz) and {ref_desc}; contamination ratios, SNR, and presence ratios "
             "were recomputed on unmasked valid time. IMPORTANT DISCLOSURE: Mandatory human waveform curation was "
             f"deliberately bypassed (`manual_curation_bypassed=true` on {max(n_curation_bypassed, n_recs - n_manually_curated)}/{n_recs} "
             f"recording(s)); {sua_total} candidate units were retained solely by automated quality-metric thresholds "
@@ -515,7 +825,7 @@ def build_methods_draft(derivatives: str | Path) -> str:
             "Spike Sorting and Mandatory Human Curation.\n"
             f"One whole-recording action-potential stream per preparation ({n_recs}/{n_recs} recordings) was sorted "
             f"across all experimental phases using {sorter_detail} to preserve unit identity across conditions. "
-            "Waveforms were extracted with zero-phase band-pass filtering (300-6000 Hz) and common-median referencing; "
+            f"Waveforms were extracted with {filter_dir_desc} band-pass filtering ({ap_freq_min:g}-{ap_freq_max:g} Hz) and {ref_desc}; "
             "contamination ratios, SNR, and presence ratios were recomputed on unmasked valid time (and restricted to "
             "non-challenge reference spans when depolarizing challenges were applied). Every candidate single unit "
             "underwent mandatory, SHA-256 hash-bound human waveform inspection before freezing the canonical analysis "
@@ -546,29 +856,58 @@ def build_methods_draft(derivatives: str | Path) -> str:
             "Downstream Quantification and Statistical Inference.\n"
             f"[PENDING: {'canonical bundle not yet locked' if not has_lock else 'no current downstream recipes bound to the latest bundle_lock.json'}; "
             f"planned biological sample size is n = {n_subjects} independent subject(s) across {n_recs} recording(s).{stale_note} "
-            "Standard LFP spectral analyses are restricted exclusively to continuous wideband recordings passing the <=5 Hz "
+            f"Standard LFP spectral analyses are restricted exclusively to continuous wideband recordings passing the <={lfp_max_hpf_hz:g} Hz "
             "hardware high-pass eligibility gate.]\n"
         )
     else:
+        recipe_detail_parts: list[str] = []
+        recipe_eval_counts: list[int] = []
+        for r_dir in current_recipe_dirs:
+            r_man = _read_json_safe(run_manifest_path(r_dir))
+            r_sum = _read_json_safe(r_dir / "recipe_summary.json")
+            r_cfg = r_man.get("config") if isinstance(r_man.get("config"), dict) else {}
+            min_n = r_cfg.get("minimum_n_for_test")
+            detr = r_sum.get("rundown_detrend_applied", r_cfg.get("detrend"))
+            n_eval_r = r_sum.get("n_inference_units")
+            if isinstance(n_eval_r, (int, float)) and np.isfinite(float(n_eval_r)):
+                recipe_eval_counts.append(int(n_eval_r))
+            tags: list[str] = []
+            if min_n is not None:
+                tags.append(f"min_n={int(min_n)}")
+            if detr is not None and r_dir.name == "washin-washout":
+                tags.append("detrend=on" if detr else "detrend=off")
+            recipe_detail_parts.append(
+                f"{r_dir.name} ({', '.join(tags)})" if tags else r_dir.name
+            )
+        recipe_list_str = ", ".join(recipe_detail_parts) or ", ".join(executed_recipes)
         curation_qualifier = (
             f"{sua_total} manually curated single units total"
             if (n_curation_bypassed == 0 and n_manually_curated == n_recs)
             else f"{sua_total} automated-tier candidate units [manual review bypassed]"
         )
+        n_sua_eval = min(recipe_eval_counts) if recipe_eval_counts else n_subjects
+        if recipe_eval_counts and n_sua_eval < n_subjects:
+            n_zero_sua = n_subjects - n_sua_eval
+            subj_desc = (
+                f"n = {n_sua_eval} SUA-evaluable subjects of {n_subjects} total subjects across {n_recs} recordings; "
+                f"{n_zero_sua} zero-SUA subject(s) had no curated single units; {curation_qualifier}"
+            )
+        else:
+            subj_desc = f"n = {n_subjects} subjects across {n_recs} recordings; {curation_qualifier}"
         replication_note = (
-            f"Downstream recipes ({', '.join(executed_recipes)}) were executed on the hash-verified canonical bundle. "
+            f"Downstream recipes ({recipe_list_str}) were executed on the hash-verified canonical bundle. "
             f"All statistical endpoints were aggregated to the independent biological replicate level "
-            f"(n = {n_subjects} subjects across {n_recs} recordings; {curation_qualifier}); "
+            f"({subj_desc}); "
             "electrodes, sorted units, and time bins were never treated as independent replicates."
-            if n_subjects >= 2
-            else f"Downstream recipes ({', '.join(executed_recipes)}) were executed on the hash-verified canonical bundle. "
-            f"Because this dataset comprises n = {n_subjects} biological preparation ({curation_qualifier}), "
+            if n_sua_eval >= 2
+            else f"Downstream recipes ({recipe_list_str}) were executed on the hash-verified canonical bundle. "
+            f"Because this dataset comprises {subj_desc}, "
             "all analyses are reported strictly as descriptive within-slice observations."
         )
         downstream_section = (
             "Downstream Quantification and Statistical Inference.\n"
             f"{replication_note}{stale_note} Standard LFP spectral analyses were restricted exclusively to continuous wideband "
-            "recordings passing the <=5 Hz hardware high-pass eligibility gate.\n"
+            f"recordings passing the <={lfp_max_hpf_hz:g} Hz hardware high-pass eligibility gate.\n"
         )
 
     return f"{qc_section}\n\n{sorting_section}\n\n{downstream_section}"
@@ -620,6 +959,7 @@ def generate_summary_report_html(
             f"<td>{_drift_badge(info.get('drift_primary_status'))}</td></tr>"
         )
 
+    svg_counter = 0
     recipe_blocks: list[str] = []
     current_recipe_dirs, stale_recipe_entries = _discover_recipes_by_freshness(
         root, bundle_integrity=(has_lock, lock_verified, integrity_error)
@@ -630,7 +970,7 @@ def generate_summary_report_html(
             continue
         r_name = r_sum.get("recipe", rec_dir.name)
         block = [
-            f"<h3>范式：{escape(str(r_name))} （统计推断单位：{escape(str(r_sum.get('inference_unit_type')))}，N = {r_sum.get('n_inference_units')}）</h3>"
+            f"<h3>范式：{escape(str(r_name))} （统计推断单位：{escape(str(r_sum.get('inference_unit_type')))}，N = {escape(str(r_sum.get('n_inference_units')))}）</h3>"
         ]
         for stat_csv in sorted(rec_dir.glob("*statistics.csv")) + sorted(rec_dir.glob("*contrasts.csv")) + sorted(rec_dir.glob("*subject_kinetics.csv")):
             sdf = pd.read_csv(stat_csv).head(20)
@@ -638,7 +978,8 @@ def generate_summary_report_html(
                 block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code></p>")
                 block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
         for svg_path in sorted((rec_dir / "figures").glob("*.svg")) if (rec_dir / "figures").is_dir() else []:
-            svg_content = svg_path.read_text(encoding="utf-8")
+            svg_counter += 1
+            svg_content = _sanitize_and_scope_svg(svg_path.read_text(encoding="utf-8"), f"fig{svg_counter}")
             block.append(f'<div class="fig-box">{svg_content}</div>')
         recipe_blocks.append("".join(block))
     for stale_dir, stale_reason in stale_recipe_entries:
@@ -655,6 +996,31 @@ def generate_summary_report_html(
                 f'请重新运行 <code>mea analyze &lt;project&gt; --recipe {escape(stale_dir.name)}</code>。</div>'
             )
 
+    # Also discover verified custom_analysis/* runs (AxonFlow-Agent playbooks or custom analyses)
+    current_custom_dirs, stale_custom_entries = _discover_custom_analyses_by_freshness(
+        root, bundle_integrity=(has_lock, lock_verified, integrity_error)
+    )
+    for c_dir in current_custom_dirs:
+        c_block = [f"<h3>自定义分析：{escape(c_dir.name)}</h3>"]
+        for stat_csv in sorted(c_dir.glob("*.csv"))[:5]:
+            try:
+                sdf = pd.read_csv(stat_csv).head(20)
+            except Exception:
+                continue
+            if not sdf.empty:
+                c_block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code></p>")
+                c_block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
+        for svg_path in sorted((c_dir / "figures").glob("*.svg")) if (c_dir / "figures").is_dir() else []:
+            svg_counter += 1
+            svg_content = _sanitize_and_scope_svg(svg_path.read_text(encoding="utf-8"), f"fig{svg_counter}")
+            c_block.append(f'<div class="fig-box">{svg_content}</div>')
+        recipe_blocks.append("".join(c_block))
+    for stale_dir, stale_reason in stale_custom_entries:
+        recipe_blocks.append(
+            f'<div class="alert alert-warn"><b>已忽略过期自定义分析（STALE）：</b><code>custom_analysis/{escape(stale_dir.name)}</code> '
+            f'未绑定到当前 <code>bundle_lock.json</code>（{escape(stale_reason)}）。</div>'
+        )
+
     lock_status_str = (
         "INVALID / 验签失败"
         if (has_lock and not lock_verified)
@@ -665,12 +1031,26 @@ def generate_summary_report_html(
     meta_rec_csv = root / "metadata" / "recordings.csv"
     if meta_rec_csv.is_file():
         mdf = read_table(meta_rec_csv)
-        n_subj = int(mdf["subject_id"].astype(str).nunique()) if "subject_id" in mdf.columns else len(mdf)
-        if n_subj < 6:
-            n_subj_note = (
-                f'<div class="alert alert-warn"><b>样本量统计边界提示：</b>当前队列独立生物学重复数 N = {n_subj} (&lt; 6)，'
-                "管线已按规范将检验标记为描述性效应量（<code>descriptive_underpowered</code>），请勿将单元数或电极数报告为样本量 N。</div>"
+        subj_col = "subject_id" if "subject_id" in mdf.columns else "recording_id"
+        n_subj = int(mdf[subj_col].astype(str).nunique()) if subj_col in mdf.columns else len(mdf)
+        cell_cols = [c for c in ("group", "treatment_arm") if c in mdf.columns and mdf[c].astype(str).nunique() > 1]
+        min_cell_n = (
+            int(mdf.groupby(cell_cols, observed=True)[subj_col].nunique().min())
+            if cell_cols and subj_col in mdf.columns
+            else n_subj
+        )
+        if n_subj < 6 or min_cell_n < 6:
+            cell_detail = (
+                f"（最小分组/处理臂单元 n = {min_cell_n} &lt; 6）"
+                if cell_cols and min_cell_n < 6
+                else ""
             )
+            n_subj_note = (
+                f'<div class="alert alert-warn"><b>样本量统计边界提示：</b>当前队列独立生物学重复数 N = {n_subj}{cell_detail}，'
+                "管线已按规范将不足 N=6 的检验标记为描述性效应量（<code>descriptive_underpowered</code>），请勿将单元数或电极数报告为样本量 N。</div>"
+            )
+
+    from .. import __version__ as _pkg_version
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -682,7 +1062,7 @@ def generate_summary_report_html(
 <body>
 <div class="container">
   <h1>MaxOne MEA 项目结题总览报告 (Project Summary & Provenance)</h1>
-  <div class="subtitle">管线版本：{escape(str(lock.get('pipeline_version', '2.0.3')))} · 锁定状态：{escape(lock_status_str)} · 目录：{escape(str(root))}</div>
+  <div class="subtitle">管线版本：{escape(str(lock.get('pipeline_version', _pkg_version)))} · 锁定状态：{escape(lock_status_str)} · 目录：{escape(str(root))}</div>
   {integrity_banner}
   {n_subj_note}
 

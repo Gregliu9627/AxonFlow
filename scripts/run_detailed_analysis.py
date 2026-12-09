@@ -73,7 +73,12 @@ def main() -> int:
         str(args.events.expanduser().resolve()),
     ]
     if args.config:
-        layout_arguments += ["--config", str(args.config.expanduser().resolve())]
+        bundled_src_path = pipeline / "src"
+        if (bundled_src_path / "maxone_mea" / "__init__.py").is_file() and str(bundled_src_path) not in sys.path:
+            sys.path.insert(0, str(bundled_src_path))
+        from maxone_mea.config import resolve_config_path
+
+        layout_arguments += ["--config", str(resolve_config_path(args.config))]
     if args.sorter:
         layout_arguments += ["--sorter", args.sorter]
     environment = os.environ.copy()

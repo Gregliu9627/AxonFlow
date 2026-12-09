@@ -4,8 +4,8 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.special import digamma, polygamma
-from scipy.stats import norm
+from scipy.special import digamma
+from scipy.stats import f as f_dist
 
 
 PATTERN_LABELS = {
@@ -34,7 +34,7 @@ def _posterior_log2_rate_ratio(
     comparison_duration_s: np.ndarray,
     credible_interval_level: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Jeffreys-prior Gamma-Poisson log-rate-ratio approximation."""
+    """Exact Jeffreys-prior Gamma-Poisson log2 rate-ratio posterior mean and F-distribution CI."""
     reference_shape = np.asarray(reference_counts, dtype=float) + 0.5
     comparison_shape = np.asarray(comparison_counts, dtype=float) + 0.5
     reference_duration = np.asarray(reference_duration_s, dtype=float)
@@ -47,21 +47,23 @@ def _posterior_log2_rate_ratio(
         & (comparison_duration > 0)
     )
     mean = np.full(len(reference_shape), np.nan)
-    variance = np.full(len(reference_shape), np.nan)
-    mean[valid] = (
-        digamma(comparison_shape[valid])
-        - np.log(comparison_duration[valid])
-        - digamma(reference_shape[valid])
-        + np.log(reference_duration[valid])
-    ) / log2
-    variance[valid] = (
-        polygamma(1, comparison_shape[valid])
-        + polygamma(1, reference_shape[valid])
-    ) / (log2**2)
-    alpha = 1.0 - float(credible_interval_level)
-    critical = float(norm.ppf(1.0 - alpha / 2.0))
-    half_width = critical * np.sqrt(variance)
-    return mean, mean - half_width, mean + half_width
+    low = np.full(len(reference_shape), np.nan)
+    high = np.full(len(reference_shape), np.nan)
+    if np.any(valid):
+        a_ref = reference_shape[valid]
+        a_cmp = comparison_shape[valid]
+        t_ref = reference_duration[valid]
+        t_cmp = comparison_duration[valid]
+        mean[valid] = (
+            digamma(a_cmp) - np.log(t_cmp) - digamma(a_ref) + np.log(t_ref)
+        ) / log2
+        alpha = 1.0 - float(credible_interval_level)
+        # Under independent Gamma(a_cmp, rate=t_cmp) and Gamma(a_ref, rate=t_ref),
+        # lambda_cmp / lambda_ref ~ ((a_cmp / t_cmp) / (a_ref / t_ref)) * F(2*a_cmp, 2*a_ref).
+        scale_ratio = (a_cmp / t_cmp) / (a_ref / t_ref)
+        low[valid] = np.log2(scale_ratio * f_dist.ppf(alpha / 2.0, 2.0 * a_cmp, 2.0 * a_ref))
+        high[valid] = np.log2(scale_ratio * f_dist.ppf(1.0 - alpha / 2.0, 2.0 * a_cmp, 2.0 * a_ref))
+    return mean, low, high
 
 
 def classify_activity_patterns(
@@ -111,18 +113,45 @@ def classify_activity_patterns(
                 "recording_id column; keying on bare unit_id would silently "
                 "pool different neurons across recordings"
             )
-    phase_lookup = events[["event_id", "phase"]].drop_duplicates("event_id")
-    assignment_columns = key_columns + [
-        "waveform_cluster",
-        "cluster_label",
-        "quality_tier",
+    optional_cols = [
+        col
+        for col in ("waveform_cluster", "cluster_label", "quality_tier")
+        if col in assignments.columns
     ]
-    table = features.merge(
+    assignment_columns = key_columns + optional_cols
+    merged_base = features.merge(
         assignments[assignment_columns],
         on=key_columns,
         how="inner",
         validate="many_to_one",
-    ).merge(phase_lookup, on="event_id", how="left", validate="many_to_one")
+    )
+    if "recording_id" in merged_base.columns and "recording_id" in events.columns:
+        phase_lookup = (
+            events[["recording_id", "event_id", "phase"]]
+            .assign(recording_id=events["recording_id"].astype(str))
+            .drop_duplicates(["recording_id", "event_id"])
+            .rename(columns={"phase": "_event_phase"})
+        )
+        table = merged_base.merge(
+            phase_lookup,
+            on=["recording_id", "event_id"],
+            how="left",
+            validate="many_to_one",
+        )
+    else:
+        phase_lookup = (
+            events[["event_id", "phase"]]
+            .drop_duplicates("event_id")
+            .rename(columns={"phase": "_event_phase"})
+        )
+        table = merged_base.merge(
+            phase_lookup, on="event_id", how="left", validate="many_to_one"
+        )
+    if "phase" in table.columns:
+        table["phase"] = table["phase"].where(table["phase"].notna(), table["_event_phase"])
+        table = table.drop(columns=["_event_phase"])
+    else:
+        table = table.rename(columns={"_event_phase": "phase"})
     phase_rates = (
         table.groupby(key_columns + ["phase"], observed=True)
         .agg(
@@ -166,8 +195,12 @@ def classify_activity_patterns(
         result[f"{short}_n_spikes"] = (
             result[f"{short}_n_spikes"].fillna(0).astype(int)
         )
-        result[f"{short}_regularized_rate_hz"] = (
-            result[f"{short}_rate_hz"].fillna(0.0) + rate_floor_hz
+        obs_dur = pd.to_numeric(result[f"{short}_valid_duration_s"], errors="coerce")
+        raw_rate = pd.to_numeric(result[f"{short}_rate_hz"], errors="coerce")
+        result[f"{short}_regularized_rate_hz"] = np.where(
+            obs_dur.notna() & (obs_dur > 0.0) & raw_rate.notna(),
+            raw_rate + rate_floor_hz,
+            np.nan,
         )
 
     comparisons = (
@@ -213,10 +246,10 @@ def classify_activity_patterns(
         result["recovery_vs_baseline_credible_low_log2fc"] > 0
     )
     if not require_credible:
-        treatment_supported_down[:] = True
-        treatment_supported_up[:] = True
-        recovery_supported_down[:] = True
-        recovery_supported_up[:] = True
+        treatment_supported_down = pd.Series(True, index=result.index)
+        treatment_supported_up = pd.Series(True, index=result.index)
+        recovery_supported_down = pd.Series(True, index=result.index)
+        recovery_supported_up = pd.Series(True, index=result.index)
 
     pattern = np.full(len(result), "stable_mixed", dtype=object)
     baseline_silent = result["baseline_n_spikes"] <= int(
@@ -304,7 +337,7 @@ def classify_activity_patterns(
         & (treatment >= threshold)
         & treatment_supported_up
     )
-    pattern[baseline_silent] = "baseline_silent"
+    pattern[baseline_silent & (pattern != "recovery_recruited")] = "baseline_silent"
     pattern[recruited_from_silent] = "baseline_silent_treatment_recruited"
     pattern[insufficient] = "insufficient_data"
 

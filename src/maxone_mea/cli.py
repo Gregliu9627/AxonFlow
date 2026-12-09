@@ -10,10 +10,15 @@ from typing import Annotated
 
 # This server exposes more CPU cores than the packaged OpenBLAS thread table
 # supports.  Bound native pools before NumPy/pandas/Kilosort are imported to
-# prevent oversubscription and OpenBLAS crashes during template learning.
-_NATIVE_THREADS = os.environ.get("MEA_NATIVE_THREADS", "8")
+# prevent oversubscription and OpenBLAS crashes during template learning, while
+# respecting explicit HPC/scheduler settings when MEA_NATIVE_THREADS is unset.
+_EXPLICIT_NATIVE_THREADS = os.environ.get("MEA_NATIVE_THREADS")
+_NATIVE_THREADS = _EXPLICIT_NATIVE_THREADS or "8"
 for _variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
-    os.environ[_variable] = _NATIVE_THREADS
+    if _EXPLICIT_NATIVE_THREADS is not None:
+        os.environ[_variable] = _EXPLICIT_NATIVE_THREADS
+    else:
+        os.environ.setdefault(_variable, _NATIVE_THREADS)
 
 import numpy as np
 import pandas as pd
@@ -22,7 +27,7 @@ import yaml
 
 from .artifacts import reconcile_channel_qc_with_artifacts, scan_artifacts
 from .drift_audit import audit_recording_drift
-from .stim_blanking import resolve_stimulus_pulses
+from .stim_blanking import audit_optogenetic_becquerel_artifact, resolve_stimulus_pulses
 from .activity_clusters import (
     cluster_baseline_activity,
     compute_baseline_activity_features,
@@ -47,12 +52,15 @@ from .group import summarize_experiment_files
 from .hierarchical_clusters import cluster_hierarchical_taxonomy
 from .io import build_inventory, inspect_maxwell_h5, load_recording
 from .lfp import (
+    _get_traces as _get_lfp_traces,
     assess_lfp_eligibility,
+    audit_global_cmr_synchrony_cancellation,
     build_lfp_recording,
     compute_band_timecourse,
     compute_condition_psd,
     compute_lfp_coherence,
     compute_lfp_spectrogram,
+    valid_analysis_windows,
 )
 from .network import compute_sttc_edges, detect_network_bursts, summarize_network
 from .postprocessing import analyze_sorting
@@ -119,6 +127,83 @@ def _save_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _resolve_effective_channel_qc_path(
+    channel_qc_path: Path | None,
+    *,
+    bad_intervals_path: Path | None = None,
+    output_dir: Path | None = None,
+    upgrade_when_none: bool = False,
+) -> Path | None:
+    """Auto-upgrade sampled ``qc/channel_qc.parquet`` to closed-loop ``channel_qc_effective.parquet``."""
+    if channel_qc_path is None:
+        if upgrade_when_none and bad_intervals_path is not None:
+            sibling = bad_intervals_path.parent / "channel_qc_effective.parquet"
+            if sibling.is_file():
+                return sibling
+        return None
+    if channel_qc_path.name == "channel_qc_effective.parquet":
+        return channel_qc_path
+    if bad_intervals_path is not None:
+        sibling = bad_intervals_path.parent / "channel_qc_effective.parquet"
+        if sibling.is_file():
+            return sibling
+    if channel_qc_path.name == "channel_qc.parquet":
+        if channel_qc_path.parent.name == "qc":
+            sibling = channel_qc_path.parent.parent / "artifacts" / "channel_qc_effective.parquet"
+            if sibling.is_file():
+                return sibling
+        if output_dir is not None:
+            for base in (output_dir.parent, output_dir.parent.parent.parent):
+                sibling = base / "artifacts" / "channel_qc_effective.parquet"
+                if sibling.is_file():
+                    return sibling
+    return channel_qc_path
+
+
+def _resolve_lfp_siblings(
+    *,
+    channel_qc_path: Path | None = None,
+    bad_intervals_path: Path | None = None,
+    output_dir: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Locate sibling vendor MUA condition rates and resolved stimulus pulses for LFP stages."""
+    rec_roots: list[Path] = []
+    for candidate in (bad_intervals_path, channel_qc_path):
+        if candidate is not None and candidate.parent.name in {"artifacts", "qc"}:
+            rec_roots.append(candidate.parent.parent)
+    if output_dir is not None:
+        if output_dir.name in {"lfp", "lfp_pac"}:
+            rec_roots.append(output_dir.parent)
+        if output_dir.parent.parent.name == "spikes":
+            rec_roots.append(output_dir.parent.parent.parent)
+
+    mua_path: Path | None = None
+    pulses_path: Path | None = None
+    if bad_intervals_path is not None:
+        cand = bad_intervals_path.parent / "stim_pulses.parquet"
+        if cand.is_file():
+            pulses_path = cand
+    for root in rec_roots:
+        if mua_path is None:
+            cand_mua = root / "vendor_mua" / "vendor_mua_condition_rates.parquet"
+            if cand_mua.is_file():
+                mua_path = cand_mua
+        if pulses_path is None:
+            for rel in (("artifacts", "stim_pulses.parquet"), ("pulses", "stim_pulses.parquet")):
+                cand_p = root.joinpath(*rel)
+                if cand_p.is_file():
+                    pulses_path = cand_p
+                    break
+    return mua_path, pulses_path
+
+
+def _default_recording_id(h5_path: Path | str) -> str:
+    from .io import split_recording_paths
+
+    parts = split_recording_paths(h5_path)
+    return parts[0].stem if parts else Path(h5_path).stem
+
+
 def _stage_config(cfg: dict, section: str) -> dict:
     """Attach the platform adapter to a stage without duplicating YAML keys."""
     result = dict(cfg[section])
@@ -127,6 +212,12 @@ def _stage_config(cfg: dict, section: str) -> dict:
         result["reader"] = input_config["reader"]
     if "reader_kwargs" in input_config:
         result["reader_kwargs"] = input_config["reader_kwargs"]
+    if section in {"preprocessing", "lfp", "drift_audit"}:
+        art_cfg = cfg.get("artifact_scan", {})
+        if "adc_min_count" not in result and art_cfg.get("adc_min_count") is not None:
+            result["adc_min_count"] = art_cfg["adc_min_count"]
+        if "adc_max_count" not in result and art_cfg.get("adc_max_count") is not None:
+            result["adc_max_count"] = art_cfg["adc_max_count"]
     return result
 
 
@@ -137,11 +228,17 @@ def _check_events_binding(artifact: Path | None, events: Path | None) -> None:
     manifest = read_run_manifest(run_manifest_path(artifact.parent)) or {}
     if manifest.get("command") not in {"qc", "scan-artifacts"}:
         return  # standalone, user-supplied table
-    inputs = manifest.get("inputs", [])
-    pos = 1 if manifest["command"] == "qc" else 2
     saved = manifest.get("input_fingerprints", {})
-    if len(inputs) > pos and saved.get(inputs[pos]) == input_fingerprint(events):
-        return
+    current_fp = input_fingerprint(events)
+    meta_events = (manifest.get("metadata_inputs") or {}).get("events")
+    if meta_events:
+        if saved.get(meta_events) == current_fp:
+            return
+    else:
+        inputs = manifest.get("inputs", [])
+        pos = 1 if manifest["command"] == "qc" else 2
+        if len(inputs) > pos and saved.get(inputs[pos]) == current_fp:
+            return
     from click import get_current_context
 
     context = get_current_context(silent=True)
@@ -183,11 +280,29 @@ def _gated_quality_metrics(
     return resolved, audit
 
 
+def _validate_recording_option(value: Path | None) -> Path | None:
+    """Validate single or `;`-separated multi-H5 recording paths for Typer CLI options."""
+    if value is None:
+        return None
+    from .io import split_recording_paths
+
+    try:
+        parts = split_recording_paths(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    for part in parts:
+        if not part.exists():
+            raise typer.BadParameter(f"Recording path does not exist: {part}")
+        if not os.access(part, os.R_OK):
+            raise typer.BadParameter(f"Recording path is not readable: {part}")
+    return value
+
+
 def _version_callback(value: bool) -> None:
     if value:
         from . import __version__
 
-        typer.echo(f"maxone-mea-analysis {__version__}")
+        typer.echo(f"axonflow {__version__}")
         raise typer.Exit()
 
 
@@ -681,6 +796,18 @@ def cluster_waveforms_group_command(
             ),
         ),
     ] = False,
+    recordings_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--recordings",
+            exists=True,
+            readable=True,
+            help=(
+                "Optional recordings metadata table carrying subject_id/animal_id/donor_id "
+                "so W-view stability and leave-one-group-out CV group by biological subject."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Fit one auditable waveform model shared across recordings/slices."""
     from maxone_mea.celltypes import (
@@ -700,6 +827,7 @@ def cluster_waveforms_group_command(
     cfg = load_config(config)
     if not waveform_paths:
         raise typer.BadParameter("At least one --waveform-table is required")
+    recordings_meta = read_table(recordings_path) if recordings_path is not None else None
     try:
         combined = pool_waveform_tables(
             [pd.read_parquet(path) for path in waveform_paths],
@@ -707,6 +835,7 @@ def cluster_waveforms_group_command(
                 recording_id_from_path(path) or path.parent.parent.name
                 for path in waveform_paths
             ],
+            recordings=recordings_meta,
         )
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
@@ -1015,6 +1144,7 @@ def cluster_waveforms_group_command(
             *waveform_paths,
             *resolved_template_paths,
             *([manual_decisions_path] if manual_decisions_path is not None else []),
+            *([recordings_path] if recordings_path is not None else []),
             *(
                 candidate
                 for path in dict.fromkeys(item.parent for item in waveform_paths)
@@ -1604,6 +1734,13 @@ def sua_cluster_downstream_command(
         ),
         network_edges=network_edges,
         network_view=network_view,
+        minimum_n_for_test=int(
+            downstream_cfg.get(
+                "minimum_n_for_test",
+                cfg.get("group", {}).get("minimum_n_for_test", 6),
+            )
+        ),
+        analysis_label_column=label_column,
     )
     output_dir = _mkdir(output_dir)
     for name, table in (
@@ -1916,26 +2053,44 @@ def inventory_command(
 
 @app.command("qc")
 def qc_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     events_path: Annotated[Path | None, typer.Option("--events", exists=True, readable=True)] = None,
+    pulses_path: Annotated[Path | None, typer.Option("--pulses", exists=True, readable=True)] = None,
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")] = Path("derivatives/qc"),
     config: ConfigOption = DEFAULT_CONFIG_PATH,
     recording_id: Annotated[str | None, typer.Option("--recording-id")] = None,
 ) -> None:
     """Run fast distributed-chunk channel QC on one recording."""
+    from maxone_mea.stim_blanking import resolve_stimulus_pulses
+
     cfg = load_config(config)
     events = read_table(events_path) if events_path is not None else None
-    selected_recording_id = recording_id or h5_path.stem
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
     if events is not None:
         events = events.loc[events["recording_id"] == selected_recording_id]
         if events.empty:
             raise typer.BadParameter(f"No event rows for {selected_recording_id}")
+    auto_h5_pulses = bool(pulses_path is not None or cfg.get("artifact_scan", {}).get("auto_read_h5_events", False))
+    prep_cfg = cfg.get("preprocessing", {})
+    pulses = (
+        resolve_stimulus_pulses(
+            recording_id=str(selected_recording_id),
+            h5_path=h5_path if auto_h5_pulses else None,
+            pulses_table=pulses_path,
+            auto_read_h5_events=auto_h5_pulses,
+            default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
+            default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
+        )
+        if auto_h5_pulses
+        else None
+    )
     output_dir = _mkdir(output_dir)
     channel_qc, chunks, summary = compute_sampled_qc(
         h5_path,
         _stage_config(cfg, "qc"),
         events=events,
         recording_id=selected_recording_id,
+        pulses=pulses,
     )
     channel_qc.to_parquet(output_dir / "channel_qc.parquet", index=False)
     chunks.to_parquet(output_dir / "sampled_chunks_qc.parquet", index=False)
@@ -1944,7 +2099,7 @@ def qc_command(
         run_manifest_path(output_dir),
         command="qc",
         metadata_inputs={"events": events_path},
-        inputs=[h5_path] + ([events_path] if events_path else []),
+        inputs=[h5_path] + ([events_path] if events_path else []) + ([pulses_path] if pulses_path else []),
         config=cfg,
         extra=summary,
     )
@@ -1953,7 +2108,7 @@ def qc_command(
 
 @app.command("scan-artifacts")
 def scan_artifacts_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     channel_qc_path: Annotated[Path, typer.Option("--channel-qc", exists=True, readable=True)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     events_path: Annotated[Path | None, typer.Option("--events", exists=True, readable=True)] = None,
@@ -1970,7 +2125,7 @@ def scan_artifacts_command(
     cfg = load_config(config)
     channel_qc = pd.read_parquet(channel_qc_path)
     events = read_table(events_path) if events_path else None
-    selected_recording_id = recording_id or h5_path.stem
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
     if events is not None:
         events = events.loc[events["recording_id"].astype(str) == str(selected_recording_id)]
         if events.empty:
@@ -1981,12 +2136,15 @@ def scan_artifacts_command(
         or train_specs_path is not None
         or artifact_cfg.get("auto_read_h5_events", False)
     )
+    prep_cfg = cfg.get("preprocessing", {})
     pulses = resolve_stimulus_pulses(
         recording_id=str(selected_recording_id),
         h5_path=h5_path if auto_h5_pulses else None,
         pulses_table=pulses_path,
         train_specs=train_specs_path,
         auto_read_h5_events=auto_h5_pulses,
+        default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
+        default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
     )
     artifact_cfg["transition_exclude_before_s"] = cfg["events"]["transition_exclude_before_s"]
     artifact_cfg["transition_exclude_after_s"] = cfg["events"]["transition_exclude_after_s"]
@@ -2003,6 +2161,7 @@ def scan_artifacts_command(
         recording_id=selected_recording_id,
         pulses=pulses if not pulses.empty else None,
     )
+    effective_qc_for_audit = channel_qc
     if want_closed_loop:
         effective_qc, intervals, demotion_report = reconcile_channel_qc_with_artifacts(
             channel_qc=channel_qc,
@@ -2012,6 +2171,7 @@ def scan_artifacts_command(
             events=events,
             pulses=pulses if not pulses.empty else None,
         )
+        effective_qc_for_audit = effective_qc
         effective_qc.to_parquet(output_dir / "channel_qc_effective.parquet", index=False)
         from .intervals import bad_for_recording as _bfr
 
@@ -2031,6 +2191,37 @@ def scan_artifacts_command(
                 "bad_fraction": masked_s / scan_dur if scan_dur else 0.0,
                 "closed_loop_demotion": demotion_report,
             }
+        )
+    if (
+        not pulses.empty
+        and "stim_type" in pulses.columns
+        and (pulses["stim_type"].astype(str).str.lower() == "optogenetic").any()
+    ):
+        rec_for_opto = load_recording(
+            h5_path,
+            reader=str(cfg.get("input", {}).get("reader", "auto")),
+            reader_kwargs=cfg.get("input", {}).get("reader_kwargs"),
+        )
+        if effective_qc_for_audit is not None and not effective_qc_for_audit.empty and "is_good" in effective_qc_for_audit.columns:
+            avail_opto = {str(ch): ch for ch in rec_for_opto.channel_ids}
+            good_opto = [
+                avail_opto[str(ch)]
+                for ch in effective_qc_for_audit.loc[effective_qc_for_audit["is_good"], "channel_id"].astype(str)
+                if str(ch) in avail_opto
+            ]
+            if good_opto:
+                rec_for_opto = rec_for_opto.select_channels(good_opto)
+        becquerel_df = audit_optogenetic_becquerel_artifact(
+            rec_for_opto,
+            pulses,
+            recording_id=str(selected_recording_id),
+        )
+        becquerel_df.to_parquet(output_dir / "optogenetic_becquerel_audit.parquet", index=False)
+        summary["optogenetic_becquerel_audit_run"] = True
+        summary["n_optogenetic_becquerel_suspect_channels"] = (
+            int(becquerel_df["becquerel_suspect"].fillna(False).sum())
+            if not becquerel_df.empty
+            else 0
         )
     stim_pulses_file = output_dir / "stim_pulses.parquet"
     if not pulses.empty:
@@ -2063,22 +2254,30 @@ def scan_artifacts_command(
 
 @app.command("drift-audit")
 def drift_audit_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
     bad_intervals_path: Annotated[Path | None, typer.Option("--bad-intervals", exists=True, readable=True)] = None,
     vendor_spikes_path: Annotated[Path | None, typer.Option("--vendor-spikes", exists=True, readable=True)] = None,
     events_path: Annotated[Path | None, typer.Option("--events", exists=True, readable=True)] = None,
+    pulses_path: Annotated[Path | None, typer.Option("--pulses", exists=True, readable=True)] = None,
     config: ConfigOption = DEFAULT_CONFIG_PATH,
     recording_id: Annotated[str | None, typer.Option("--recording-id")] = None,
 ) -> None:
     """Audit longitudinal MUA decline, spike-amplitude Z-coupling decay, MAD drift, and XY shift."""
     cfg = load_config(config)
-    selected_recording_id = str(recording_id or h5_path.stem)
-    channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path else None
+    selected_recording_id = str(recording_id or _default_recording_id(h5_path))
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     vendor_spikes = pd.read_parquet(vendor_spikes_path) if vendor_spikes_path else None
     events = read_table(events_path) if events_path else None
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     drift_cfg = _stage_config(cfg, "drift_audit") if "drift_audit" in cfg else {"reader": cfg.get("input", {}).get("reader", "auto")}
     window_df, summary = audit_recording_drift(
         h5_path,
@@ -2088,12 +2287,13 @@ def drift_audit_command(
         vendor_spikes=vendor_spikes,
         events=events,
         recording_id=selected_recording_id,
+        pulses=pulses_df,
     )
     output_dir = _mkdir(output_dir)
     _write_table_pair(output_dir, "recording_drift_audit", window_df)
     _save_json(output_dir / "drift_audit_summary.json", summary)
     inputs = [h5_path]
-    for opt_path in (channel_qc_path, bad_intervals_path, vendor_spikes_path, events_path):
+    for opt_path in (resolved_qc_path, bad_intervals_path, vendor_spikes_path, events_path, resolved_pulses_path):
         if opt_path is not None:
             inputs.append(opt_path)
     write_run_manifest(
@@ -2108,26 +2308,34 @@ def drift_audit_command(
 
 @app.command("vendor-mua")
 def vendor_mua_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     events_path: Annotated[Path, typer.Option("--events", exists=True, readable=True)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
     bad_intervals_path: Annotated[
         Path | None, typer.Option("--bad-intervals", exists=True, readable=True)
     ] = None,
+    pulses_path: Annotated[Path | None, typer.Option("--pulses", exists=True, readable=True)] = None,
     config: ConfigOption = DEFAULT_CONFIG_PATH,
     recording_id: Annotated[str | None, typer.Option("--recording-id")] = None,
 ) -> None:
     """Export MaxLab detections as electrode-level MUA, never as SUA."""
     _check_events_binding(bad_intervals_path, events_path)
     cfg = load_config(config)
-    selected_recording_id = recording_id or h5_path.stem
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
     events = read_table(events_path)
     events = events.loc[events["recording_id"].astype(str) == selected_recording_id]
     if events.empty:
         raise typer.BadParameter(f"No event rows for {selected_recording_id}")
-    channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path else None
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     output_dir = _mkdir(output_dir)
     spikes, rates, network_rate, summary = export_vendor_spikes(
         h5_path,
@@ -2138,6 +2346,8 @@ def vendor_mua_command(
         allow_unmasked_frame_drops=bool(
             cfg.get("vendor_mua", {}).get("allow_unmasked_frame_drops", False)
         ),
+        pulses=pulses_df,
+        reader_kwargs=cfg.get("input", {}).get("reader_kwargs"),
     )
     spikes.to_parquet(output_dir / "vendor_mua_spikes.parquet", index=False)
     rates.to_parquet(output_dir / "vendor_mua_condition_rates.parquet", index=False)
@@ -2148,8 +2358,9 @@ def vendor_mua_command(
         command="vendor-mua",
         metadata_inputs={"events": events_path},
         inputs=[h5_path, events_path]
-        + ([channel_qc_path] if channel_qc_path else [])
-        + ([bad_intervals_path] if bad_intervals_path else []),
+        + ([resolved_qc_path] if resolved_qc_path else [])
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_pulses_path] if resolved_pulses_path else []),
         config=cfg,
         extra=summary,
     )
@@ -2171,8 +2382,7 @@ def array_waveform_map_command(
         Path | None,
         typer.Option(
             "--recording",
-            exists=True,
-            readable=True,
+            callback=_validate_recording_option,
             help="Raw recording, required for the MUA view and for the verified LSB.",
         ),
     ] = None,
@@ -2251,11 +2461,15 @@ def array_waveform_map_command(
     )
     map_cfg = _stage_config(cfg, "array_waveform_map")
     selected_recording_id = recording_id or (
-        h5_path.stem
+        _default_recording_id(h5_path)
         if h5_path
         else recording_id_from_path(channel_qc_path) or channel_qc_path.parent.parent.name
     )
-    channel_qc = pd.read_parquet(channel_qc_path)
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    assert resolved_qc_path is not None
+    channel_qc = pd.read_parquet(resolved_qc_path)
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     events = read_table(events_path) if events_path else None
     output_dir = _mkdir(output_dir)
@@ -2272,7 +2486,13 @@ def array_waveform_map_command(
             typer.echo(f"Could not read a verified LSB ({error}); amplitudes stay in ADC counts")
 
     results = []
-    inputs: list[Path] = [channel_qc_path]
+    inputs: list[Path] = [resolved_qc_path]
+    if bad_intervals_path is not None:
+        inputs.append(bad_intervals_path)
+    if events_path is not None:
+        inputs.append(events_path)
+    if h5_path is not None:
+        inputs.append(h5_path)
     if mua_spikes_path is not None:
         if h5_path is None:
             raise typer.BadParameter("--recording is required to average MUA waveforms")
@@ -2298,7 +2518,7 @@ def array_waveform_map_command(
             lsb_uv=lsb_uv,
         )
         results.append(mua)
-        inputs.extend([h5_path, mua_spikes_path])
+        inputs.append(mua_spikes_path)
     if waveform_features_path is not None:
         templates = pd.read_parquet(templates_path) if templates_path else None
         sua = extract_sua_template_waveforms(
@@ -2313,6 +2533,12 @@ def array_waveform_map_command(
         )
         results.append(sua)
         inputs.append(waveform_features_path)
+        if templates_path is not None:
+            inputs.append(templates_path)
+        if analyzer_dir is not None:
+            inputs.append(analyzer_dir)
+        if quality_metrics_path is not None:
+            inputs.append(quality_metrics_path)
     if not results:
         raise typer.BadParameter(
             "Nothing to draw: pass --mua-spikes (with --recording) and/or --waveform-features"
@@ -2343,6 +2569,9 @@ def array_waveform_map_command(
             bbox_inches="tight",
         )
     figure.clf()
+    import matplotlib.pyplot as plt
+
+    plt.close(figure)
 
     summary = {
         "recording_id": selected_recording_id,
@@ -2369,14 +2598,33 @@ def array_waveform_map_command(
         typer.echo(f"{result.view}: {len(result.summary)} glyphs ({result.amplitude_unit})")
 
 
+def _resolve_pulses_path(
+    pulses_path: Path | None,
+    *,
+    bad_intervals_path: Path | None = None,
+    output_dir: Path | None = None,
+) -> Path | None:
+    """Resolve an explicit `--pulses` file or sibling `stim_pulses.parquet`."""
+    if pulses_path is not None:
+        return pulses_path
+    _, sibling = _resolve_lfp_siblings(
+        bad_intervals_path=bad_intervals_path,
+        output_dir=output_dir,
+    )
+    return sibling
+
+
 @app.command("sort")
 def sort_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     config: ConfigOption = DEFAULT_CONFIG_PATH,
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
     bad_intervals_path: Annotated[
         Path | None, typer.Option("--bad-intervals", exists=True, readable=True)
+    ] = None,
+    pulses_path: Annotated[
+        Path | None, typer.Option("--pulses", exists=True, readable=True)
     ] = None,
     sorter: Annotated[str | None, typer.Option(help="Override the configured sorter.")] = None,
     duration_s: Annotated[
@@ -2409,8 +2657,15 @@ def sort_command(
     cfg = load_config(config)
     if sorter is not None:
         cfg.setdefault("sorting", {})["primary_sorter"] = str(sorter)
-    channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path else None
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     _, summary = run_sorting(
         h5_path=h5_path,
         output_dir=output_dir,
@@ -2421,15 +2676,17 @@ def sort_command(
         sorter_name=sorter,
         duration_s=duration_s,
         max_channels=max_channels,
-        recording_id=recording_id or h5_path.stem,
+        recording_id=recording_id or _default_recording_id(h5_path),
         allow_filtered_input_for_native_sorter=allow_filtered_input_for_native_sorter,
+        pulses=pulses_df,
     )
     write_run_manifest(
         run_manifest_path(Path(output_dir)),
         command="sort",
         inputs=[h5_path]
-        + ([channel_qc_path] if channel_qc_path else [])
-        + ([bad_intervals_path] if bad_intervals_path else []),
+        + ([resolved_qc_path] if resolved_qc_path else [])
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_pulses_path] if resolved_pulses_path else []),
         config=cfg,
         extra=summary,
     )
@@ -2438,7 +2695,7 @@ def sort_command(
 
 @app.command("postprocess")
 def postprocess_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     sorting_path: Annotated[Path, typer.Option("--sorting", exists=True, readable=True)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     recording_id: Annotated[str | None, typer.Option("--recording-id")] = None,
@@ -2471,15 +2728,26 @@ def postprocess_command(
             help="Optional reviewed events table; protects SUA curation during depolarizing challenges.",
         ),
     ] = None,
+    pulses_path: Annotated[
+        Path | None, typer.Option("--pulses", exists=True, readable=True)
+    ] = None,
 ) -> None:
     """Compute sparse waveforms, quality metrics, locations, and SUA tiers."""
     cfg = load_config(config)
     output_dir = _mkdir(output_dir)
-    effective_qc_sibling = bad_intervals_path.parent / "channel_qc_effective.parquet" if bad_intervals_path else None
-    resolved_qc_path = effective_qc_sibling if (effective_qc_sibling and effective_qc_sibling.is_file()) else channel_qc_path
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path,
+        bad_intervals_path=bad_intervals_path,
+        output_dir=output_dir,
+        upgrade_when_none=True,
+    )
     channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     events_df = read_table(events_path) if events_path else None
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     recording_id = (
         recording_id or recording_id_from_path(output_dir) or output_dir.parent.name
     )
@@ -2496,6 +2764,7 @@ def postprocess_command(
         bad_intervals=bad_intervals,
         recording_id=recording_id,
         events=events_df,
+        pulses=pulses_df,
     )
     if "recording_id" not in metrics:
         metrics.insert(0, "recording_id", recording_id)
@@ -2565,8 +2834,9 @@ def postprocess_command(
         command="postprocess",
         metadata_inputs={"events": events_path},
         inputs=[h5_path, sorting_path]
-        + ([channel_qc_path] if channel_qc_path else [])
+        + ([resolved_qc_path] if resolved_qc_path else [])
         + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_pulses_path] if (resolved_pulses_path and resolved_pulses_path.exists()) else [])
         + ([prepared_binary_path, prepared_metadata_path] if prepared_binary_path else [])
         + ([events_path] if events_path else []),
         config=cfg,
@@ -2594,7 +2864,7 @@ def postprocess_command(
 
 @app.command("prepare")
 def prepare_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     config: ConfigOption = DEFAULT_CONFIG_PATH,
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
@@ -2619,8 +2889,12 @@ def prepare_command(
     cfg = load_config(config)
     if sorter is not None:
         cfg.setdefault("sorting", {})["primary_sorter"] = str(sorter)
-    effective_qc_sibling = bad_intervals_path.parent / "channel_qc_effective.parquet" if bad_intervals_path else None
-    resolved_qc_path = effective_qc_sibling if (effective_qc_sibling and effective_qc_sibling.is_file()) else channel_qc_path
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path,
+        bad_intervals_path=bad_intervals_path,
+        output_dir=output_dir,
+        upgrade_when_none=True,
+    )
     channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     sibling_pulses = bad_intervals_path.parent / "stim_pulses.parquet" if bad_intervals_path else None
@@ -2633,7 +2907,7 @@ def prepare_command(
         sorting_config=cfg["sorting"],
         channel_qc=channel_qc,
         bad_intervals=bad_intervals,
-        recording_id=recording_id or h5_path.stem,
+        recording_id=recording_id or _default_recording_id(h5_path),
         pulses=pulses_df,
         sorter_name=sorter,
     )
@@ -2641,7 +2915,7 @@ def prepare_command(
         run_manifest_path(output_dir),
         command="prepare",
         inputs=[h5_path]
-        + ([channel_qc_path] if channel_qc_path else [])
+        + ([resolved_qc_path] if resolved_qc_path else [])
         + ([bad_intervals_path] if bad_intervals_path else [])
         + ([resolved_pulses_path] if resolved_pulses_path else []),
         config=cfg,
@@ -2709,6 +2983,9 @@ def unit_features_command(
     bad_intervals_path: Annotated[
         Path | None, typer.Option("--bad-intervals", exists=True, readable=True)
     ] = None,
+    pulses_path: Annotated[
+        Path | None, typer.Option("--pulses", exists=True, readable=True)
+    ] = None,
     quality_metrics_path: Annotated[
         Path | None, typer.Option("--quality-metrics", exists=True, readable=True)
     ] = None,
@@ -2767,6 +3044,10 @@ def unit_features_command(
         sorting_summary = json.loads(summary_path.read_text(encoding="utf-8"))
         sorting_duration_s = sorting_summary.get("duration_s")
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     features, spikes = unit_condition_features(
         sorting,
         events,
@@ -2774,6 +3055,7 @@ def unit_features_command(
         recording_id,
         sorting_duration_s=sorting_duration_s,
         bad_intervals=bad_intervals,
+        pulses=pulses_df,
     )
     output_dir = _mkdir(output_dir)
     features_file = output_dir / "unit_condition_features.parquet"
@@ -2790,6 +3072,7 @@ def unit_features_command(
         metadata_inputs={"events": events_path},
         inputs=[sorting_path, events_path]
         + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_pulses_path] if resolved_pulses_path else [])
         + ([quality_metrics_path] if quality_metrics_path else []),
         config=cfg,
         extra={
@@ -2817,6 +3100,9 @@ def network_command(
     bad_intervals_path: Annotated[
         Path | None, typer.Option("--bad-intervals", exists=True, readable=True)
     ] = None,
+    pulses_path: Annotated[
+        Path | None, typer.Option("--pulses", exists=True, readable=True)
+    ] = None,
 ) -> None:
     """Detect network bursts and compute condition-wise STTC edges."""
     _check_events_binding(bad_intervals_path, events_path)
@@ -2837,6 +3123,10 @@ def network_command(
     if node_column not in spikes.columns:
         raise typer.BadParameter(f"{node_column!r} is not present in {spikes_path}")
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    resolved_pulses_path = _resolve_pulses_path(
+        pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
     output_dir = _mkdir(output_dir)
     bursts = detect_network_bursts(
         spikes,
@@ -2844,6 +3134,7 @@ def network_command(
         cfg["network"],
         node_column=node_column,
         bad_intervals=bad_intervals,
+        pulses=pulses_df,
     )
     edges = compute_sttc_edges(
         spikes,
@@ -2851,6 +3142,7 @@ def network_command(
         cfg["network"],
         node_column=node_column,
         bad_intervals=bad_intervals,
+        pulses=pulses_df,
     )
     summary, node_metrics = summarize_network(
         edges,
@@ -2858,6 +3150,7 @@ def network_command(
         descriptive_threshold=float(cfg["network"]["descriptive_edge_threshold"]),
         events=events,
         bad_intervals=bad_intervals,
+        pulses=pulses_df,
     )
     bursts.to_parquet(output_dir / "network_bursts.parquet", index=False)
     edges.to_parquet(output_dir / "sttc_edges.parquet", index=False)
@@ -2867,7 +3160,9 @@ def network_command(
         run_manifest_path(output_dir),
         command="network",
         metadata_inputs={"events": events_path},
-        inputs=[spikes_path, events_path] + ([bad_intervals_path] if bad_intervals_path else []),
+        inputs=[spikes_path, events_path]
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_pulses_path] if resolved_pulses_path else []),
         config=cfg,
         extra={
             "node_column": node_column,
@@ -2879,9 +3174,34 @@ def network_command(
     typer.echo(f"Network complete: {len(bursts)} bursts, {len(edges)} STTC edges")
 
 
+def _inspect_lfp_eligibility_inputs(
+    recording_path: Path | str,
+    cfg: dict,
+    lfp_cfg: dict,
+) -> tuple[float | None, bool, bool]:
+    """Read (hardware_hpf_hz, spike_only, has_continuous) for MaxWell or non-MaxWell readers."""
+    input_cfg = cfg.get("input", {}) if isinstance(cfg.get("input"), dict) else {}
+    reader = str(lfp_cfg.get("reader", input_cfg.get("reader", "auto"))).strip().lower()
+    try:
+        info = inspect_maxwell_h5(recording_path)
+        return float(info.hardware_hpf_hz), bool(info.spike_only), bool(not info.spike_only)
+    except (ValueError, OSError):
+        if reader == "maxwell":
+            raise
+        rec = load_recording(
+            recording_path,
+            reader=reader,
+            reader_kwargs=lfp_cfg.get("reader_kwargs", input_cfg.get("reader_kwargs")),
+        )
+        has_continuous = int(rec.get_num_frames()) > 0 and int(rec.get_num_channels()) > 0
+        cfg_hpf = lfp_cfg.get("hardware_hpf_hz")
+        hpf_hz = float(cfg_hpf) if cfg_hpf is not None else None
+        return hpf_hz, (not has_continuous), has_continuous
+
+
 @app.command("lfp")
 def lfp_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     events_path: Annotated[Path, typer.Option("--events", exists=True, readable=True)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
@@ -2904,10 +3224,9 @@ def lfp_command(
     _check_events_binding(bad_intervals_path, events_path)
     cfg = load_config(config)
     lfp_cfg = _stage_config(cfg, "lfp")
-    selected_recording_id = recording_id or h5_path.stem
-    info = inspect_maxwell_h5(h5_path)
-    has_continuous = not info.spike_only
-    verdict = assess_lfp_eligibility(info.hardware_hpf_hz, info.spike_only, has_continuous, lfp_cfg)
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
+    hpf_hz, spike_only, has_continuous = _inspect_lfp_eligibility_inputs(h5_path, cfg, lfp_cfg)
+    verdict = assess_lfp_eligibility(hpf_hz, spike_only, has_continuous, lfp_cfg)
     output_dir = _mkdir(output_dir)
     _save_json(output_dir / "lfp_eligibility.json", verdict)
     enforce = bool(lfp_cfg.get("enforce_eligibility", True))
@@ -2930,10 +3249,28 @@ def lfp_command(
     events = events.loc[events["recording_id"] == selected_recording_id]
     if events.empty:
         raise typer.BadParameter(f"No event rows for {selected_recording_id}")
-    channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path else None
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    mua_rates_path, pulses_sibling_path = _resolve_lfp_siblings(
+        channel_qc_path=channel_qc_path,
+        bad_intervals_path=bad_intervals_path,
+        output_dir=output_dir,
+    )
+    mua_rates = pd.read_parquet(mua_rates_path) if mua_rates_path else None
+    pulses_df = read_table(pulses_sibling_path) if pulses_sibling_path else None
 
-    recording = build_lfp_recording(h5_path, lfp_cfg, channel_qc=channel_qc)
+    recording = build_lfp_recording(
+        h5_path,
+        lfp_cfg,
+        channel_qc=channel_qc,
+        mua_rates=mua_rates,
+        pulses=pulses_df,
+        recording_id=str(selected_recording_id),
+        bad_intervals=bad_intervals,
+    )
     if max_duration_s is not None:
         stop = min(
             recording.get_num_frames(),
@@ -2941,16 +3278,83 @@ def lfp_command(
         )
         recording = recording.frame_slice(start_frame=0, end_frame=stop)
 
+    global_cmr_audit: dict[str, object] | None = None
+    ref_scope = str(lfp_cfg.get("reference_scope", "global")).strip().lower()
+    ref_op = str(lfp_cfg.get("reference", "") or "").strip().lower()
+    if ref_scope == "global" and ref_op not in {"", "none"} and recording.get_num_channels() >= 2:
+        unref = build_lfp_recording(
+            h5_path,
+            {**lfp_cfg, "reference": "none", "reference_scope": "none"},
+            channel_qc=channel_qc,
+            mua_rates=mua_rates,
+            pulses=pulses_df,
+            recording_id=str(selected_recording_id),
+            bad_intervals=bad_intervals,
+        )
+        if max_duration_s is not None:
+            unref_stop = min(
+                unref.get_num_frames(),
+                int(round(float(max_duration_s) * unref.sampling_frequency)),
+            )
+            unref = unref.frame_slice(start_frame=0, end_frame=unref_stop)
+        from .intervals import bad_for_recording as _bfr_lfp
+
+        rec_bad_lfp = _bfr_lfp(bad_intervals, str(selected_recording_id))
+        unref_fs = float(unref.sampling_frequency)
+        unref_dur = unref.get_num_frames() / unref_fs if unref_fs > 0 else 0.0
+        sample_win: tuple[float, float] | None = None
+        for ev_row in events.itertuples(index=False):
+            wins = valid_analysis_windows(
+                max(0.0, float(ev_row.start_s)),
+                min(unref_dur, float(ev_row.stop_s)),
+                rec_bad_lfp,
+                chunk_s=10.0,
+                min_window_s=min(2.0, unref_dur),
+            )
+            if wins:
+                sample_win = (wins[0][0], min(wins[0][1], wins[0][0] + 10.0))
+                break
+        if sample_win is None and unref_dur > 0:
+            sample_win = (0.0, min(10.0, unref_dur))
+        if sample_win is not None:
+            s_f = max(0, int(round(sample_win[0] * unref_fs)))
+            e_f = min(unref.get_num_frames(), int(round(sample_win[1] * unref_fs)))
+            if e_f - s_f >= 2:
+                global_cmr_audit = audit_global_cmr_synchrony_cancellation(
+                    _get_lfp_traces(unref, s_f, e_f)
+                )
+
     # Long Maxwell recordings are expensive to filter/reference/resample.  An
     # opt-in binary cache materializes that deterministic preprocessing once so
     # PSD, timecourse, and spectrogram do not each decode the raw H5 again.
     cache_cfg = lfp_cfg.get("cache_processed_recording", {})
     if bool(cache_cfg.get("enabled", False)):
+        import shutil as _shutil
+
         import spikeinterface as si
+        from .io import split_recording_paths
+        from .provenance import config_fingerprint
 
         cache_dir = output_dir / str(cache_cfg.get("folder_name", "processed_recording_cache"))
         cache_descriptor = cache_dir / "si_folder.json"
-        if cache_descriptor.exists():
+        cache_fp_path = cache_dir / "cache_fingerprint.json"
+        expected_cache_fp = {
+            "recording_id": str(selected_recording_id),
+            "max_duration_s": float(max_duration_s) if max_duration_s is not None else None,
+            "h5_inputs": [input_fingerprint(p) for p in split_recording_paths(h5_path)],
+            "channel_qc": input_fingerprint(resolved_qc_path) if resolved_qc_path else None,
+            "bad_intervals": input_fingerprint(bad_intervals_path) if bad_intervals_path else None,
+            "pulses": input_fingerprint(pulses_sibling_path) if pulses_sibling_path else None,
+            "mua_rates": input_fingerprint(mua_rates_path) if mua_rates_path else None,
+            "config_fingerprint": config_fingerprint("lfp", cfg),
+        }
+        cache_valid = False
+        if cache_descriptor.exists() and cache_fp_path.is_file():
+            try:
+                cache_valid = json.loads(cache_fp_path.read_text(encoding="utf-8")) == expected_cache_fp
+            except (OSError, json.JSONDecodeError):
+                cache_valid = False
+        if cache_valid:
             # Loading the folder supplies the base path needed by the relative
             # trace path stored in ``si_folder.json``.
             recording = si.load(cache_dir)
@@ -2966,9 +3370,7 @@ def lfp_command(
                 recording = recording.select_channels(selected)
         else:
             if cache_dir.exists():
-                raise RuntimeError(
-                    f"Incomplete LFP cache exists at {cache_dir}; inspect it before removing or retrying"
-                )
+                _shutil.rmtree(cache_dir)
             recording = recording.save(
                 folder=cache_dir,
                 format="binary",
@@ -2978,6 +3380,7 @@ def lfp_command(
                 progress_bar=True,
                 verbose=True,
             )
+            _save_json(cache_fp_path, expected_cache_fp)
 
     # SciPy's pocketfft defaults to one worker.  The LFP arrays contain many
     # independent channel FFTs, so use the configured bounded worker pool.
@@ -3025,6 +3428,8 @@ def lfp_command(
                     "bad_intervals_applied": bad_intervals is not None,
                     "hard_mask_candidate_reasons": cfg["artifact_scan"]["hard_mask_candidate_reasons"],
                     "candidate_policy": "Only supplied bad intervals exclude windows; other candidate bins remain in spectra."})
+    if global_cmr_audit is not None:
+        summary["global_cmr_audit"] = global_cmr_audit
     channel_band_power.to_parquet(output_dir / "lfp_channel_band_power.parquet", index=False)
     condition_psd.to_parquet(output_dir / "lfp_condition_psd.parquet", index=False)
     timecourse.to_parquet(output_dir / "lfp_band_power_timecourse.parquet", index=False)
@@ -3037,8 +3442,10 @@ def lfp_command(
         command="lfp",
         metadata_inputs={"events": events_path},
         inputs=[h5_path, events_path]
-        + ([channel_qc_path] if channel_qc_path else [])
-        + ([bad_intervals_path] if bad_intervals_path else []),
+        + ([resolved_qc_path] if resolved_qc_path else [])
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([mua_rates_path] if mua_rates_path else [])
+        + ([pulses_sibling_path] if pulses_sibling_path else []),
         config=cfg,
         extra=summary,
     )
@@ -3058,6 +3465,7 @@ def _eligible_lfp_recording(
     recording_id: str,
     channel_qc_path: Path | None,
     max_duration_s: float | None,
+    bad_intervals_path: Path | None = None,
 ):
     """Run the LFP eligibility gate and build the LFP recording for a coupling stage.
 
@@ -3066,10 +3474,8 @@ def _eligible_lfp_recording(
     acquisition whose slow band was removed at the amplifier.
     """
     lfp_cfg = _stage_config(cfg, "lfp")
-    info = inspect_maxwell_h5(h5_path)
-    verdict = assess_lfp_eligibility(
-        info.hardware_hpf_hz, info.spike_only, not info.spike_only, lfp_cfg
-    )
+    hpf_hz, spike_only, has_continuous = _inspect_lfp_eligibility_inputs(h5_path, cfg, lfp_cfg)
+    verdict = assess_lfp_eligibility(hpf_hz, spike_only, has_continuous, lfp_cfg)
     _save_json(output_dir / "lfp_eligibility.json", verdict)
     if not verdict["eligible"] and bool(lfp_cfg.get("enforce_eligibility", True)):
         write_run_manifest(
@@ -3086,8 +3492,27 @@ def _eligible_lfp_recording(
     events = events.loc[events["recording_id"].astype(str) == str(recording_id)]
     if events.empty:
         raise typer.BadParameter(f"No event rows for {recording_id}")
-    channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path else None
-    recording = build_lfp_recording(h5_path, lfp_cfg, channel_qc=channel_qc)
+    resolved_qc_path = _resolve_effective_channel_qc_path(
+        channel_qc_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
+    )
+    channel_qc = pd.read_parquet(resolved_qc_path) if resolved_qc_path else None
+    bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
+    mua_rates_path, pulses_sibling_path = _resolve_lfp_siblings(
+        channel_qc_path=channel_qc_path,
+        bad_intervals_path=bad_intervals_path,
+        output_dir=output_dir,
+    )
+    mua_rates = pd.read_parquet(mua_rates_path) if mua_rates_path else None
+    pulses_df = read_table(pulses_sibling_path) if pulses_sibling_path else None
+    recording = build_lfp_recording(
+        h5_path,
+        lfp_cfg,
+        channel_qc=channel_qc,
+        mua_rates=mua_rates,
+        pulses=pulses_df,
+        recording_id=str(recording_id),
+        bad_intervals=bad_intervals,
+    )
     if max_duration_s is not None:
         stop = min(
             recording.get_num_frames(),
@@ -3095,12 +3520,17 @@ def _eligible_lfp_recording(
         )
         recording = recording.frame_slice(start_frame=0, end_frame=stop)
     output_class = "standard_lfp" if verdict["eligible"] else "300hz_hpf_residual"
-    return recording, events, channel_qc, lfp_cfg, verdict, output_class
+    resolved_paths = {
+        "channel_qc": resolved_qc_path,
+        "mua_rates": mua_rates_path,
+        "pulses": pulses_sibling_path,
+    }
+    return recording, events, channel_qc, lfp_cfg, verdict, output_class, resolved_paths
 
 
 @app.command("lfp-pac")
 def lfp_pac_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     events_path: Annotated[Path, typer.Option("--events", exists=True, readable=True)],
     output_dir: Annotated[Path, typer.Option("--output-dir", "-o")],
     channel_qc_path: Annotated[Path | None, typer.Option("--channel-qc", exists=True, readable=True)] = None,
@@ -3122,15 +3552,15 @@ def lfp_pac_command(
 
     _check_events_binding(bad_intervals_path, events_path)
     cfg = load_config(config)
-    selected_recording_id = recording_id or h5_path.stem
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
     output_dir = _mkdir(output_dir)
     prepared = _eligible_lfp_recording(
         "lfp-pac", h5_path, events_path, output_dir, cfg, selected_recording_id,
-        channel_qc_path, max_duration_s,
+        channel_qc_path, max_duration_s, bad_intervals_path=bad_intervals_path,
     )
     if prepared is None:
         return
-    recording, events, _, lfp_cfg, verdict, output_class = prepared
+    recording, events, _, lfp_cfg, verdict, output_class, resolved_paths = prepared
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     try:
         pac, profiles, summary_table, summary = compute_pac(
@@ -3158,8 +3588,10 @@ def lfp_pac_command(
         command="lfp-pac",
         metadata_inputs={"events": events_path},
         inputs=[h5_path, events_path]
-        + ([channel_qc_path] if channel_qc_path else [])
-        + ([bad_intervals_path] if bad_intervals_path else []),
+        + ([resolved_paths["channel_qc"]] if resolved_paths["channel_qc"] else [])
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_paths["mua_rates"]] if resolved_paths["mua_rates"] else [])
+        + ([resolved_paths["pulses"]] if resolved_paths["pulses"] else []),
         config=cfg,
         extra=summary,
     )
@@ -3171,7 +3603,7 @@ def lfp_pac_command(
 
 @app.command("spike-field")
 def spike_field_command(
-    h5_path: Annotated[Path, typer.Option("--recording", exists=True, readable=True)],
+    h5_path: Annotated[Path, typer.Option("--recording", callback=_validate_recording_option)],
     events_path: Annotated[Path, typer.Option("--events", exists=True, readable=True)],
     spikes_path: Annotated[
         Path,
@@ -3216,15 +3648,15 @@ def spike_field_command(
 
     _check_events_binding(bad_intervals_path, events_path)
     cfg = load_config(config)
-    selected_recording_id = recording_id or h5_path.stem
+    selected_recording_id = recording_id or _default_recording_id(h5_path)
     output_dir = _mkdir(output_dir)
     prepared = _eligible_lfp_recording(
         "spike-field", h5_path, events_path, output_dir, cfg, selected_recording_id,
-        channel_qc_path, max_duration_s,
+        channel_qc_path, max_duration_s, bad_intervals_path=bad_intervals_path,
     )
     if prepared is None:
         return
-    recording, events, channel_qc, lfp_cfg, verdict, output_class = prepared
+    recording, events, channel_qc, lfp_cfg, verdict, output_class, resolved_paths = prepared
     spike_field_cfg = cfg.get("spike_field", {})
     bad_intervals = pd.read_parquet(bad_intervals_path) if bad_intervals_path else None
     spikes = pd.read_parquet(spikes_path)
@@ -3245,7 +3677,7 @@ def spike_field_command(
     unit_channels = assign_lfp_channels(
         unit_locations,
         geometry,
-        min_distance_um=float(spike_field_cfg.get("min_field_distance_um", 50.0)),
+        min_distance_um=float(spike_field_cfg.get("min_field_distance_um", 100.0)),
         max_distance_um=float(spike_field_cfg.get("max_field_distance_um", 300.0)),
     )
     try:
@@ -3276,8 +3708,11 @@ def spike_field_command(
         run_manifest_path(output_dir),
         command="spike-field",
         metadata_inputs={"events": events_path},
-        inputs=[h5_path, events_path, spikes_path, waveform_features_path, channel_qc_path]
-        + ([bad_intervals_path] if bad_intervals_path else []),
+        inputs=[h5_path, events_path, spikes_path, waveform_features_path]
+        + ([resolved_paths["channel_qc"]] if resolved_paths["channel_qc"] else [])
+        + ([bad_intervals_path] if bad_intervals_path else [])
+        + ([resolved_paths["mua_rates"]] if resolved_paths["mua_rates"] else [])
+        + ([resolved_paths["pulses"]] if resolved_paths["pulses"] else []),
         config=cfg,
         extra=summary,
     )
@@ -3390,22 +3825,31 @@ def export_waveform_review_command(
         root = sua_dir
         quality_path = sua_dir / AUTOMATIC_METRICS_NAME
         features_path = sua_dir / "unit_waveform_features.parquet"
-        channel_qc_path = qc_dir / "channel_qc.parquet"
+        channel_qc_path = _resolve_effective_channel_qc_path(qc_dir / "channel_qc.parquet")
         if not quality_path.exists() or not features_path.exists():
             raise typer.BadParameter(
                 f"{sua_dir} is not a postprocessed SUA directory (run postprocess first)"
             )
         inputs.extend([quality_path, features_path])
+        if channel_qc_path is not None and channel_qc_path.exists():
+            inputs.append(channel_qc_path)
         quality_sha256 = full_sha256(quality_path)
         quality = pd.read_parquet(quality_path)
         features = pd.read_parquet(features_path)
-        channel_qc = pd.read_parquet(channel_qc_path) if channel_qc_path.exists() else None
+        channel_qc = (
+            pd.read_parquet(channel_qc_path)
+            if channel_qc_path is not None and channel_qc_path.exists()
+            else None
+        )
+        dup_path = sua_dir / "duplicate_unit_candidates.parquet"
+        dup_pairs = pd.read_parquet(dup_path) if dup_path.is_file() else None
         units = build_review_units(
             quality,
             features,
             channel_qc,
             primary_tiers=primary_tiers,
             all_units=all_units,
+            duplicate_pairs=dup_pairs,
         )
         if units.empty:
             # A recording with nothing to review is a valid outcome, not an
@@ -3423,6 +3867,13 @@ def export_waveform_review_command(
         snippets = load_unit_snippets(
             str(sua_dir / "sorting_analyzer"), max_spikes_per_unit=max_spikes
         )
+        analyzer_fs: float | None = None
+        try:
+            import spikeinterface as _si
+
+            analyzer_fs = float(_si.load_sorting_analyzer(str(sua_dir / "sorting_analyzer"), load_extensions=False).sampling_frequency)
+        except Exception:
+            analyzer_fs = None
         analyzer_recording_id = str(units["recording_id"].iloc[0])
         source_metrics_hashes[analyzer_recording_id] = quality_sha256
         reviewable_counts[analyzer_recording_id] = int(len(units))
@@ -3441,7 +3892,13 @@ def export_waveform_review_command(
             n_samples = len(summary["mean"])
             ms_before = float(cfg["postprocessing"].get("waveform_ms_before", 1.0))
             ms_after = float(cfg["postprocessing"].get("waveform_ms_after", 2.0))
-            time_axes[key] = np.linspace(-ms_before, ms_after, n_samples)
+            if analyzer_fs is not None and analyzer_fs > 0:
+                dt_ms = 1000.0 / analyzer_fs
+                nbefore = int(round(ms_before * analyzer_fs / 1000.0))
+                time_axes[key] = (np.arange(n_samples, dtype=float) - nbefore) * dt_ms
+            else:
+                dt_ms = (ms_before + ms_after) / max(1, n_samples)
+                time_axes[key] = -ms_before + np.arange(n_samples, dtype=float) * dt_ms
         unit_parts.append(units)
 
     if unit_parts:

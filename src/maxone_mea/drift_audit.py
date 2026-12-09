@@ -117,20 +117,86 @@ def _detect_negative_peaks_per_channel(
     return counts, np.asarray(amplitudes, dtype=float), np.asarray(half_widths_ms, dtype=float)
 
 
+def _detect_peaks_in_parts(
+    parts: list[np.ndarray],
+    fs: float,
+    thresholds: np.ndarray,
+    refractory_ms: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Run negative-peak detection independently per contiguous sub-span (no splice seams)."""
+    n_channels = int(parts[0].shape[1]) if parts else len(thresholds)
+    total_counts = np.zeros(n_channels, dtype=np.int64)
+    all_amps: list[np.ndarray] = []
+    all_widths: list[np.ndarray] = []
+    ch_amp_lists: list[list[float]] = [[] for _ in range(n_channels)]
+
+    refractory_frames = max(1, int(round(refractory_ms * fs / 1000.0)))
+    for proc in parts:
+        c_part, a_part, w_part = _detect_negative_peaks_per_channel(
+            proc, fs, thresholds, refractory_ms=refractory_ms
+        )
+        total_counts += c_part
+        if len(a_part):
+            all_amps.append(a_part)
+        if len(w_part):
+            all_widths.append(w_part)
+        if proc.shape[0] >= 5:
+            for ch in range(n_channels):
+                thr = float(thresholds[ch])
+                if not np.isfinite(thr) or thr <= 0 or c_part[ch] == 0:
+                    continue
+                x = proc[:, ch]
+                below = np.flatnonzero(
+                    (x[1:-1] <= -thr) & (x[1:-1] <= x[:-2]) & (x[1:-1] < x[2:])
+                ) + 1
+                if len(below) == 0:
+                    continue
+                kept: list[int] = []
+                last = -refractory_frames - 1
+                for idx in below:
+                    if idx - last >= refractory_frames:
+                        kept.append(int(idx))
+                        last = int(idx)
+                    elif x[idx] < x[kept[-1]]:
+                        kept[-1] = int(idx)
+                        last = int(idx)
+                step = max(1, len(kept) // 64)
+                ch_amp_lists[ch].extend(float(-x[pk]) for pk in kept[::step])
+
+    pooled_amps = np.concatenate(all_amps) if all_amps else np.empty(0, dtype=float)
+    pooled_widths = np.concatenate(all_widths) if all_widths else np.empty(0, dtype=float)
+    ch_medians = np.asarray(
+        [float(np.median(vals)) for vals in ch_amp_lists if len(vals) >= 1],
+        dtype=float,
+    )
+    return total_counts, pooled_amps, pooled_widths, ch_medians
+
+
 def classify_drift_verdict(
     window_table: pd.DataFrame,
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Classify the dominant drift/rundown mechanism from windowed audit trajectories."""
     cfg = dict(config or {})
-    valid = window_table.loc[window_table["estimable"]].reset_index(drop=True)
-    if len(valid) < 2:
+    valid_all = window_table.loc[window_table["estimable"]].reset_index(drop=True)
+    if len(valid_all) < 2:
         return {
             "primary_status": "INSUFFICIENT_WINDOWS",
             "flags": [],
-            "n_estimable_windows": int(len(valid)),
+            "n_estimable_windows": int(len(valid_all)),
+            "n_challenge_windows_excluded": 0,
             "interpretation": "Fewer than two clean windows available for longitudinal drift assessment.",
         }
+
+    n_chal_excluded = 0
+    valid = valid_all
+    if "is_depolarizing_challenge" in valid_all.columns:
+        non_chal = valid_all.loc[
+            ~valid_all["is_depolarizing_challenge"].fillna(False).astype(bool)
+        ].reset_index(drop=True)
+        if len(non_chal) >= 2:
+            n_chal_excluded = int(len(valid_all) - len(non_chal))
+            valid = non_chal
 
     n_edge = max(1, min(3, len(valid) // 3 or 1))
     early = valid.iloc[:n_edge]
@@ -150,10 +216,30 @@ def classify_drift_verdict(
     mad_ratio = _safe_ratio("background_mad_median")
     amp_p90_ratio = _safe_ratio("spike_amp_p90")
     amp_p50_ratio = _safe_ratio("spike_amp_p50")
+    amp5_p90_ratio = (
+        _safe_ratio("spike_amp_5sigma_p90")
+        if "spike_amp_5sigma_p90" in valid.columns and valid["spike_amp_5sigma_p90"].notna().any()
+        else float("nan")
+    )
+    amp5_p50_ratio = (
+        _safe_ratio("spike_amp_5sigma_p50")
+        if "spike_amp_5sigma_p50" in valid.columns and valid["spike_amp_5sigma_p50"].notna().any()
+        else float("nan")
+    )
     width_ratio = _safe_ratio("spike_half_width_ms_p50")
     vendor_ratio = _safe_ratio("vendor_mua_hz") if "vendor_mua_hz" in valid.columns and valid["vendor_mua_hz"].notna().any() else float("nan")
 
-    max_xy_shift = float(valid["xy_shift_from_ref_um"].max()) if "xy_shift_from_ref_um" in valid.columns and valid["xy_shift_from_ref_um"].notna().any() else 0.0
+    xy_vals = (
+        valid["xy_shift_from_ref_um"].dropna()
+        if "xy_shift_from_ref_um" in valid.columns
+        else pd.Series(dtype=float)
+    )
+    max_xy_shift = float(xy_vals.max()) if not xy_vals.empty else 0.0
+    late_xy_median = (
+        float(late["xy_shift_from_ref_um"].median())
+        if "xy_shift_from_ref_um" in late.columns and late["xy_shift_from_ref_um"].notna().any()
+        else 0.0
+    )
 
     # Correlation between time-varying amplitude and fixed-5sigma MUA
     both_finite = valid[["spike_amp_p90", "offline_mua_fixed_5sigma_hz"]].dropna()
@@ -174,6 +260,48 @@ def classify_drift_verdict(
     amp_decayed = (np.isfinite(amp_p90_ratio) and amp_p90_ratio <= amp_drop_thresh) or (
         np.isfinite(amp_p50_ratio) and amp_p50_ratio <= amp_drop_thresh
     )
+    # Equal-channel-weight corroboration: prevent selective silencing of a few
+    # high-firing large-amplitude units from masquerading as Z-axis array lifting.
+    if amp_decayed and "spike_amp_channel_median" in early.columns and "spike_amp_channel_median" in late.columns:
+        ch_med_early = float(early["spike_amp_channel_median"].median())
+        ch_med_late = float(late["spike_amp_channel_median"].median())
+        if np.isfinite(ch_med_early) and ch_med_early > 0 and np.isfinite(ch_med_late):
+            ch_med_ratio = ch_med_late / ch_med_early
+            if ch_med_ratio > amp_drop_thresh and (not np.isfinite(amp5_p50_ratio) or amp5_p50_ratio > amp_drop_thresh):
+                amp_decayed = False
+    # Guard against -4sigma Gaussian noise-tail dilution during pharmacological silencing:
+    # when late 5sigma firing collapses relative to 4sigma thermal-noise crossings, verify
+    # whether genuine >=5sigma spikes actually shrank or whether the recording was silenced.
+    late_rate4 = float(late["offline_mua_fixed_4sigma_hz"].median())
+    late_rate5 = float(late["offline_mua_fixed_5sigma_hz"].median())
+    late_rate6 = float(late["offline_mua_fixed_6sigma_hz"].median())
+    early_mad = float(early["background_mad_median"].median())
+    early_amp_p90 = float(early["spike_amp_p90"].median())
+    early_snr_p90 = (
+        early_amp_p90 / early_mad
+        if (np.isfinite(early_mad) and early_mad > 0 and np.isfinite(early_amp_p90))
+        else float("nan")
+    )
+    if (
+        amp_decayed
+        and np.isfinite(late_rate4)
+        and np.isfinite(late_rate5)
+        and late_rate5 < 0.25 * max(late_rate4, 1e-9)
+    ):
+        amp5_stable = (
+            np.isfinite(amp5_p90_ratio)
+            and amp5_p90_ratio > amp_drop_thresh
+            and (not np.isfinite(amp5_p50_ratio) or amp5_p50_ratio > amp_drop_thresh)
+        )
+        near_complete_silencing = (
+            late_rate5 <= 0.05
+            and (not np.isfinite(late_rate6) or late_rate6 <= 0.01)
+            and np.isfinite(early_snr_p90)
+            and early_snr_p90 >= 7.5
+        )
+        if amp5_stable or near_complete_silencing:
+            amp_decayed = False
+
     width_stable = (not np.isfinite(width_ratio)) or (0.75 <= width_ratio <= 1.25)
     threshold_steepening = (
         np.isfinite(rate4_ratio)
@@ -182,8 +310,15 @@ def classify_drift_verdict(
         and (rate4_ratio / max(rate6_ratio, 1e-6) >= 1.20)
     ) or (np.isfinite(rate4_ratio) and np.isfinite(rate5_ratio) and (rate4_ratio - rate5_ratio >= 0.12))
 
+    n_xy_exceed = int((xy_vals >= xy_warn_um).sum()) if not xy_vals.empty else 0
+    xy_sustained = (
+        (len(xy_vals) <= 3 and max_xy_shift >= xy_warn_um)
+        or n_xy_exceed >= 2
+        or (np.isfinite(late_xy_median) and late_xy_median >= xy_warn_um)
+    )
+
     flags: list[str] = []
-    if np.isfinite(max_xy_shift) and max_xy_shift >= xy_warn_um:
+    if np.isfinite(max_xy_shift) and max_xy_shift >= xy_warn_um and xy_sustained:
         flags.append("XY_MECHANICAL_SHIFT")
     if np.isfinite(mad_ratio) and abs(mad_ratio - 1.0) >= mad_shift_tol:
         flags.append("THRESHOLD_NOISE_DRIFT")
@@ -224,7 +359,8 @@ def classify_drift_verdict(
     return {
         "primary_status": primary,
         "flags": flags,
-        "n_estimable_windows": int(len(valid)),
+        "n_estimable_windows": int(len(valid_all)),
+        "n_challenge_windows_excluded": int(n_chal_excluded),
         "late_to_early_fixed_4sigma_ratio": rate4_ratio,
         "late_to_early_fixed_5sigma_ratio": rate5_ratio,
         "late_to_early_fixed_6sigma_ratio": rate6_ratio,
@@ -249,14 +385,17 @@ def audit_recording_drift(
     vendor_spikes: pd.DataFrame | None = None,
     events: pd.DataFrame | None = None,
     recording_id: str | None = None,
+    pulses: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Run windowed drift, coupling, and multi-threshold MUA audit over a recording."""
+    from .io import split_recording_paths
+
     cfg = dict(config or {})
     if isinstance(recording_or_path, (str, Path)):
-        h5_path = Path(recording_or_path)
-        rec_id = str(recording_id or h5_path.stem)
+        parts = split_recording_paths(recording_or_path)
+        rec_id = str(recording_id or parts[0].stem)
         recording = load_recording(
-            h5_path,
+            recording_or_path,
             reader=str(cfg.get("reader", "auto")),
             reader_kwargs=cfg.get("reader_kwargs"),
         )
@@ -264,18 +403,40 @@ def audit_recording_drift(
         recording = recording_or_path
         rec_id = str(recording_id or "recording")
 
+    if pulses is not None and not pulses.empty:
+        from .intervals import pulse_blank_intervals
+        from .stim_blanking import wrap_stimulus_blanking_recording
+
+        recording = wrap_stimulus_blanking_recording(recording, pulses, rec_id, cfg)
+        pulse_bad = pulse_blank_intervals(pulses, rec_id)
+        if not pulse_bad.empty:
+            if bad_intervals is not None and not bad_intervals.empty:
+                bad_intervals = pd.concat([bad_intervals, pulse_bad], ignore_index=True)
+            else:
+                bad_intervals = pulse_bad
+
     fs = float(recording.sampling_frequency)
     n_frames = int(recording.get_num_frames())
     duration_s = n_frames / fs
 
     available = {str(ch): ch for ch in recording.channel_ids}
+    total_good_channels = len(available)
     if channel_qc is not None and not channel_qc.empty:
         qc = channel_qc.copy()
         qc["channel_id"] = qc["channel_id"].astype(str)
         good_qc = qc.loc[qc["is_good"] & qc["channel_id"].isin(available)].copy()
         if good_qc.empty:
             raise ValueError("No QC-passing channels available for drift audit")
-        good_qc = good_qc.sort_values(["channel_id"]).reset_index(drop=True)
+        total_good_channels = int(len(good_qc))
+        if (
+            "x_um" in good_qc.columns
+            and "y_um" in good_qc.columns
+            and np.isfinite(pd.to_numeric(good_qc["x_um"], errors="coerce")).all()
+            and np.isfinite(pd.to_numeric(good_qc["y_um"], errors="coerce")).all()
+        ):
+            good_qc = good_qc.sort_values(["x_um", "y_um", "channel_id"]).reset_index(drop=True)
+        else:
+            good_qc = good_qc.sort_values(["channel_id"]).reset_index(drop=True)
         max_ch = int(cfg.get("max_audit_channels", 128))
         if len(good_qc) > max_ch:
             idx = np.linspace(0, len(good_qc) - 1, max_ch, dtype=int)
@@ -290,6 +451,7 @@ def audit_recording_drift(
         coords_y = mapping["y_um"].to_numpy(float)
 
     n_channels = int(recording.get_num_channels())
+    audited_channel_set = {str(ch) for ch in recording.channel_ids}
     window_s = float(cfg.get("window_s", 60.0))
     min_valid_s = float(cfg.get("min_valid_window_s", min(10.0, window_s * 0.5)))
     sample_cap_s = float(cfg.get("max_sampled_seconds_per_window", min(window_s, 15.0)))
@@ -304,6 +466,7 @@ def audit_recording_drift(
         edges = np.append(edges, duration_s)
 
     vendor_times: np.ndarray | None = None
+    vendor_denom_channels = max(1, n_channels)
     if vendor_spikes is not None and not vendor_spikes.empty and "time_s" in vendor_spikes.columns:
         vs = vendor_spikes
         if "recording_id" in vs.columns:
@@ -312,49 +475,65 @@ def audit_recording_drift(
             vs = vs.loc[vs["channel_is_good"].astype(bool)]
         if "time_is_good" in vs.columns:
             vs = vs.loc[vs["time_is_good"].astype(bool)]
+        if "channel_id" in vs.columns:
+            vs = vs.loc[vs["channel_id"].astype(str).isin(audited_channel_set)]
+            vendor_denom_channels = max(1, n_channels)
+        else:
+            vendor_denom_channels = max(1, total_good_channels)
         vendor_times = vs["time_s"].to_numpy(float)
 
-    # Determine baseline stop time if declared in events, else use first reference windows
-    baseline_stop_s: float | None = None
+    # Resolve baseline and depolarizing challenge spans from declared events.
+    baseline_spans: list[tuple[float, float]] = []
+    challenge_spans: list[tuple[float, float]] = []
     if events is not None and not events.empty:
         ev = events
         if "recording_id" in ev.columns:
             ev = ev.loc[ev["recording_id"].astype(str) == rec_id]
         if not ev.empty:
-            base_rows = ev.loc[
-                ev.get("phase", ev["condition"]).astype(str).str.lower().str.startswith("baseline")
-            ]
-            if not base_rows.empty:
-                baseline_stop_s = float(base_rows["stop_s"].max())
+            role_col = (
+                ev["role"].astype(str).str.lower()
+                if "role" in ev.columns
+                else pd.Series("", index=ev.index)
+            )
+            phase_col = (
+                ev["phase"].astype(str).str.lower()
+                if "phase" in ev.columns
+                else ev["condition"].astype(str).str.lower()
+            )
+            cond_col = ev["condition"].astype(str).str.lower()
+            is_base = role_col.eq("baseline") | phase_col.str.startswith("baseline")
+            for row in ev.loc[is_base].itertuples(index=False):
+                baseline_spans.append((float(row.start_s), float(row.stop_s)))
+            chal_keywords = (
+                "challenge_depolarizing",
+                "viability_positive_control",
+                "high_k",
+                "highk",
+                "kcl",
+                "4-ap",
+                "4ap",
+            )
+            is_chal = (
+                role_col.isin({"challenge_depolarizing", "viability_positive_control"})
+                | phase_col.map(lambda s: any(tok in s for tok in chal_keywords))
+                | cond_col.map(lambda s: any(tok in s for tok in chal_keywords))
+            ) & ~role_col.eq("baseline")
+            for row in ev.loc[is_chal].itertuples(index=False):
+                challenge_spans.append((float(row.start_s), float(row.stop_s)))
 
-    # First pass: read clean sub-blocks per window & compute per-window noise MAD
-    window_records: list[dict[str, Any]] = []
-    cached_blocks: list[np.ndarray | None] = []
-    window_mads: list[np.ndarray | None] = []
+    def _window_overlaps_spans(w_start: float, w_stop: float, spans: list[tuple[float, float]]) -> bool:
+        if not spans or w_stop <= w_start:
+            return False
+        overlap = sum(
+            max(0.0, min(w_stop, s_e) - max(w_start, s_s)) for s_s, s_e in spans
+        )
+        return overlap >= 0.5 * (w_stop - w_start)
 
-    for w_idx in range(len(edges) - 1):
-        w_start = float(edges[w_idx])
-        w_stop = float(edges[w_idx + 1])
+    def _read_window_parts(w_start: float, w_stop: float) -> tuple[list[np.ndarray], float, int]:
         clean_spans = subtract_bad_intervals(w_start, w_stop, rec_bad)
         valid_dur = total_interval_duration(clean_spans)
         if valid_dur < min_valid_s:
-            window_records.append(
-                {
-                    "recording_id": rec_id,
-                    "window_index": w_idx,
-                    "start_s": w_start,
-                    "stop_s": w_stop,
-                    "center_s": 0.5 * (w_start + w_stop),
-                    "valid_duration_s": valid_dur,
-                    "analyzed_duration_s": 0.0,
-                    "estimable": False,
-                }
-            )
-            cached_blocks.append(None)
-            window_mads.append(None)
-            continue
-
-        # Read up to sample_cap_s across clean spans in this window
+            return [], valid_dur, 0
         parts: list[np.ndarray] = []
         collected_frames = 0
         target_frames = max(64, int(round(sample_cap_s * fs)))
@@ -376,62 +555,60 @@ def audit_recording_drift(
                 )
                 parts.append(proc)
                 collected_frames += take
+        return parts, valid_dur, collected_frames
 
-        if not parts or collected_frames < 32:
-            window_records.append(
-                {
-                    "recording_id": rec_id,
-                    "window_index": w_idx,
-                    "start_s": w_start,
-                    "stop_s": w_stop,
-                    "center_s": 0.5 * (w_start + w_stop),
-                    "valid_duration_s": valid_dur,
-                    "analyzed_duration_s": 0.0,
-                    "estimable": False,
-                }
-            )
-            cached_blocks.append(None)
-            window_mads.append(None)
-            continue
-
-        block = np.concatenate(parts, axis=0)
+    def _parts_mad(parts: list[np.ndarray]) -> np.ndarray:
+        block = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
         med = np.median(block, axis=0)
         mad = 1.4826 * np.median(np.abs(block - med[None, :]), axis=0)
-        mad = np.where(np.isfinite(mad) & (mad > 0), mad, np.nanmedian(mad[mad > 0]) if np.any(mad > 0) else 1.0)
-        cached_blocks.append(block)
-        window_mads.append(mad)
-        window_records.append(
-            {
-                "recording_id": rec_id,
-                "window_index": w_idx,
-                "start_s": w_start,
-                "stop_s": w_stop,
-                "center_s": 0.5 * (w_start + w_stop),
-                "valid_duration_s": valid_dur,
-                "analyzed_duration_s": len(block) / fs,
-                "estimable": True,
-            }
-        )
+        fallback = float(np.nanmedian(mad[mad > 0])) if np.any(mad > 0) else 1.0
+        return np.where(np.isfinite(mad) & (mad > 0), mad, fallback)
 
-    # Establish reference baseline per-channel sigma
+    # Pass 1 (O(1) memory): read ONLY baseline / initial reference windows to establish baseline_sigma.
+    n_ref = max(1, int(cfg.get("reference_windows", 2)))
     ref_mads: list[np.ndarray] = []
-    for rec_row, mad in zip(window_records, window_mads):
-        if mad is None:
-            continue
-        if baseline_stop_s is not None and float(rec_row["stop_s"]) <= baseline_stop_s + 1e-6:
-            ref_mads.append(mad)
+    if baseline_spans:
+        for w_idx in range(len(edges) - 1):
+            w_start, w_stop = float(edges[w_idx]), float(edges[w_idx + 1])
+            if not _window_overlaps_spans(w_start, w_stop, baseline_spans):
+                continue
+            parts, _, collected = _read_window_parts(w_start, w_stop)
+            if parts and collected >= 32:
+                ref_mads.append(_parts_mad(parts))
     if not ref_mads:
-        n_ref = int(cfg.get("reference_windows", 2))
-        ref_mads = [m for m in window_mads if m is not None][: max(1, n_ref)]
+        for w_idx in range(len(edges) - 1):
+            w_start, w_stop = float(edges[w_idx]), float(edges[w_idx + 1])
+            parts, _, collected = _read_window_parts(w_start, w_stop)
+            if parts and collected >= 32:
+                ref_mads.append(_parts_mad(parts))
+                if len(ref_mads) >= n_ref:
+                    break
     baseline_sigma = np.median(np.stack(ref_mads, axis=0), axis=0) if ref_mads else np.ones(n_channels, dtype=float)
     ref_mad_scalar = float(np.median(baseline_sigma))
 
+    # Pass 2 (streaming O(1) memory): evaluate one window at a time, per contiguous sub-span.
+    window_records: list[dict[str, Any]] = []
     ref_amp_p90: float | None = None
     ref_xy: tuple[float, float] | None = None
     has_geometry = bool(np.isfinite(coords_x).all() and np.isfinite(coords_y).all())
 
-    for rec_row, block, mad in zip(window_records, cached_blocks, window_mads):
-        if not rec_row["estimable"] or block is None or mad is None:
+    for w_idx in range(len(edges) - 1):
+        w_start = float(edges[w_idx])
+        w_stop = float(edges[w_idx + 1])
+        is_chal_win = _window_overlaps_spans(w_start, w_stop, challenge_spans)
+        parts, valid_dur, collected_frames = _read_window_parts(w_start, w_stop)
+        rec_row: dict[str, Any] = {
+            "recording_id": rec_id,
+            "window_index": w_idx,
+            "start_s": w_start,
+            "stop_s": w_stop,
+            "center_s": 0.5 * (w_start + w_stop),
+            "valid_duration_s": valid_dur,
+            "analyzed_duration_s": collected_frames / fs if parts and collected_frames >= 32 else 0.0,
+            "estimable": bool(parts and collected_frames >= 32),
+            "is_depolarizing_challenge": bool(is_chal_win),
+        }
+        if not rec_row["estimable"]:
             for col in (
                 "background_mad_median",
                 "background_mad_ratio_to_ref",
@@ -442,6 +619,9 @@ def audit_recording_drift(
                 "vendor_mua_hz",
                 "spike_amp_p50",
                 "spike_amp_p90",
+                "spike_amp_5sigma_p50",
+                "spike_amp_5sigma_p90",
+                "spike_amp_channel_median",
                 "spike_amp_ratio_to_ref",
                 "spike_half_width_ms_p50",
                 "x_com_um",
@@ -449,13 +629,15 @@ def audit_recording_drift(
                 "xy_shift_from_ref_um",
             ):
                 rec_row[col] = np.nan
+            window_records.append(rec_row)
             continue
 
+        mad = _parts_mad(parts)
         analyzed_s = float(rec_row["analyzed_duration_s"])
-        c4, amps4, widths4 = _detect_negative_peaks_per_channel(block, fs, 4.0 * baseline_sigma)
-        c5, _, _ = _detect_negative_peaks_per_channel(block, fs, 5.0 * baseline_sigma)
-        c6, _, _ = _detect_negative_peaks_per_channel(block, fs, 6.0 * baseline_sigma)
-        c5_adap, _, _ = _detect_negative_peaks_per_channel(block, fs, 5.0 * mad)
+        c4, amps4, widths4, ch_amp_meds4 = _detect_peaks_in_parts(parts, fs, 4.0 * baseline_sigma)
+        c5, amps5, _, _ = _detect_peaks_in_parts(parts, fs, 5.0 * baseline_sigma)
+        c6, _, _, _ = _detect_peaks_in_parts(parts, fs, 6.0 * baseline_sigma)
+        c5_adap, _, _, _ = _detect_peaks_in_parts(parts, fs, 5.0 * mad)
 
         mad_med = float(np.median(mad))
         rec_row["background_mad_median"] = mad_med
@@ -468,10 +650,11 @@ def audit_recording_drift(
         if vendor_times is not None:
             clean_spans = subtract_bad_intervals(float(rec_row["start_s"]), float(rec_row["stop_s"]), rec_bad)
             in_win = mask_times_to_intervals(vendor_times, clean_spans)
-            rec_row["vendor_mua_hz"] = float(np.count_nonzero(in_win)) / max(1, n_channels) / float(rec_row["valid_duration_s"])
+            rec_row["vendor_mua_hz"] = float(np.count_nonzero(in_win)) / vendor_denom_channels / float(rec_row["valid_duration_s"])
         else:
             rec_row["vendor_mua_hz"] = np.nan
 
+        rec_row["spike_amp_channel_median"] = float(np.median(ch_amp_meds4)) if len(ch_amp_meds4) >= 1 else np.nan
         if len(amps4) >= 3:
             p50 = float(np.quantile(amps4, 0.50))
             p90 = float(np.quantile(amps4, 0.90))
@@ -484,6 +667,12 @@ def audit_recording_drift(
             rec_row["spike_amp_p50"] = np.nan
             rec_row["spike_amp_p90"] = np.nan
             rec_row["spike_amp_ratio_to_ref"] = np.nan
+        if len(amps5) >= 3:
+            rec_row["spike_amp_5sigma_p50"] = float(np.quantile(amps5, 0.50))
+            rec_row["spike_amp_5sigma_p90"] = float(np.quantile(amps5, 0.90))
+        else:
+            rec_row["spike_amp_5sigma_p50"] = np.nan
+            rec_row["spike_amp_5sigma_p90"] = np.nan
 
         rec_row["spike_half_width_ms_p50"] = float(np.median(widths4)) if len(widths4) >= 3 else np.nan
 
@@ -501,6 +690,7 @@ def audit_recording_drift(
             rec_row["x_com_um"] = np.nan
             rec_row["y_com_um"] = np.nan
             rec_row["xy_shift_from_ref_um"] = np.nan
+        window_records.append(rec_row)
 
     window_df = pd.DataFrame(window_records)
     verdict = classify_drift_verdict(window_df, cfg)

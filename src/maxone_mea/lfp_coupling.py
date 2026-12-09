@@ -82,7 +82,8 @@ def phase_bin_centers_deg(n_bins: int = 18) -> np.ndarray:
 
 def phase_bin_index(phase: np.ndarray, n_bins: int = 18) -> np.ndarray:
     edges = np.linspace(-np.pi, np.pi, n_bins + 1)
-    return np.clip(np.digitize(np.asarray(phase, dtype=float), edges) - 1, 0, n_bins - 1)
+    wrapped = np.angle(np.exp(1j * np.asarray(phase, dtype=float)))
+    return np.clip(np.digitize(wrapped, edges) - 1, 0, n_bins - 1)
 
 
 def phase_binned_amplitude(phase: np.ndarray, amplitude: np.ndarray, n_bins: int = 18) -> np.ndarray:
@@ -264,10 +265,22 @@ def _named_bands(raw: Mapping[str, Any]) -> dict[str, tuple[float, float]]:
 
 
 def _event_windows(
-    event, recording_bad: pd.DataFrame, chunk_s: float, min_window_s: float, max_windows: int | None
+    event,
+    recording_bad: pd.DataFrame,
+    chunk_s: float,
+    min_window_s: float,
+    max_windows: int | None,
+    recording_duration_s: float | None = None,
 ) -> list[tuple[float, float]]:
+    start_s = float(event.start_s)
+    stop_s = float(event.stop_s)
+    if recording_duration_s is not None:
+        start_s = max(0.0, min(start_s, float(recording_duration_s)))
+        stop_s = max(0.0, min(stop_s, float(recording_duration_s)))
+    if stop_s <= start_s:
+        return []
     windows = valid_analysis_windows(
-        float(event.start_s), float(event.stop_s), recording_bad, chunk_s, min_window_s
+        start_s, stop_s, recording_bad, chunk_s, min_window_s
     )
     if max_windows and len(windows) > max_windows:
         # Evenly spaced through the event, so a long phase is sampled across
@@ -364,7 +377,14 @@ def compute_pac(
     profile_rows: list[dict[str, Any]] = []
     for event in events.itertuples(index=False):
         condition = _event_condition(event)
-        windows = _event_windows(event, recording_bad, chunk_s, min_window_s, max_windows)
+        windows = _event_windows(
+            event,
+            recording_bad,
+            chunk_s,
+            min_window_s,
+            max_windows,
+            recording_duration_s=n_frames / fs,
+        )
         amp_sum = {pair: np.zeros((n_channels, n_bins)) for pair in pairs}
         count = {phase: np.zeros((n_channels, n_bins)) for phase in phase_bands}
         null_sum = {pair: np.zeros((n_surrogates, n_channels, n_bins)) for pair in pairs}
@@ -634,7 +654,12 @@ def compute_spike_field(
         if not needed_columns:
             continue
         for window_start, window_stop in _event_windows(
-            event, recording_bad, chunk_s, min_window_s, max_windows
+            event,
+            recording_bad,
+            chunk_s,
+            min_window_s,
+            max_windows,
+            recording_duration_s=n_frames / fs,
         ):
             start_frame = max(0, int(round(window_start * fs)))
             stop_frame = min(n_frames, int(round(window_stop * fs)))

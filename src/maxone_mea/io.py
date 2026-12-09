@@ -15,12 +15,34 @@ DATASTORE = "/data_store/data0000"
 
 
 def _scalar(dataset: h5py.Dataset):
-    value = dataset[0]
+    value = dataset[()] if getattr(dataset, "ndim", 1) == 0 else dataset[0]
     if isinstance(value, bytes):
         return value.decode(errors="replace")
     if isinstance(value, np.generic):
         return value.item()
     return value
+
+
+def split_recording_paths(
+    path_spec: str | Path,
+    *,
+    base_dir: str | Path | None = None,
+) -> list[Path]:
+    """Parse a single recording path or a `;`-separated ordered list of H5 segments."""
+    raw_text = str(path_spec).strip()
+    if not raw_text:
+        raise ValueError("recording_path is empty")
+    tokens = [tok.strip() for tok in raw_text.split(";") if tok.strip()]
+    if not tokens:
+        raise ValueError(f"recording_path contains no valid paths: {path_spec!r}")
+    root = Path(base_dir).resolve() if base_dir is not None else None
+    resolved: list[Path] = []
+    for tok in tokens:
+        p = Path(tok).expanduser()
+        if not p.is_absolute() and root is not None:
+            p = root / p
+        resolved.append(p.resolve())
+    return resolved
 
 
 def _as_bool(value) -> bool:
@@ -69,8 +91,61 @@ class RecordingInfo:
     y_max_um: float
 
 
-def _validate_routed_branches(handle: h5py.File, well: str = "well000", rec: str = "rec0000") -> None:
-    base = handle[DATASTORE]
+def extract_well_rec(reader_kwargs: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    """Extract MaxWell well/recording identifiers from SpikeInterface reader_kwargs."""
+    if not reader_kwargs:
+        return None, None
+    well = reader_kwargs.get("stream_id") or reader_kwargs.get("well") or reader_kwargs.get("well_id")
+    rec = reader_kwargs.get("rec_name") or reader_kwargs.get("rec") or reader_kwargs.get("recording_name")
+    return (str(well) if well is not None else None), (str(rec) if rec is not None else None)
+
+
+def _discover_maxwell_datastore(
+    handle: h5py.File,
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> str:
+    """Locate the matching `/data_store/data*` group (supporting MaxOne and MaxTwo wells)."""
+    if "data_store" not in handle:
+        return DATASTORE
+    ds_group = handle["data_store"]
+    candidates = sorted(
+        key for key in ds_group.keys() if str(key).startswith("data")
+    )
+    if not candidates:
+        return DATASTORE
+    if well is not None or rec is not None:
+        well_str = str(well) if well is not None else None
+        rec_str = str(rec) if rec is not None else None
+        for key in candidates:
+            grp = ds_group[key]
+            g_well = str(_scalar(grp["well_id"])) if "well_id" in grp else "well000"
+            g_rec = str(_scalar(grp["recording_id"])) if "recording_id" in grp else "rec0000"
+            well_match = (
+                well_str is None
+                or g_well == well_str
+                or (g_well.isdigit() and f"well{int(g_well):03d}" == well_str)
+            )
+            rec_match = (
+                rec_str is None
+                or g_rec == rec_str
+                or (g_rec.isdigit() and f"rec{int(g_rec):04d}" == rec_str)
+            )
+            if well_match and rec_match:
+                return f"/data_store/{key}"
+    if "data0000" in ds_group:
+        return DATASTORE
+    return f"/data_store/{candidates[0]}"
+
+
+def _validate_routed_branches(
+    handle: h5py.File,
+    well: str = "well000",
+    rec: str = "rec0000",
+    datastore: str = DATASTORE,
+) -> None:
+    base = handle[datastore]
     raw = base["groups/routed/raw"]
     frames = base["groups/routed/frame_nos"]
     if raw.ndim != 2 or not raw.shape[1] or frames.shape != (raw.shape[1],):
@@ -100,30 +175,120 @@ def _validate_routed_branches(handle: h5py.File, well: str = "well000", rec: str
                 raise ValueError(f"Maxwell branches disagree on {key}")
 
 
-def inspect_maxwell_h5(path: str | Path, hash_mode: str = "none") -> RecordingInfo:
-    path = Path(path).resolve()
+def inspect_maxwell_h5(
+    path: str | Path,
+    hash_mode: str = "none",
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> RecordingInfo:
     if hash_mode not in {"none", "fast", "full"}:
         raise ValueError("hash_mode must be one of: none, fast, full")
+    parts = split_recording_paths(path)
+    if len(parts) > 1:
+        infos = [inspect_maxwell_h5(part, hash_mode=hash_mode, well=well, rec=rec) for part in parts]
+        ref = infos[0]
+        ref_map = read_mapping(parts[0], well=well, rec=rec)
+        for seg_path, seg_info in zip(parts[1:], infos[1:]):
+            if not np.isclose(seg_info.sampling_rate_hz, ref.sampling_rate_hz, rtol=0.0, atol=1e-6):
+                raise ValueError(
+                    f"Multi-H5 sampling rate mismatch between {parts[0].name} ({ref.sampling_rate_hz} Hz) "
+                    f"and {seg_path.name} ({seg_info.sampling_rate_hz} Hz)"
+                )
+            if not np.isclose(seg_info.hardware_hpf_hz, ref.hardware_hpf_hz, rtol=0.0, atol=1e-6):
+                raise ValueError(
+                    f"Multi-H5 hardware HPF mismatch between {parts[0].name} ({ref.hardware_hpf_hz} Hz) "
+                    f"and {seg_path.name} ({seg_info.hardware_hpf_hz} Hz)"
+                )
+            if seg_info.spike_only != ref.spike_only:
+                raise ValueError(
+                    f"Multi-H5 spike_only mismatch between {parts[0].name} and {seg_path.name}"
+                )
+            if seg_info.n_channels != ref.n_channels:
+                raise ValueError(
+                    f"Multi-H5 channel count mismatch between {parts[0].name} ({ref.n_channels}) "
+                    f"and {seg_path.name} ({seg_info.n_channels})"
+                )
+            if (
+                np.isfinite(ref.gain)
+                and np.isfinite(seg_info.gain)
+                and not np.isclose(seg_info.gain, ref.gain, rtol=1e-4, atol=1e-9)
+            ):
+                raise ValueError(
+                    f"Multi-H5 amplifier gain mismatch between {parts[0].name} ({ref.gain}) "
+                    f"and {seg_path.name} ({seg_info.gain})"
+                )
+            if (
+                np.isfinite(ref.lsb_volts)
+                and np.isfinite(seg_info.lsb_volts)
+                and not np.isclose(seg_info.lsb_volts, ref.lsb_volts, rtol=1e-4, atol=1e-12)
+            ):
+                raise ValueError(
+                    f"Multi-H5 LSB voltage mismatch between {parts[0].name} ({ref.lsb_volts}) "
+                    f"and {seg_path.name} ({seg_info.lsb_volts})"
+                )
+            seg_map = read_mapping(seg_path, well=well, rec=rec)
+            if (
+                not np.array_equal(seg_map["channel_id"].to_numpy(), ref_map["channel_id"].to_numpy())
+                or not np.array_equal(seg_map["electrode_id"].to_numpy(), ref_map["electrode_id"].to_numpy())
+                or not np.allclose(seg_map["x_um"].to_numpy(float), ref_map["x_um"].to_numpy(float), equal_nan=True)
+                or not np.allclose(seg_map["y_um"].to_numpy(float), ref_map["y_um"].to_numpy(float), equal_nan=True)
+            ):
+                raise ValueError(
+                    f"Multi-H5 channel mapping mismatch between {parts[0].name} and {seg_path.name}"
+                )
+        total_frames = sum(i.n_frames for i in infos)
+        return RecordingInfo(
+            recording_id=ref.recording_id,
+            file_path=";".join(str(p) for p in parts),
+            file_size_bytes=sum(i.file_size_bytes for i in infos),
+            fast_hash_blake2b=";".join(i.fast_hash_blake2b or "" for i in infos) if hash_mode == "fast" else None,
+            sha256=";".join(i.sha256 or "" for i in infos) if hash_mode == "full" else None,
+            format_version=ref.format_version,
+            mxw_version=ref.mxw_version,
+            recording_name=ref.recording_name,
+            well_id=ref.well_id,
+            sampling_rate_hz=ref.sampling_rate_hz,
+            hardware_hpf_hz=ref.hardware_hpf_hz,
+            gain=ref.gain,
+            lsb_volts=ref.lsb_volts,
+            spike_only=ref.spike_only,
+            n_channels=ref.n_channels,
+            n_frames=total_frames,
+            duration_s=sum(i.duration_s for i in infos),
+            raw_frame_start=ref.raw_frame_start,
+            raw_frame_stop_exclusive=ref.raw_frame_start + total_frames,
+            frame_numbers_monotonic=all(i.frame_numbers_monotonic for i in infos),
+            has_vendor_spikes=any(i.has_vendor_spikes for i in infos),
+            vendor_spike_count=sum(i.vendor_spike_count for i in infos),
+            events_in_h5=sum(i.events_in_h5 for i in infos),
+            x_min_um=ref.x_min_um,
+            x_max_um=ref.x_max_um,
+            y_min_um=ref.y_min_um,
+            y_max_um=ref.y_max_um,
+        )
 
+    path = parts[0]
     fast_hash = fast_file_hash(path) if hash_mode == "fast" else None
     sha256 = full_sha256(path) if hash_mode == "full" else None
     with h5py.File(path, "r") as handle:
+        datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
         # Everything this function dereferences unconditionally belongs here;
         # a path left off the list surfaces as a bare KeyError instead of the
         # contract error that tells the caller what kind of file they handed in.
-        # {DATASTORE}/spikes and {DATASTORE}/events are deliberately NOT
+        # {datastore}/spikes and {datastore}/events are deliberately NOT
         # required: a file recorded without vendor online detection legitimately
         # lacks them, so they are optional and reported as counts of 0 with
         # has_vendor_spikes=False.
         required = [
-            f"{DATASTORE}/groups/routed/raw",
-            f"{DATASTORE}/groups/routed/frame_nos",
-            f"{DATASTORE}/groups/routed/channels",
-            f"{DATASTORE}/settings/mapping",
-            f"{DATASTORE}/settings/sampling",
-            f"{DATASTORE}/settings/hpf",
-            f"{DATASTORE}/settings/gain",
-            f"{DATASTORE}/settings/lsb",
+            f"{datastore}/groups/routed/raw",
+            f"{datastore}/groups/routed/frame_nos",
+            f"{datastore}/groups/routed/channels",
+            f"{datastore}/settings/mapping",
+            f"{datastore}/settings/sampling",
+            f"{datastore}/settings/hpf",
+            f"{datastore}/settings/gain",
+            f"{datastore}/settings/lsb",
             "/assay/inputs/spike_only",
             "/version",
             "/mxw_version",
@@ -132,8 +297,10 @@ def inspect_maxwell_h5(path: str | Path, hash_mode: str = "none") -> RecordingIn
         if missing:
             raise ValueError(f"Not a supported routed MaxOne recording; missing: {missing}")
 
-        _validate_routed_branches(handle)
-        base = handle[DATASTORE]
+        base = handle[datastore]
+        recording_name = str(_scalar(base["recording_id"])) if "recording_id" in base else "rec0000"
+        well_id = str(_scalar(base["well_id"])) if "well_id" in base else "well000"
+        _validate_routed_branches(handle, well=well_id, rec=recording_name, datastore=datastore)
         settings = base["settings"]
         routed = base["groups/routed"]
         raw = routed["raw"]
@@ -196,8 +363,6 @@ def inspect_maxwell_h5(path: str | Path, hash_mode: str = "none") -> RecordingIn
 
         spike_only_raw = _scalar(handle["/assay/inputs/spike_only"])
         spike_only = _as_bool(spike_only_raw)
-        recording_name = str(_scalar(base["recording_id"])) if "recording_id" in base else "rec0000"
-        well_id = str(_scalar(base["well_id"])) if "well_id" in base else "well000"
         # Vendor online detection is optional: a file recorded without it has no
         # spikes/events datasets. Report counts of 0 with an explicit flag
         # instead of failing, and let vendor-spike consumers refuse loudly.
@@ -243,9 +408,16 @@ def build_inventory(paths: Iterable[str | Path], hash_mode: str = "none") -> pd.
     return pd.DataFrame(rows).sort_values("recording_id").reset_index(drop=True)
 
 
-def read_mapping(path: str | Path) -> pd.DataFrame:
-    with h5py.File(path, "r") as handle:
-        mapping = handle[f"{DATASTORE}/settings/mapping"][:]
+def read_mapping(
+    path: str | Path,
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> pd.DataFrame:
+    parts = split_recording_paths(path)
+    with h5py.File(parts[0], "r") as handle:
+        datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+        mapping = handle[f"{datastore}/settings/mapping"][:]
     return pd.DataFrame(
         {
             "channel_id": mapping["channel"].astype(int),
@@ -263,6 +435,10 @@ def load_recording(
 ):
     """Load a recording lazily through a supported SpikeInterface adapter.
 
+    Supports single recording paths as well as `;`-separated ordered lists of
+    continuous segments (for example, split MaxOne `.raw.h5` files concatenated
+    in time after verifying matching sampling rate, channel IDs, and geometry).
+
     ``auto`` reads MaxWell H5 files by extension and also accepts
     serialized SpikeInterface extractors (JSON or extractor folders).  Other
     acquisition formats must name their SpikeInterface reader explicitly, for
@@ -273,7 +449,56 @@ def load_recording(
     import spikeinterface as si
     import spikeinterface.extractors as se
 
-    source = Path(path).resolve()
+    parts = split_recording_paths(path)
+    if len(parts) > 1:
+        segments = [
+            load_recording(part, reader=reader, reader_kwargs=reader_kwargs)
+            for part in parts
+        ]
+        first = segments[0]
+        first_fs = float(first.sampling_frequency)
+        first_ids = [str(ch) for ch in first.channel_ids]
+        try:
+            first_locs = np.asarray(first.get_channel_locations(), dtype=float)
+        except Exception:
+            first_locs = None
+        first_gains = (
+            np.asarray(first.get_channel_gains(), dtype=float)
+            if first.has_scaleable_traces()
+            else None
+        )
+        for idx, seg in enumerate(segments[1:], start=1):
+            if not np.isclose(float(seg.sampling_frequency), first_fs, rtol=0.0, atol=1e-6):
+                raise ValueError(
+                    f"Cannot concatenate segment {parts[idx].name}: sampling_frequency "
+                    f"{seg.sampling_frequency} != {first_fs}"
+                )
+            if [str(ch) for ch in seg.channel_ids] != first_ids:
+                raise ValueError(
+                    f"Cannot concatenate segment {parts[idx].name}: channel_ids do not match {parts[0].name}"
+                )
+            if first_gains is not None and seg.has_scaleable_traces():
+                seg_gains = np.asarray(seg.get_channel_gains(), dtype=float)
+                if seg_gains.shape != first_gains.shape or not np.allclose(
+                    seg_gains, first_gains, rtol=1e-4, atol=1e-9, equal_nan=True
+                ):
+                    raise ValueError(
+                        f"Cannot concatenate segment {parts[idx].name}: channel gains/LSB do not match {parts[0].name}"
+                    )
+            if first_locs is not None:
+                try:
+                    seg_locs = np.asarray(seg.get_channel_locations(), dtype=float)
+                except Exception:
+                    seg_locs = None
+                if seg_locs is None or seg_locs.shape != first_locs.shape or not np.allclose(
+                    seg_locs, first_locs, equal_nan=True
+                ):
+                    raise ValueError(
+                        f"Cannot concatenate segment {parts[idx].name}: channel geometry does not match {parts[0].name}"
+                    )
+        return si.concatenate_recordings(segments)
+
+    source = parts[0]
     kwargs = dict(reader_kwargs or {})
     normalized_reader = str(reader).strip().lower().replace("-", "_")
     if normalized_reader in {"spikeinterface", "serialized", "extractor"}:
@@ -282,6 +507,17 @@ def load_recording(
         if source.suffix.lower() == ".json" or source.is_dir():
             return si.load_extractor(source)
         if source.suffix.lower() in {".h5", ".hdf5"}:
+            with h5py.File(source, "r") as handle:
+                is_maxwell = any(
+                    marker in handle
+                    for marker in ("data_store", "wells", "mxw_version", "sig", "mapping")
+                )
+            if not is_maxwell:
+                raise ValueError(
+                    f"{source} is an HDF5 file without MaxWell structure "
+                    "('data_store', 'wells', 'mxw_version', 'sig', or 'mapping'). "
+                    "Specify input.reader explicitly (for example 'mcsraw', 'biocam', or 'nwb_recording')."
+                )
             normalized_reader = "maxwell"
         elif source.suffix.lower() == ".nwb":
             normalized_reader = "nwb_recording"
@@ -299,9 +535,20 @@ def load_recording(
         )
     if normalized_reader == "maxwell":
         with h5py.File(source, "r") as handle:
-            if DATASTORE in handle:
-                _validate_routed_branches(handle, kwargs.get("stream_id") or "well000",
-                                          kwargs.get("rec_name") or "rec0000")
+            datastore = _discover_maxwell_datastore(
+                handle,
+                well=kwargs.get("stream_id"),
+                rec=kwargs.get("rec_name"),
+            )
+            if datastore in handle:
+                base = handle[datastore]
+                well_val = kwargs.get("stream_id") or (
+                    str(_scalar(base["well_id"])) if "well_id" in base else "well000"
+                )
+                rec_val = kwargs.get("rec_name") or (
+                    str(_scalar(base["recording_id"])) if "recording_id" in base else "rec0000"
+                )
+                _validate_routed_branches(handle, well=well_val, rec=rec_val, datastore=datastore)
     return reader_function(source, **kwargs)
 
 

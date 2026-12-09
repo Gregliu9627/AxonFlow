@@ -48,6 +48,7 @@ STAGE_ORDER = (
     "qc",
     "scan-artifacts",
     "vendor-mua",
+    "drift-audit",
     "lfp",
     "lfp-pac",
     "prepare",
@@ -125,6 +126,7 @@ STAGE_DIR_KEYS = {
     "qc": "qc",
     "scan-artifacts": "artifacts",
     "vendor-mua": "vendor_mua",
+    "drift-audit": "drift_audit",
     "lfp": "lfp",
     "lfp-pac": "lfp_pac",
     "spike-field": "spike_field",
@@ -152,9 +154,10 @@ STAGE_PRODUCERS: dict[str, tuple[str, ...]] = {
     "qc": (),
     "scan-artifacts": ("qc",),
     "vendor-mua": ("qc", "scan-artifacts"),
-    "lfp": ("qc", "scan-artifacts"),
-    "lfp-pac": ("qc", "scan-artifacts"),
-    "spike-field": ("qc", "scan-artifacts", "postprocess", "unit-features"),
+    "drift-audit": ("qc", "scan-artifacts", "?vendor-mua"),
+    "lfp": ("qc", "scan-artifacts", "?vendor-mua"),
+    "lfp-pac": ("qc", "scan-artifacts", "?vendor-mua"),
+    "spike-field": ("qc", "scan-artifacts", "?vendor-mua", "postprocess", "unit-features"),
     "prepare": ("qc", "scan-artifacts"),
     "sort-prepared": ("prepare",),
     "sort-comparisons": ("prepare",),
@@ -210,10 +213,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build reproducible per-recording commands; add --execute to run them."
     )
-    parser.add_argument("--version", action="version", version=f"maxone-mea-analysis {__version__}")
+    parser.add_argument("--version", action="version", version=f"axonflow {__version__}")
     parser.add_argument("--recordings", type=Path, required=True)
     parser.add_argument("--events", type=Path, required=True)
-    parser.add_argument("--pulses", type=Path, default=None, help="Optional stimulus pulses CSV/Parquet passed to scan-artifacts and prepare.")
+    parser.add_argument("--pulses", type=Path, default=None, help="Optional stimulus pulses CSV/Parquet passed to scan-artifacts, prepare, postprocess, unit-features, and network.")
     parser.add_argument("--sorter", default=None, help="Override sorting.primary_sorter across all planned/executed stages.")
     parser.add_argument("--config", type=Path, default=bundled_config_path("default.yaml"))
     parser.add_argument("--output-root", type=Path, default=Path("derivatives"))
@@ -259,6 +262,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Escape hatch: run although an unselected upstream stage is out of "
             "date or cannot be verified. The default abort is correct; select "
             "the stale stages instead."
+        ),
+    )
+    parser.add_argument(
+        "--skip-completed",
+        action="store_true",
+        help=(
+            "Skip per-recording stages whose run_manifest.json and required outputs "
+            "are already complete and fresh for the current inputs and config."
+        ),
+    )
+    parser.add_argument(
+        "--clean-prepared-on-the-fly",
+        action="store_true",
+        help=(
+            "Delete each recording's prepared_ap/recording.dat immediately after its "
+            "postprocess stage finishes, reclaiming disk space during multi-slice runs."
         ),
     )
     parser.add_argument("--execute", action="store_true")
@@ -376,7 +395,7 @@ def stage_commands(
     quality_metrics = layout.sua / AUTOMATIC_METRICS_NAME
     single_commands = {
         "qc": prefix
-        + ["qc", *common_recording, "--events", str(args.events), "--output-dir", str(layout.qc), *config],
+        + ["qc", *common_recording, "--events", str(args.events), *pulses_flag, "--output-dir", str(layout.qc), *config],
         "scan-artifacts": prefix
         + [
             "scan-artifacts",
@@ -400,8 +419,31 @@ def stage_commands(
             channel_qc,
             "--bad-intervals",
             bad_intervals,
+            *pulses_flag,
             "--output-dir",
             str(layout.vendor_mua),
+            *config,
+        ],
+        "drift-audit": prefix
+        + [
+            "drift-audit",
+            *common_recording,
+            "--channel-qc",
+            channel_qc,
+            "--bad-intervals",
+            bad_intervals,
+            "--events",
+            str(args.events),
+            *_optional_flag(
+                "--vendor-spikes",
+                "drift-audit vendor MUA spikes",
+                layout.vendor_mua / "vendor_mua_spikes.parquet",
+                "vendor-mua",
+                selected,
+            ),
+            *pulses_flag,
+            "--output-dir",
+            str(layout.drift_audit),
             *config,
         ],
         "lfp": prefix
@@ -495,6 +537,7 @@ def stage_commands(
             prepared_binary,
             "--prepared-metadata",
             prepared_metadata,
+            *pulses_flag,
             "--output-dir",
             str(layout.sua),
             *config,
@@ -510,6 +553,7 @@ def stage_commands(
             recording_id,
             "--bad-intervals",
             bad_intervals,
+            *pulses_flag,
             "--quality-metrics",
             str(quality_metrics),
             "--quality-tiers",
@@ -528,6 +572,7 @@ def stage_commands(
             str(args.events),
             "--bad-intervals",
             bad_intervals,
+            *pulses_flag,
             "--output-dir",
             str(layout.network),
             *config,
@@ -889,7 +934,7 @@ def reviews_at_risk(selected: list[str], layouts: list[ProjectLayout]) -> list[s
 # --------------------------------------------------------------------------- #
 def _record_run(output_root: Path, entry: dict) -> None:
     path = run_provenance_path(output_root)
-    payload = {"pipeline": "maxone-mea-analysis", "runs": []}
+    payload = {"pipeline": "axonflow", "runs": []}
     if path.exists():
         try:
             existing = json.loads(path.read_text(encoding="utf-8"))
@@ -914,6 +959,96 @@ def _run(command: list[str], execute: bool) -> None:
     print(shlex.join(command), flush=True)
     if execute:
         subprocess.run(command, check=True)
+
+
+def _per_recording_stage_completed(
+    stage: str,
+    layout: ProjectLayout,
+    pipeline_config: dict,
+    pulses_path: Path | None = None,
+) -> bool:
+    """Return True iff `stage` has valid outputs and a fresh run_manifest.json."""
+    stage_spec: dict[str, tuple[Path, tuple[Path, ...]]] = {
+        "qc": (layout.qc, (layout.qc / "channel_qc.parquet", layout.qc / "qc_summary.json")),
+        "scan-artifacts": (
+            layout.artifacts,
+            (layout.artifacts / "bad_intervals.parquet", layout.artifacts / "artifact_scan_summary.json"),
+        ),
+        "drift-audit": (
+            layout.drift_audit,
+            (layout.drift_audit / "drift_audit_summary.json",),
+        ),
+        "vendor-mua": (
+            layout.vendor_mua,
+            (layout.vendor_mua / "vendor_mua_condition_rates.parquet",),
+        ),
+        "lfp": (layout.lfp, (layout.lfp / "lfp_eligibility.json",)),
+        "lfp-pac": (layout.lfp_pac, (layout.lfp_pac / "lfp_eligibility.json",)),
+        "spike-field": (layout.spike_field, (layout.spike_field / "lfp_eligibility.json",)),
+        "prepare": (
+            layout.prepared_ap,
+            (layout.prepared_ap / "recording.dat", layout.prepared_ap / "recording_metadata.json"),
+        ),
+        "sort-prepared": (
+            layout.sorting,
+            (layout.sorting / "sorting_summary.json",),
+        ),
+        "postprocess": (
+            layout.sua,
+            (layout.sua / AUTOMATIC_METRICS_NAME, layout.sua / "unit_waveform_features.parquet"),
+        ),
+        "unit-features": (
+            layout.features,
+            (layout.features / "unit_condition_features.parquet", layout.features / "sorted_unit_spikes.parquet"),
+        ),
+        "network": (
+            layout.network,
+            (layout.network / "network_condition_summary.parquet",),
+        ),
+    }
+    spec = stage_spec.get(stage)
+    if spec is None:
+        return False
+    stage_dir, required_files = spec
+    if not all(p.is_file() for p in required_files):
+        return False
+    manifest_path = run_manifest_path(stage_dir)
+    if not manifest_path.is_file():
+        return False
+    if stale_manifest_inputs(manifest_path) or stale_manifest_config(manifest_path, pipeline_config):
+        return False
+    if stage == "scan-artifacts":
+        try:
+            scan_sum = json.loads((layout.artifacts / "artifact_scan_summary.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if scan_sum.get("full_recording_scanned") is not True:
+            return False
+    if stage in {"scan-artifacts", "prepare"} and pulses_path is not None:
+        try:
+            man_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if str(pulses_path.resolve()) not in (man_data.get("input_fingerprints") or {}):
+            return False
+    if stage == "prepare":
+        try:
+            meta = json.loads((layout.prepared_ap / "recording_metadata.json").read_text(encoding="utf-8"))
+            if (layout.prepared_ap / "recording.dat").stat().st_size != int(meta.get("expected_bytes", -1)):
+                return False
+            used_sorter = str(pipeline_config.get("sorting", {}).get("primary_sorter", layout.sorter))
+            wants_native = used_sorter.startswith("kilosort") and bool(
+                pipeline_config.get("preprocessing", {}).get("kilosort_native_preprocessing", True)
+            )
+            sig_prep = str(meta.get("signal_preprocessing", ""))
+            sig_compatible = (sig_prep == "centered_masked_then_sorter_native") or (
+                (not wants_native) and sig_prep == "external_ap_filtered_referenced_masked"
+            )
+            if not sig_compatible:
+                return False
+        except (OSError, json.JSONDecodeError, ValueError):
+            return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1060,10 +1195,23 @@ def main(argv: list[str] | None = None) -> int:
         or (stage in GLOBAL_STAGES and stage != "export-waveform-review")
         or stage in LATE_RECORDING_STAGES
     }
+    at_risk_layouts = [layout_of(item) for item in recording_ids]
+    if args.skip_completed:
+        # Recordings whose review-invalidating stages are already complete and fresh
+        # will be skipped rather than regenerated, so their reviews are not at risk.
+        at_risk_layouts = [
+            lay
+            for lay in at_risk_layouts
+            if any(
+                s in selected
+                and not _per_recording_stage_completed(s, lay, pipeline_config, getattr(args, "pulses", None))
+                for s in REVIEW_INVALIDATING_STAGES
+            )
+        ]
     at_risk = (
         []
         if args.discard_manual_review
-        else reviews_at_risk(selected, [layout_of(item) for item in recording_ids])
+        else reviews_at_risk(selected, at_risk_layouts)
     )
     if at_risk:
         message = (
@@ -1078,15 +1226,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"# REVIEW AT RISK: {message}", flush=True)
 
     def execute_all() -> None:
+        from maxone_mea.io import split_recording_paths
+
         per_recording_commands: dict[str, dict[str, list[list[str]]]] = {}
         for row, recording_id in zip(recordings.itertuples(index=False), recording_ids):
-            recording_path = Path(str(row.recording_path)).expanduser()
-            if not recording_path.is_absolute():
-                recording_path = (args.recordings.parent / recording_path).resolve()
+            rec_parts = split_recording_paths(
+                str(row.recording_path), base_dir=args.recordings.parent
+            )
+            recording_path = Path(";".join(str(p) for p in rec_parts))
             commands = stage_commands(
                 args, recording_id, recording_path, pipeline_config, selected
             )
             per_recording_commands[recording_id] = commands
+            layout = layout_of(recording_id)
             for stage in STAGE_ORDER:
                 if (
                     stage not in selected
@@ -1094,6 +1246,11 @@ def main(argv: list[str] | None = None) -> int:
                     or stage in LATE_RECORDING_STAGES
                     or stage in POST_REVIEW_RECORDING_STAGES
                 ):
+                    continue
+                if args.skip_completed and _per_recording_stage_completed(
+                    stage, layout, pipeline_config, getattr(args, "pulses", None)
+                ):
+                    print(f"# SKIP (completed & fresh): {recording_id} / {stage}", flush=True)
                     continue
                 stage_command_list = commands[stage]
                 if not stage_command_list:
@@ -1103,6 +1260,15 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 for command in stage_command_list:
                     _run(command, args.execute)
+                if (
+                    stage == "postprocess"
+                    and args.clean_prepared_on_the_fly
+                    and args.execute
+                ):
+                    prep_bin = layout.prepared_ap / "recording.dat"
+                    if prep_bin.is_file():
+                        prep_bin.unlink()
+                        print(f"# CLEANED prepared binary after postprocess: {prep_bin}", flush=True)
         if "export-waveform-review" in selected:
             review_command = [
                 *command_prefix(args),
@@ -1168,8 +1334,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"review):\n     --stages {','.join(gated)}"
                     )
         for recording_id in recording_ids:
+            layout = layout_of(recording_id)
             for stage in POST_REVIEW_RECORDING_STAGES:
                 if stage not in selected:
+                    continue
+                if args.skip_completed and _per_recording_stage_completed(
+                    stage, layout, pipeline_config, getattr(args, "pulses", None)
+                ):
+                    print(f"# SKIP (completed & fresh): {recording_id} / {stage}", flush=True)
                     continue
                 for command in per_recording_commands[recording_id][stage]:
                     _run(command, args.execute)
@@ -1182,6 +1354,8 @@ def main(argv: list[str] | None = None) -> int:
                 "--config",
                 str(args.config),
             ]
+            if getattr(args, "recordings", None) is not None:
+                group_command.extend(["--recordings", str(args.recordings)])
             decisions = group_dir("waveform_review") / "manual_waveform_decisions.csv"
             if args.ignore_manual_curation:
                 group_command.append("--ignore-manual-curation")

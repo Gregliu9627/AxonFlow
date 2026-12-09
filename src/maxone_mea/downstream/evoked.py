@@ -32,6 +32,7 @@ class EvokedResponseExtractor:
         synaptic_window_ms: tuple[float, float] = (8.0, 50.0),
         psth_range_ms: tuple[float, float] = (-20.0, 60.0),
         psth_bin_ms: float = 1.0,
+        max_ppr_isi_s: float = 0.5,
     ) -> None:
         if pre_window_ms[1] >= 0 or pre_window_ms[1] <= pre_window_ms[0]:
             raise ValueError(f"pre_window_ms must lie strictly before 0 ms; got {pre_window_ms}")
@@ -42,13 +43,14 @@ class EvokedResponseExtractor:
 
         self.recording_id = str(recording_id)
         self.total_duration_s = float(total_duration_s)
-        self.shared_bad = bad_for_recording(bad_intervals, self.recording_id)
+        self.shared_bad = bad_for_recording(bad_intervals, self.recording_id, channel_ids=())
         self.pre_window_ms = (float(pre_window_ms[0]), float(pre_window_ms[1]))
         self.response_window_ms = (float(response_window_ms[0]), float(response_window_ms[1]))
         self.direct_window_ms = (float(direct_window_ms[0]), float(direct_window_ms[1]))
         self.synaptic_window_ms = (float(synaptic_window_ms[0]), float(synaptic_window_ms[1]))
         self.psth_range_ms = (float(psth_range_ms[0]), float(psth_range_ms[1]))
         self.psth_bin_ms = float(psth_bin_ms)
+        self.max_ppr_isi_s = float(max_ppr_isi_s)
 
     def _is_pulse_clean(self, t_s: float, span_pre_s: float, span_post_s: float) -> bool:
         w0 = t_s + span_pre_s
@@ -87,73 +89,203 @@ class EvokedResponseExtractor:
 
         t_col = "pulse_time_s" if "pulse_time_s" in rec_pulses.columns else "time_s"
         rec_pulses = rec_pulses.sort_values(t_col).reset_index(drop=True)
+        max_pre_blank_ms = (
+            float(pd.to_numeric(rec_pulses["blank_before_ms"], errors="coerce").max())
+            if "blank_before_ms" in rec_pulses.columns and rec_pulses["blank_before_ms"].notna().any()
+            else 0.2
+        )
         max_blank_ms = (
             float(pd.to_numeric(rec_pulses["blank_after_ms"], errors="coerce").max())
             if "blank_after_ms" in rec_pulses.columns and rec_pulses["blank_after_ms"].notna().any()
             else 1.5
         )
-        # Never allow the response window to overlap the blanked stimulus dead-zone!
-        eff_resp_start_ms = max(self.response_window_ms[0], max_blank_ms + 0.1)
-        eff_resp_stop_ms = max(eff_resp_start_ms + 1.0, self.response_window_ms[1])
-        eff_dir_start_ms = max(self.direct_window_ms[0], eff_resp_start_ms)
-        eff_dir_stop_ms = max(eff_dir_start_ms + 0.5, self.direct_window_ms[1])
-        eff_syn_start_ms = max(self.synaptic_window_ms[0], eff_dir_stop_ms)
-        eff_syn_stop_ms = max(eff_syn_start_ms + 1.0, self.synaptic_window_ms[1])
-
-        pre_span_s = min(self.pre_window_ms[0], self.psth_range_ms[0]) / 1000.0
-        post_span_s = max(eff_resp_stop_ms, self.psth_range_ms[1]) / 1000.0
-
-        # Assign pulses to events and filter masked pulses
+        # Assign pulses to events and compute original pulse rank within each train BEFORE
+        # artifact filtering (so PPR always compares true P2 / P1). Window bounds and
+        # min_ipi_ms are computed PER EVENT so a high-frequency conditioning phase never
+        # truncates 1 Hz baseline/blocker test-pulse windows in other phases.
         pulse_times = pd.to_numeric(rec_pulses[t_col], errors="coerce").to_numpy(float)
-        train_ids = (
-            rec_pulses["train_id"].astype(str).to_numpy()
-            if "train_id" in rec_pulses.columns
-            else np.array(["default_train"] * len(rec_pulses), dtype=object)
-        )
         ev_starts = rec_events["start_s"].to_numpy(float)
         ev_stops = rec_events["stop_s"].to_numpy(float)
         ev_idx = np.searchsorted(ev_starts, pulse_times, side="right") - 1
         in_ev = (ev_idx >= 0) & (ev_idx < len(rec_events))
         in_ev &= pulse_times < ev_stops[np.clip(ev_idx, 0, len(rec_events) - 1)]
 
-        clean_flags = np.array(
-            [bool(in_ev[i]) and self._is_pulse_clean(float(pulse_times[i]), pre_span_s, post_span_s) for i in range(len(pulse_times))],
-            dtype=bool,
-        )
         rec_pulses["_event_idx"] = np.where(in_ev, ev_idx, -1)
-        rec_pulses["_is_clean"] = clean_flags
+        if "train_id" in rec_pulses.columns:
+            raw_train = rec_pulses["train_id"].where(rec_pulses["train_id"].notna(), "default").astype(str).str.strip()
+            raw_train = raw_train.where(raw_train.ne("") & raw_train.str.lower().ne("nan"), "default")
+        else:
+            raw_train = pd.Series("default", index=rec_pulses.index, dtype=object)
+        # Segment generic or multi-trial pulse buckets into individual trains whenever
+        # consecutive pulses are separated by > max_ppr_isi_s so H5 hardware pulse lists
+        # (all sharing train_id="h5_events") evaluate every paired-pulse trial and never
+        # pair isolated single pulses (e.g. 0.1 Hz) across multi-second gaps.
+        seg_train_keys = np.empty(len(rec_pulses), dtype=object)
+        for (_, tr_key), grp_idx in rec_pulses.groupby([rec_pulses["_event_idx"], raw_train], sort=False).groups.items():
+            pos_arr = np.asarray(list(grp_idx), dtype=int)
+            t_arr = pulse_times[pos_arr]
+            sub_idx = 0
+            seg_train_keys[pos_arr[0]] = f"{tr_key}__seg{sub_idx}"
+            for k_i in range(1, len(pos_arr)):
+                if (
+                    np.isfinite(t_arr[k_i])
+                    and np.isfinite(t_arr[k_i - 1])
+                    and (t_arr[k_i] - t_arr[k_i - 1]) > self.max_ppr_isi_s + 1e-9
+                ):
+                    sub_idx += 1
+                seg_train_keys[pos_arr[k_i]] = f"{tr_key}__seg{sub_idx}"
+        rec_pulses["_train_key"] = seg_train_keys
+        rec_pulses["_train_pulse_rank"] = rec_pulses.groupby(
+            ["_event_idx", "_train_key"], sort=False
+        ).cumcount()
 
         psth_edges_ms = np.arange(
             self.psth_range_ms[0], self.psth_range_ms[1] + 0.5 * self.psth_bin_ms, self.psth_bin_ms
         )
         psth_centers_ms = 0.5 * (psth_edges_ms[:-1] + psth_edges_ms[1:])
         bin_s = self.psth_bin_ms / 1000.0
-        pre_dur_s = (self.pre_window_ms[1] - self.pre_window_ms[0]) / 1000.0
-        resp_dur_s = (eff_resp_stop_ms - eff_resp_start_ms) / 1000.0
-        dir_dur_s = (eff_dir_stop_ms - eff_dir_start_ms) / 1000.0
-        syn_dur_s = (eff_syn_stop_ms - eff_syn_start_ms) / 1000.0
 
         entities = [str(k) for k in entity_spikes.keys()]
         sorted_trains = {str(k): np.sort(np.asarray(v, dtype=float)) for k, v in entity_spikes.items()}
 
+        psth_cols = [
+            "recording_id",
+            "event_id",
+            "phase",
+            entity_column,
+            "bin_center_ms",
+            "in_stimulus_blank",
+            "rate_hz",
+            "net_rate_hz",
+        ]
+        metric_cols = [
+            "recording_id",
+            "event_id",
+            "phase",
+            "condition",
+            entity_column,
+            "n_scheduled_pulses",
+            "n_clean_pulses",
+            "response_probability",
+            "net_response_probability",
+            "pre_pulse_rate_hz",
+            "evoked_rate_hz",
+            "net_evoked_rate_hz",
+            "direct_net_rate_hz",
+            "synaptic_net_rate_hz",
+            "peak_psth_hz",
+            "first_spike_latency_median_ms",
+            "first_spike_jitter_iqr_ms",
+            "paired_pulse_ratio",
+        ]
+        summary_cols = [
+            "recording_id",
+            "event_id",
+            "phase",
+            "condition",
+            "n_entities",
+            "n_scheduled_pulses",
+            "n_clean_pulses",
+            "recruited_entity_fraction",
+            "mean_net_evoked_rate_hz",
+            "median_response_probability",
+            "mean_direct_net_rate_hz",
+            "mean_synaptic_net_rate_hz",
+            "median_first_spike_latency_ms",
+            "median_first_spike_jitter_iqr_ms",
+        ]
         psth_rows: list[dict[str, Any]] = []
         metric_rows: list[dict[str, Any]] = []
         summary_rows: list[dict[str, Any]] = []
 
+        all_sorted_pulse_times = np.sort(pulse_times[np.isfinite(pulse_times)])
+
         for e_pos, ev_row in enumerate(rec_events.to_dict(orient="records")):
-            ev_pulses = rec_pulses.loc[rec_pulses["_event_idx"] == e_pos]
+            ev_pulses = rec_pulses.loc[rec_pulses["_event_idx"] == e_pos].copy()
             if ev_pulses.empty:
                 # Phase had no scheduled stimulation pulses at all
                 continue
-            clean_p = ev_pulses.loc[ev_pulses["_is_clean"]]
+
+            # Compute per-event minimum inter-pulse interval so response windows do not
+            # bleed into adjacent blanked pulses without cross-phase truncation.
+            ev_ipi_candidates: list[float] = []
+            for _, t_grp in ev_pulses.groupby("_train_key", sort=False):
+                tt = np.sort(pd.to_numeric(t_grp[t_col], errors="coerce").dropna().to_numpy(float))
+                if len(tt) >= 2:
+                    diffs_ms = np.diff(tt) * 1000.0
+                    pos_diffs = diffs_ms[diffs_ms > 0]
+                    if len(pos_diffs):
+                        ev_ipi_candidates.append(float(np.min(pos_diffs)))
+            if not ev_ipi_candidates:
+                tt_all = np.sort(pd.to_numeric(ev_pulses[t_col], errors="coerce").dropna().to_numpy(float))
+                if len(tt_all) >= 2:
+                    diffs_ms = np.diff(tt_all) * 1000.0
+                    pos_diffs = diffs_ms[diffs_ms > 0]
+                    if len(pos_diffs):
+                        ev_ipi_candidates.append(float(np.min(pos_diffs)))
+            min_ipi_ms = min(ev_ipi_candidates) if ev_ipi_candidates else float("inf")
+
+            eff_resp_start_ms = max(self.response_window_ms[0], max_blank_ms + 0.1)
+            max_post_ms = (min_ipi_ms - max_pre_blank_ms - 0.1) if np.isfinite(min_ipi_ms) else float("inf")
+            eff_resp_stop_ms = min(self.response_window_ms[1], max_post_ms)
+            resp_observable = eff_resp_stop_ms > eff_resp_start_ms
+            eff_dir_start_ms = max(self.direct_window_ms[0], eff_resp_start_ms)
+            eff_dir_stop_ms = min(self.direct_window_ms[1], eff_resp_stop_ms)
+            dir_observable = eff_dir_stop_ms > eff_dir_start_ms
+            eff_syn_start_ms = max(self.synaptic_window_ms[0], eff_dir_stop_ms if dir_observable else eff_resp_start_ms)
+            eff_syn_stop_ms = min(self.synaptic_window_ms[1], eff_resp_stop_ms)
+            syn_observable = eff_syn_stop_ms > eff_syn_start_ms
+
+            eff_pre_end_ms = min(self.pre_window_ms[1], -(max_pre_blank_ms + 0.1))
+            eff_pre_start_ms = self.pre_window_ms[0]
+            if eff_pre_start_ms >= eff_pre_end_ms:
+                eff_pre_start_ms = eff_pre_end_ms - 1.0
+
+            pre_span_s = min(eff_pre_start_ms, self.psth_range_ms[0]) / 1000.0
+            post_span_s = max(eff_resp_stop_ms if resp_observable else eff_resp_start_ms, self.psth_range_ms[1]) / 1000.0
+            pre_dur_s = (eff_pre_end_ms - eff_pre_start_ms) / 1000.0
+            resp_dur_s = (eff_resp_stop_ms - eff_resp_start_ms) / 1000.0 if resp_observable else 0.0
+            dir_dur_s = (eff_dir_stop_ms - eff_dir_start_ms) / 1000.0 if dir_observable else 0.0
+            syn_dur_s = (eff_syn_stop_ms - eff_syn_start_ms) / 1000.0 if syn_observable else 0.0
+
+            ev_p_times = pd.to_numeric(ev_pulses[t_col], errors="coerce").to_numpy(float)
+            ev_clean_flags = np.array(
+                [self._is_pulse_clean(float(tp), pre_span_s, post_span_s) for tp in ev_p_times],
+                dtype=bool,
+            )
+            clean_p = ev_pulses.loc[ev_clean_flags]
             n_total_p = len(ev_pulses)
             n_clean_p = len(clean_p)
             c_times = pd.to_numeric(clean_p[t_col], errors="coerce").to_numpy(float)
-            c_trains = (
-                clean_p["train_id"].astype(str).to_numpy()
-                if "train_id" in clean_p.columns
-                else np.array(["default"] * n_clean_p, dtype=object)
-            )
+            c_trains = clean_p["_train_key"].to_numpy()
+            c_ranks = clean_p["_train_pulse_rank"].to_numpy(int)
+
+            # Identify pulses whose pre-pulse baseline window is free from any preceding
+            # pulse's evoked response window (prevents >=20 Hz intra-train contamination).
+            min_clear_before_s = (abs(eff_pre_start_ms) + float(self.response_window_ms[1])) / 1000.0
+            pre_eligible_mask = np.ones(n_clean_p, dtype=bool)
+            for p_i, tp in enumerate(c_times):
+                prev_pos = int(np.searchsorted(all_sorted_pulse_times, tp, side="left")) - 1
+                if prev_pos >= 0 and (tp - float(all_sorted_pulse_times[prev_pos])) < min_clear_before_s - 1e-9:
+                    pre_eligible_mask[p_i] = False
+            if n_clean_p > 0 and not np.any(pre_eligible_mask):
+                # Fallback if all pulses are densely packed: clip the first pulse's pre-window
+                # strictly after the preceding pulse's evoked response window; if <5 ms remains,
+                # leave pre-pulse baseline unobservable (NaN) rather than sampling evoked spikes.
+                prev_pos0 = int(np.searchsorted(all_sorted_pulse_times, c_times[0], side="left")) - 1
+                if prev_pos0 >= 0:
+                    prev_gap_ms = (float(c_times[0]) - float(all_sorted_pulse_times[prev_pos0])) * 1000.0
+                    eff_pre_start_ms_first = max(
+                        eff_pre_start_ms,
+                        -(prev_gap_ms - float(self.response_window_ms[1])),
+                    )
+                else:
+                    eff_pre_start_ms_first = eff_pre_start_ms
+                if (eff_pre_end_ms - eff_pre_start_ms_first) >= 5.0:
+                    eff_pre_start_ms = eff_pre_start_ms_first
+                    pre_dur_s = (eff_pre_end_ms - eff_pre_start_ms) / 1000.0
+                    pre_eligible_mask[0] = True
+            n_pre_pulses = int(np.count_nonzero(pre_eligible_mask))
 
             phase_entity_rows: list[dict[str, Any]] = []
             for ent_id in entities:
@@ -198,13 +330,26 @@ class EvokedResponseExtractor:
                     rel_ms = (spikes[i0:i1] - tp) * 1000.0
                     rel_ms_all.append(rel_ms)
 
-                    n_pre = int(np.count_nonzero((rel_ms >= self.pre_window_ms[0]) & (rel_ms < self.pre_window_ms[1])))
-                    resp_spikes = rel_ms[(rel_ms >= eff_resp_start_ms) & (rel_ms < eff_resp_stop_ms)]
-                    n_resp = len(resp_spikes)
-                    n_dir = int(np.count_nonzero((rel_ms >= eff_dir_start_ms) & (rel_ms < eff_dir_stop_ms)))
-                    n_syn = int(np.count_nonzero((rel_ms >= eff_syn_start_ms) & (rel_ms < eff_syn_stop_ms)))
+                    if pre_eligible_mask[p_i]:
+                        n_pre = int(np.count_nonzero((rel_ms >= eff_pre_start_ms) & (rel_ms < eff_pre_end_ms)))
+                        n_pre_total += n_pre
+                    if resp_observable:
+                        resp_spikes = rel_ms[(rel_ms >= eff_resp_start_ms) & (rel_ms < eff_resp_stop_ms)]
+                        n_resp = len(resp_spikes)
+                    else:
+                        resp_spikes = np.empty(0, dtype=float)
+                        n_resp = 0
+                    n_dir = (
+                        int(np.count_nonzero((rel_ms >= eff_dir_start_ms) & (rel_ms < eff_dir_stop_ms)))
+                        if dir_observable
+                        else 0
+                    )
+                    n_syn = (
+                        int(np.count_nonzero((rel_ms >= eff_syn_start_ms) & (rel_ms < eff_syn_stop_ms)))
+                        if syn_observable
+                        else 0
+                    )
 
-                    n_pre_total += n_pre
                     n_resp_total += n_resp
                     n_dir_total += n_dir
                     n_syn_total += n_syn
@@ -217,16 +362,20 @@ class EvokedResponseExtractor:
                 hist_counts, _ = np.histogram(pooled_rel, bins=psth_edges_ms)
                 psth_hz = hist_counts.astype(float) / (n_clean_p * bin_s)
                 # Zero out blanked stimulus core bins in PSTH explicitly as NaN
-                in_blank = (psth_centers_ms > -0.2) & (psth_centers_ms < eff_resp_start_ms)
+                in_blank = (psth_centers_ms > -max_pre_blank_ms) & (psth_centers_ms < eff_resp_start_ms)
                 psth_hz_clean = np.where(in_blank, np.nan, psth_hz)
 
-                pre_rate = n_pre_total / (n_clean_p * pre_dur_s)
-                evoked_rate = n_resp_total / (n_clean_p * resp_dur_s)
-                dir_rate = n_dir_total / (n_clean_p * dir_dur_s)
-                syn_rate = n_syn_total / (n_clean_p * syn_dur_s)
-                resp_prob = n_responded / n_clean_p
-                spont_prob = 1.0 - float(np.exp(-pre_rate * resp_dur_s))
-                net_prob = resp_prob - spont_prob
+                pre_rate = n_pre_total / (n_pre_pulses * pre_dur_s) if n_pre_pulses > 0 and pre_dur_s > 0 else np.nan
+                evoked_rate = n_resp_total / (n_clean_p * resp_dur_s) if resp_observable else np.nan
+                dir_rate = n_dir_total / (n_clean_p * dir_dur_s) if dir_observable else np.nan
+                syn_rate = n_syn_total / (n_clean_p * syn_dur_s) if syn_observable else np.nan
+                resp_prob = (n_responded / n_clean_p) if resp_observable else np.nan
+                spont_prob = (
+                    (1.0 - float(np.exp(-pre_rate * resp_dur_s)))
+                    if (resp_observable and np.isfinite(pre_rate))
+                    else np.nan
+                )
+                net_prob = (resp_prob - spont_prob) if (np.isfinite(resp_prob) and np.isfinite(spont_prob)) else np.nan
 
                 for b_center, raw_hz, cln_hz in zip(psth_centers_ms, psth_hz, psth_hz_clean):
                     psth_rows.append(
@@ -242,17 +391,29 @@ class EvokedResponseExtractor:
                         }
                     )
 
-                # Paired-pulse ratio (P2 / P1) across trains with >= 2 clean pulses
+                # Paired-pulse ratio (exact P2 / P1 using pre-filter train ranks within max_ppr_isi_s)
                 p1_list, p2_list = [], []
                 for _, grp_idx in pd.Series(range(n_clean_p)).groupby(c_trains, sort=False):
                     idxs = grp_idx.to_numpy(int)
-                    if len(idxs) >= 2:
-                        p1_list.append(pulse_evoked_counts[idxs[0]])
-                        p2_list.append(pulse_evoked_counts[idxs[1]])
+                    rank_to_idx = {int(c_ranks[i]): int(i) for i in idxs}
+                    if 0 in rank_to_idx and 1 in rank_to_idx:
+                        i0_p, i1_p = rank_to_idx[0], rank_to_idx[1]
+                        dt_ppr = float(c_times[i1_p] - c_times[i0_p])
+                        if 0.0 < dt_ppr <= self.max_ppr_isi_s + 1e-9:
+                            p1_list.append(pulse_evoked_counts[i0_p])
+                            p2_list.append(pulse_evoked_counts[i1_p])
                 if p1_list and np.sum(p1_list) > 0:
                     ppr = float(np.mean(p2_list) / np.mean(p1_list))
                 else:
                     ppr = float("nan")
+
+                in_resp_psth = (psth_centers_ms >= eff_resp_start_ms) & (psth_centers_ms <= eff_resp_stop_ms)
+                resp_psth_vals = psth_hz_clean[in_resp_psth] if resp_observable else np.empty(0, dtype=float)
+                peak_psth_val = (
+                    float(np.nanmax(resp_psth_vals))
+                    if (resp_observable and len(resp_psth_vals) > 0 and np.isfinite(resp_psth_vals).any())
+                    else np.nan
+                )
 
                 lat_med = float(np.median(first_lats_ms)) if first_lats_ms else float("nan")
                 lat_iqr = (
@@ -275,7 +436,7 @@ class EvokedResponseExtractor:
                     "net_evoked_rate_hz": evoked_rate - pre_rate,
                     "direct_net_rate_hz": dir_rate - pre_rate,
                     "synaptic_net_rate_hz": syn_rate - pre_rate,
-                    "peak_psth_hz": float(np.nanmax(psth_hz_clean)) if np.isfinite(psth_hz_clean).any() else np.nan,
+                    "peak_psth_hz": peak_psth_val,
                     "first_spike_latency_median_ms": lat_med,
                     "first_spike_jitter_iqr_ms": lat_iqr,
                     "paired_pulse_ratio": ppr,
@@ -283,8 +444,18 @@ class EvokedResponseExtractor:
                 metric_rows.append(ent_rec)
                 phase_entity_rows.append(ent_rec)
 
-            ph_df = pd.DataFrame(phase_entity_rows)
-            recruited = ph_df["net_response_probability"] >= float(recruited_net_prob_min)
+            ph_df = pd.DataFrame(phase_entity_rows, columns=metric_cols)
+            has_ent = n_clean_p > 0 and len(ph_df) > 0
+            valid_net_prob = (
+                pd.to_numeric(ph_df["net_response_probability"], errors="coerce").dropna()
+                if has_ent
+                else pd.Series(dtype=float)
+            )
+            recruited_frac = (
+                float((valid_net_prob >= float(recruited_net_prob_min)).mean())
+                if len(valid_net_prob) > 0
+                else np.nan
+            )
             summary_rows.append(
                 {
                     "recording_id": self.recording_id,
@@ -294,17 +465,21 @@ class EvokedResponseExtractor:
                     "n_entities": len(ph_df),
                     "n_scheduled_pulses": n_total_p,
                     "n_clean_pulses": n_clean_p,
-                    "recruited_entity_fraction": float(recruited.mean()) if n_clean_p > 0 and len(ph_df) else np.nan,
-                    "mean_net_evoked_rate_hz": float(ph_df["net_evoked_rate_hz"].mean()) if n_clean_p > 0 else np.nan,
-                    "median_response_probability": float(ph_df["response_probability"].median()) if n_clean_p > 0 else np.nan,
-                    "mean_direct_net_rate_hz": float(ph_df["direct_net_rate_hz"].mean()) if n_clean_p > 0 else np.nan,
-                    "mean_synaptic_net_rate_hz": float(ph_df["synaptic_net_rate_hz"].mean()) if n_clean_p > 0 else np.nan,
-                    "median_first_spike_latency_ms": float(ph_df["first_spike_latency_median_ms"].median()) if n_clean_p > 0 else np.nan,
-                    "median_first_spike_jitter_iqr_ms": float(ph_df["first_spike_jitter_iqr_ms"].median()) if n_clean_p > 0 else np.nan,
+                    "recruited_entity_fraction": recruited_frac,
+                    "mean_net_evoked_rate_hz": float(ph_df["net_evoked_rate_hz"].mean()) if (has_ent and ph_df["net_evoked_rate_hz"].notna().any()) else np.nan,
+                    "median_response_probability": float(ph_df["response_probability"].median()) if (has_ent and ph_df["response_probability"].notna().any()) else np.nan,
+                    "mean_direct_net_rate_hz": float(ph_df["direct_net_rate_hz"].mean()) if (has_ent and ph_df["direct_net_rate_hz"].notna().any()) else np.nan,
+                    "mean_synaptic_net_rate_hz": float(ph_df["synaptic_net_rate_hz"].mean()) if (has_ent and ph_df["synaptic_net_rate_hz"].notna().any()) else np.nan,
+                    "median_first_spike_latency_ms": float(ph_df["first_spike_latency_median_ms"].median()) if (has_ent and ph_df["first_spike_latency_median_ms"].notna().any()) else np.nan,
+                    "median_first_spike_jitter_iqr_ms": float(ph_df["first_spike_jitter_iqr_ms"].median()) if (has_ent and ph_df["first_spike_jitter_iqr_ms"].notna().any()) else np.nan,
                 }
             )
 
-        return pd.DataFrame(psth_rows), pd.DataFrame(metric_rows), pd.DataFrame(summary_rows)
+        return (
+            pd.DataFrame(psth_rows, columns=psth_cols),
+            pd.DataFrame(metric_rows, columns=metric_cols),
+            pd.DataFrame(summary_rows, columns=summary_cols),
+        )
 
 
 class ChallengeKineticsExtractor:
@@ -406,11 +581,14 @@ class ChallengeKineticsExtractor:
 
             chal_ent_records: list[dict[str, Any]] = []
             for ent_id, grp in measured_bins.sort_values("start_s").groupby(entity_column, sort=False, observed=True):
-                pre_rate = (
-                    float(pre_meas.loc[str(ent_id), "firing_rate_hz"])
-                    if not pre_meas.empty and str(ent_id) in pre_meas.index and pd.notna(pre_meas.loc[str(ent_id), "firing_rate_hz"])
-                    else 0.0
-                )
+                if not prior.empty:
+                    if not pre_meas.empty and str(ent_id) in pre_meas.index:
+                        raw_pre = pre_meas.loc[str(ent_id), "firing_rate_hz"]
+                        pre_rate = float(raw_pre) if pd.notna(raw_pre) else float("nan")
+                    else:
+                        pre_rate = float("nan")
+                else:
+                    pre_rate = 0.0
                 est = grp.loc[grp["estimable"] & grp["firing_rate_hz"].notna()]
                 if est.empty:
                     rec_d = {
@@ -426,8 +604,8 @@ class ChallengeKineticsExtractor:
                         "onset_latency_s": np.nan,
                         "time_to_peak_s": np.nan,
                         "net_auc_spikes": np.nan,
-                        "recruited": False,
-                        "depolarization_block_detected": False,
+                        "recruited": np.nan,
+                        "depolarization_block_detected": np.nan,
                         "depolarization_block_onset_s": np.nan,
                     }
                     ent_rows.append(rec_d)
@@ -440,24 +618,32 @@ class ChallengeKineticsExtractor:
 
                 pk_pos = int(np.argmax(rates))
                 pk_rate = float(rates[pk_pos])
-                net_pk = pk_rate - pre_rate
                 t_peak = float(rel_times[pk_pos])
-                recruited = bool(net_pk >= self.min_recruitment_delta_hz)
-
-                half_thr = pre_rate + max(self.min_recruitment_delta_hz, 0.5 * net_pk)
-                above = np.flatnonzero(rates >= half_thr)
-                onset_s = float(rel_times[int(above[0])]) if recruited and len(above) else float("nan")
-
-                # Mask-weighted net positive AUC (excess spikes evoked above pre-challenge rate)
-                net_auc = float(np.sum(np.maximum(0.0, rates - pre_rate) * val_durs))
-
-                # Depolarization block: unit was recruited to a strong peak, then collapsed below 20% of peak later in challenge
-                post_peak_rates = rates[pk_pos + 1 :]
-                post_peak_times = rel_times[pk_pos + 1 :]
-                block_thresh = max(0.1, self.depolarization_block_drop_ratio * pk_rate)
-                collapsed = np.flatnonzero(post_peak_rates <= block_thresh)
-                dep_block = bool(recruited and pk_rate >= 2.0 and len(collapsed) >= 1)
-                dep_onset_s = float(post_peak_times[int(collapsed[0])]) if dep_block else float("nan")
+                if np.isfinite(pre_rate):
+                    net_pk = pk_rate - pre_rate
+                    fold_pk = (pk_rate + 0.05) / (pre_rate + 0.05)
+                    recruited: bool | float = bool(net_pk >= self.min_recruitment_delta_hz)
+                    half_thr = pre_rate + max(self.min_recruitment_delta_hz, 0.5 * net_pk)
+                    above = np.flatnonzero(rates >= half_thr)
+                    onset_s = float(rel_times[int(above[0])]) if recruited and len(above) else float("nan")
+                    # Mask-weighted net positive AUC (excess spikes evoked above pre-challenge rate)
+                    net_auc = float(np.sum(np.maximum(0.0, rates - pre_rate) * val_durs))
+                    # Depolarization block: unit was recruited to a strong peak, then collapsed below 20% of peak later in challenge
+                    post_peak_rates = rates[pk_pos + 1 :]
+                    post_peak_times = rel_times[pk_pos + 1 :]
+                    block_thresh = max(0.1, self.depolarization_block_drop_ratio * pk_rate)
+                    collapsed = np.flatnonzero(post_peak_rates <= block_thresh)
+                    dep_block: bool | float = bool(recruited and pk_rate >= 2.0 and len(collapsed) >= 1)
+                    dep_onset_s = float(post_peak_times[int(collapsed[0])]) if dep_block else float("nan")
+                else:
+                    # Pre-challenge baseline was completely masked; keep net/fold/recruitment/block honestly NaN
+                    net_pk = float("nan")
+                    fold_pk = float("nan")
+                    recruited = float("nan")
+                    onset_s = float("nan")
+                    net_auc = float("nan")
+                    dep_block = float("nan")
+                    dep_onset_s = float("nan")
 
                 rec_d = {
                     "recording_id": self.clock.recording_id,
@@ -468,7 +654,7 @@ class ChallengeKineticsExtractor:
                     "pre_challenge_rate_hz": pre_rate,
                     "peak_rate_hz": pk_rate,
                     "net_peak_rate_hz": net_pk,
-                    "fold_peak_over_pre": (pk_rate + 0.05) / (pre_rate + 0.05),
+                    "fold_peak_over_pre": fold_pk,
                     "onset_latency_s": onset_s,
                     "time_to_peak_s": t_peak,
                     "net_auc_spikes": net_auc,
@@ -479,7 +665,40 @@ class ChallengeKineticsExtractor:
                 ent_rows.append(rec_d)
                 chal_ent_records.append(rec_d)
 
-            ce_df = pd.DataFrame(chal_ent_records)
+            ent_cols = [
+                "recording_id",
+                "challenge_event_id",
+                "phase",
+                "condition",
+                entity_column,
+                "pre_challenge_rate_hz",
+                "peak_rate_hz",
+                "net_peak_rate_hz",
+                "fold_peak_over_pre",
+                "onset_latency_s",
+                "time_to_peak_s",
+                "net_auc_spikes",
+                "recruited",
+                "depolarization_block_detected",
+                "depolarization_block_onset_s",
+            ]
+            ce_df = pd.DataFrame(chal_ent_records, columns=ent_cols)
+            has_ce = len(ce_df) > 0
+            rec_num = (
+                pd.to_numeric(ce_df["recruited"].map(lambda v: float(v) if pd.notna(v) else np.nan), errors="coerce").dropna()
+                if has_ce
+                else pd.Series(dtype=float)
+            )
+            dep_num = (
+                pd.to_numeric(ce_df["depolarization_block_detected"].map(lambda v: float(v) if pd.notna(v) else np.nan), errors="coerce").dropna()
+                if has_ce
+                else pd.Series(dtype=float)
+            )
+            rec_true = (
+                ce_df["recruited"].map(lambda v: bool(v) if pd.notna(v) else False)
+                if has_ce
+                else pd.Series(dtype=bool)
+            )
             sum_rows.append(
                 {
                     "recording_id": self.clock.recording_id,
@@ -487,19 +706,49 @@ class ChallengeKineticsExtractor:
                     "phase": c_phase,
                     "condition": c_cond,
                     "n_entities": len(ce_df),
-                    "recruited_entity_fraction": float(ce_df["recruited"].mean()) if len(ce_df) else np.nan,
-                    "depolarization_block_entity_fraction": float(ce_df["depolarization_block_detected"].mean()) if len(ce_df) else np.nan,
-                    "mean_peak_rate_hz": float(ce_df["peak_rate_hz"].mean()),
-                    "median_net_peak_rate_hz": float(ce_df["net_peak_rate_hz"].median()),
-                    "mean_net_auc_spikes": float(ce_df["net_auc_spikes"].mean()),
-                    "median_onset_latency_s": float(ce_df.loc[ce_df["recruited"], "onset_latency_s"].median())
-                    if ce_df["recruited"].any()
+                    "recruited_entity_fraction": float(rec_num.mean()) if len(rec_num) > 0 else np.nan,
+                    "depolarization_block_entity_fraction": float(dep_num.mean()) if len(dep_num) > 0 else np.nan,
+                    "mean_peak_rate_hz": float(ce_df["peak_rate_hz"].mean()) if (has_ce and ce_df["peak_rate_hz"].notna().any()) else np.nan,
+                    "median_net_peak_rate_hz": float(ce_df["net_peak_rate_hz"].median()) if (has_ce and ce_df["net_peak_rate_hz"].notna().any()) else np.nan,
+                    "mean_net_auc_spikes": float(ce_df["net_auc_spikes"].mean()) if (has_ce and ce_df["net_auc_spikes"].notna().any()) else np.nan,
+                    "median_onset_latency_s": float(ce_df.loc[rec_true, "onset_latency_s"].median())
+                    if (has_ce and rec_true.any() and ce_df.loc[rec_true, "onset_latency_s"].notna().any())
                     else np.nan,
                 }
             )
 
+        ent_schema = [
+            "recording_id",
+            "challenge_event_id",
+            "phase",
+            "condition",
+            entity_column,
+            "pre_challenge_rate_hz",
+            "peak_rate_hz",
+            "net_peak_rate_hz",
+            "fold_peak_over_pre",
+            "onset_latency_s",
+            "time_to_peak_s",
+            "net_auc_spikes",
+            "recruited",
+            "depolarization_block_detected",
+            "depolarization_block_onset_s",
+        ]
+        sum_schema = [
+            "recording_id",
+            "challenge_event_id",
+            "phase",
+            "condition",
+            "n_entities",
+            "recruited_entity_fraction",
+            "depolarization_block_entity_fraction",
+            "mean_peak_rate_hz",
+            "median_net_peak_rate_hz",
+            "mean_net_auc_spikes",
+            "median_onset_latency_s",
+        ]
         return (
             pd.concat(tc_parts, ignore_index=True) if tc_parts else pd.DataFrame(),
-            pd.DataFrame(ent_rows),
-            pd.DataFrame(sum_rows),
+            pd.DataFrame(ent_rows, columns=ent_schema),
+            pd.DataFrame(sum_rows, columns=sum_schema),
         )

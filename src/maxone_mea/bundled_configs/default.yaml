@@ -65,6 +65,7 @@ artifact_scan:
   # failures are blanked; review candidate bins before expanding this list.
   hard_mask_candidate_reasons:
     - saturation
+    - flat_top_clipping
   merge_gap_s: 0.05
   pad_before_s: 0.01
   pad_after_s: 0.02
@@ -87,6 +88,7 @@ preprocessing:
   center_before_native_sorter: true
   centering_seed: 20260715
   native_sorter_dtype: int16
+  filtered_sorter_dtype: float32
 
 drift_audit:
   window_s: 60.0
@@ -599,7 +601,7 @@ spike_field:
   # The field is read from the nearest channel at least this far from the
   # unit's own electrode: a spike leaks into the low-pass signal of the
   # electrode that recorded it and would manufacture locking in every band.
-  min_field_distance_um: 50.0
+  min_field_distance_um: 100.0
   max_field_distance_um: 300.0
   # Circular shifts of the field phase against the spike train within a window.
   n_surrogates: 200

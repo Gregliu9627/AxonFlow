@@ -17,10 +17,14 @@ even when ``openpyxl`` is not installed in the host environment.
 
 from __future__ import annotations
 
+import datetime
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
+import warnings
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
@@ -32,8 +36,40 @@ import yaml
 
 from ..config import bundled_config_path
 from ..contracts import read_table, validate_analysis_contracts
-from ..io import DATASTORE, inspect_maxwell_h5
+from ..io import _discover_maxwell_datastore, inspect_maxwell_h5, load_recording, split_recording_paths
+from ..provenance import full_sha256
 from ..stim_blanking import resolve_stimulus_pulses
+
+_MAX_XLSX_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB uncompressed zip member safety cap
+_TEXT_PROTECTED_COLS = {
+    "recording_id",
+    "subject_id",
+    "slice_id",
+    "experimental_unit_id",
+    "event_id",
+    "train_id",
+    "group",
+    "treatment_arm",
+    "start_time",
+    "stop_time",
+    "pulse_time_s",
+}
+_TIME_GUARD_COLS = {"start_time", "stop_time", "pulse_time_s", "start_s", "stop_s"}
+
+
+def _clean_str(value: object, default: str = "") -> str:
+    """Safely coerce spreadsheet cells to stripped text, never turning NaN/None into 'nan'/'None'."""
+    if value is None:
+        return default
+    try:
+        if pd.isna(value):
+            return default
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "none", "<na>"}:
+        return default
+    return text
 
 VALID_PHASE_ROLES = (
     "baseline",
@@ -61,6 +97,12 @@ def parse_flexible_time_spec(
     """Convert human-friendly time entry into exact seconds."""
     if value is None or (isinstance(value, float) and np.isnan(value)):
         raise ValueError("Time value is empty/missing")
+    if isinstance(value, (datetime.time, datetime.datetime)):
+        raise ValueError(
+            f"Refusing Excel clock-time value {value!r}: Excel auto-converts 'MM:SS' (e.g. '20:00') "
+            "into 'HH:MM:SS' (20 hours = 72000s!). Enter seconds (e.g. 1200), minutes ('20m'), "
+            "or format the cell as Text ('@') before typing."
+        )
     if isinstance(value, (int, float, np.integer, np.floating)):
         val = float(value)
         if not np.isfinite(val) or val < 0:
@@ -88,7 +130,7 @@ def parse_flexible_time_spec(
     match = _UNIT_RE.match(text)
     if not match:
         raise ValueError(
-            f"Cannot parse time {text!r}; use seconds (e.g. 1200), minutes ('20m'), MM:SS ('20:00'), or 'END'"
+            f"Cannot parse time {text!r}; use seconds (e.g. 1200), minutes ('20m'), hours ('1.5h'), or 'END'"
         )
     number = float(match.group(1))
     if number < 0:
@@ -138,6 +180,9 @@ def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
                 ws = writer.sheets[name]
                 for col_idx, col_name in enumerate(df.columns, start=1):
                     col_letter = _col_letter(col_idx - 1)
+                    if str(col_name) in _TEXT_PROTECTED_COLS:
+                        for r_idx in range(1, max(len(df) + 52, 60)):
+                            ws.cell(row=r_idx, column=col_idx).number_format = "@"
                     max_len = max(
                         [len(str(col_name))]
                         + [len(str(v)) for v in df[col_name].head(50).tolist() if pd.notna(v)]
@@ -206,7 +251,7 @@ def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
             )
             rows_xml.append(f'<row r="1">{header_cells}</row>')
             # Data rows
-            force_text_cols = {"recording_id", "subject_id", "slice_id", "experimental_unit_id", "event_id", "train_id"}
+            force_text_cols = set(_TEXT_PROTECTED_COLS)
             for r_idx, row in enumerate(df.itertuples(index=False), start=2):
                 cells: list[str] = []
                 for c_idx, (col_name, val) in enumerate(zip(df.columns, row)):
@@ -231,11 +276,98 @@ def write_excel_workbook(path: Path, sheets: dict[str, pd.DataFrame]) -> None:
             )
 
 
-def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
+def _assert_safe_xml_bytes(member_name: str, data: bytes) -> None:
+    """Reject XML DOCTYPE and ENTITY declarations across UTF-8, UTF-16, and UTF-32 encodings."""
+    from xml.parsers import expat
+
+    def _reject_doctype(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError(
+            f"Refusing to parse .xlsx XML member {member_name!r} containing unsafe DOCTYPE/ENTITY declaration"
+        )
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _reject_doctype
+    parser.EntityDeclHandler = _reject_doctype
+    parser.UnparsedEntityDeclHandler = _reject_doctype
+    try:
+        parser.Parse(data, True)
+    except ValueError:
+        raise
+    except expat.ExpatError:
+        for enc in ("utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                txt = data.decode(enc, errors="ignore").lower()
+                if "<!doctype" in txt or "<!entity" in txt:
+                    raise ValueError(
+                        f"Refusing to parse .xlsx XML member {member_name!r} containing unsafe DOCTYPE/ENTITY declaration"
+                    )
+            except ValueError:
+                raise
+            except Exception:
+                continue
+
+
+def _preflight_audit_xlsx_zip(path: Path) -> None:
+    """Enforce uncompressed size limits and reject XML DOCTYPE/ENTITY before openpyxl or stdlib parsing."""
+    total_uncompressed = 0
+    max_total_bytes = 4 * _MAX_XLSX_MEMBER_BYTES
+    with zipfile.ZipFile(path, "r") as zf:
+        for info in zf.infolist():
+            if info.file_size > _MAX_XLSX_MEMBER_BYTES:
+                raise ValueError(
+                    f"Refusing to unpack oversized .xlsx XML member {info.filename!r} "
+                    f"({info.file_size:,} bytes > limit {_MAX_XLSX_MEMBER_BYTES:,} bytes)"
+                )
+            total_uncompressed += int(info.file_size)
+            if total_uncompressed > max_total_bytes:
+                raise ValueError(
+                    f"Refusing to unpack oversized .xlsx archive ({total_uncompressed:,} bytes > limit {max_total_bytes:,} bytes)"
+                )
+            low_name = info.filename.lower()
+            data = zf.read(info.filename)
+            head = data.lstrip()[:8]
+            is_xml_member = low_name.endswith((".xml", ".rels")) or head.startswith(
+                (b"<", b"\xef\xbb\xbf<", b"\xff\xfe<\x00", b"\xfe\xff\x00<")
+            )
+            if is_xml_member:
+                _assert_safe_xml_bytes(info.filename, data)
+
+
+def read_excel_workbook(path: Path | str) -> dict[str, pd.DataFrame]:
     """Read all sheets of `.xlsx` as string-preserving DataFrames (openpyxl or stdlib fallback)."""
     path = Path(path)
+    _preflight_audit_xlsx_zip(path)
     try:
-        import openpyxl  # noqa: F401
+        import openpyxl
+
+        wb_check = openpyxl.load_workbook(path, data_only=True, read_only=True)
+        try:
+            for sheet_name in ("Phases", "Pulses"):
+                if sheet_name not in wb_check.sheetnames:
+                    continue
+                ws_check = wb_check[sheet_name]
+                rows_iter = ws_check.iter_rows(values_only=True)
+                header_row = next(rows_iter, None)
+                if not header_row:
+                    continue
+                time_col_indices = [
+                    (idx, str(col).strip())
+                    for idx, col in enumerate(header_row)
+                    if col is not None and str(col).strip() in _TIME_GUARD_COLS
+                ]
+                for row_num, r_vals in enumerate(rows_iter, start=2):
+                    for col_idx, col_name in time_col_indices:
+                        if col_idx < len(r_vals):
+                            cell_val = r_vals[col_idx]
+                            if isinstance(cell_val, (datetime.time, datetime.datetime)):
+                                raise ValueError(
+                                    f"Worksheet {sheet_name!r} row {row_num} column {col_name!r} contains an "
+                                    f"Excel clock-time object ({cell_val!r}). Excel silently converts '20:00' "
+                                    "into 20:00:00 (20 hours!). Enter seconds (1200) or minutes ('20m'), "
+                                    "or format the column as Text ('@') before typing."
+                                )
+        finally:
+            wb_check.close()
 
         raw_sheets = pd.read_excel(path, sheet_name=None, dtype=str, keep_default_na=False, engine="openpyxl")
         cleaned: dict[str, pd.DataFrame] = {}
@@ -250,16 +382,50 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
     ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
     result: dict[str, pd.DataFrame] = {}
+    def _read_zip_member(zf: zipfile.ZipFile, member: str) -> bytes:
+        info = zf.getinfo(member)
+        if info.file_size > _MAX_XLSX_MEMBER_BYTES:
+            raise ValueError(
+                f"Refusing to unpack oversized .xlsx XML member {member!r} "
+                f"({info.file_size:,} bytes > limit {_MAX_XLSX_MEMBER_BYTES:,} bytes)"
+            )
+        data = zf.read(member)
+        _assert_safe_xml_bytes(member, data)
+        return data
+
     with zipfile.ZipFile(path, "r") as zf:
+        time_style_indices: set[int] = set()
+        if "xl/styles.xml" in zf.namelist():
+            st_root = ET.fromstring(_read_zip_member(zf, "xl/styles.xml"))
+            custom_time_fmts: set[int] = set()
+            for nf in st_root.findall(".//main:numFmts/main:numFmt", ns):
+                try:
+                    nf_id = int(nf.attrib.get("numFmtId", "-1"))
+                except ValueError:
+                    continue
+                code = str(nf.attrib.get("formatCode", "")).lower()
+                if any(tok in code for tok in ("h:mm", "mm:ss", "hh:mm", "yyyy", "dd/mm", "mm/dd")):
+                    custom_time_fmts.add(nf_id)
+            builtin_time_fmts = set(range(14, 23)) | {45, 46, 47}
+            xfs_el = st_root.find("main:cellXfs", ns)
+            if xfs_el is not None:
+                for xf_idx, xf in enumerate(xfs_el.findall("main:xf", ns)):
+                    try:
+                        nf_id = int(xf.attrib.get("numFmtId", "0"))
+                    except ValueError:
+                        continue
+                    if nf_id in builtin_time_fmts or nf_id in custom_time_fmts:
+                        time_style_indices.add(xf_idx)
+
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in zf.namelist():
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = ET.fromstring(_read_zip_member(zf, "xl/sharedStrings.xml"))
             for si in ss_root.findall("main:si", ns):
                 texts = [t.text or "" for t in si.findall(".//main:t", ns)]
                 shared_strings.append("".join(texts))
 
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        wb_root = ET.fromstring(_read_zip_member(zf, "xl/workbook.xml"))
+        rels_root = ET.fromstring(_read_zip_member(zf, "xl/_rels/workbook.xml.rels"))
         rel_map = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels_root}
 
         for sheet_el in wb_root.findall(".//main:sheet", ns):
@@ -268,7 +434,7 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
             target = rel_map[r_id].lstrip("/")
             if not target.startswith("xl/"):
                 target = f"xl/{target}"
-            ws_root = ET.fromstring(zf.read(target))
+            ws_root = ET.fromstring(_read_zip_member(zf, target))
             parsed_rows: list[dict[int, str]] = []
             max_col = -1
             for row_el in ws_root.findall(".//main:sheetData/main:row", ns):
@@ -281,10 +447,25 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
                         val = "".join(t.text or "" for t in c_el.findall(".//main:t", ns))
                     elif c_type == "s":
                         v_el = c_el.find("main:v", ns)
-                        val = shared_strings[int(v_el.text)] if v_el is not None and v_el.text is not None else ""
+                        if v_el is not None and v_el.text is not None:
+                            s_idx = int(v_el.text)
+                            if s_idx < 0 or s_idx >= len(shared_strings):
+                                raise ValueError(
+                                    f"Malformed .xlsx sharedStrings index {s_idx} (table size {len(shared_strings)})"
+                                )
+                            val = shared_strings[s_idx]
+                        else:
+                            val = ""
                     else:
                         v_el = c_el.find("main:v", ns)
                         val = v_el.text if v_el is not None and v_el.text is not None else ""
+                        s_attr = c_el.attrib.get("s")
+                        if val != "" and s_attr is not None and s_attr.isdigit() and int(s_attr) in time_style_indices:
+                            raise ValueError(
+                                f"Sheet {s_name!r} cell {c_el.attrib.get('r', '')!r} contains an Excel date/time "
+                                f"serial ({val!r}). Excel converts unquoted '20:00' into 20 hours (0.8333 days); "
+                                "enter plain seconds (e.g. '1200') or suffixed minutes (e.g. '20m') in a Text (@) cell."
+                            )
                     row_dict[c_idx] = val
                 parsed_rows.append(row_dict)
 
@@ -304,15 +485,17 @@ def read_excel_workbook(path: Path) -> dict[str, pd.DataFrame]:
 # --------------------------------------------------------------------------- #
 # Project Initialization & Sheet Compilation
 # --------------------------------------------------------------------------- #
-def _measure_h5_quick(path: Path) -> dict[str, Any]:
-    """Inspect MaxOne H5 or fallback raw HDF5 dimensions safely."""
+def _measure_h5_quick(path: str | Path) -> dict[str, Any]:
+    """Inspect MaxOne/MaxTwo H5 (or `;`-separated multi-H5) or fallback raw HDF5 dimensions safely."""
+    parts = split_recording_paths(path)
+    joined_path = ";".join(str(p) for p in parts)
     try:
-        info = inspect_maxwell_h5(path, hash_mode="none")
+        info = inspect_maxwell_h5(joined_path, hash_mode="none")
         lfp_ok = (not info.spike_only) and (info.hardware_hpf_hz <= 5.0)
         est_gib = (info.n_channels * info.n_frames * 2) / (1024.0**3)
         return {
             "recording_id": info.recording_id,
-            "recording_path": str(path.resolve()),
+            "recording_path": joined_path,
             "duration_s": round(float(info.duration_s), 4),
             "sampling_rate_hz": float(info.sampling_rate_hz),
             "hpf_hz": float(info.hardware_hpf_hz),
@@ -322,18 +505,43 @@ def _measure_h5_quick(path: Path) -> dict[str, Any]:
             "estimated_cache_gib": round(est_gib, 3),
         }
     except Exception:
-        with h5py.File(path, "r") as handle:
-            raw = handle[f"{DATASTORE}/groups/routed/raw"]
-            fs = float(handle[f"{DATASTORE}/settings/sampling"][0])
-            hpf = float(handle[f"{DATASTORE}/settings/hpf"][0]) if f"{DATASTORE}/settings/hpf" in handle else 300.0
-            n_ch, n_fr = map(int, raw.shape)
+        try:
+            total_frames = 0
+            n_ch = 0
+            fs = 0.0
+            hpf = 300.0
+            for seg_path in parts:
+                with h5py.File(seg_path, "r") as handle:
+                    ds = _discover_maxwell_datastore(handle)
+                    raw = handle[f"{ds}/groups/routed/raw"]
+                    fs = float(handle[f"{ds}/settings/sampling"][0])
+                    hpf = float(handle[f"{ds}/settings/hpf"][0]) if f"{ds}/settings/hpf" in handle else 300.0
+                    seg_ch, seg_fr = map(int, raw.shape)
+                    n_ch = seg_ch
+                    total_frames += seg_fr
             return {
-                "recording_id": path.stem,
-                "recording_path": str(path.resolve()),
-                "duration_s": round(n_fr / fs, 4),
+                "recording_id": parts[0].stem,
+                "recording_path": joined_path,
+                "duration_s": round(total_frames / fs, 4),
                 "sampling_rate_hz": fs,
                 "hpf_hz": hpf,
                 "lfp_eligible": "yes" if hpf <= 5.0 else "no_high_hpf",
+                "n_channels": n_ch,
+                "events_in_h5": 0,
+                "estimated_cache_gib": round((n_ch * total_frames * 2) / (1024.0**3), 3),
+            }
+        except Exception:
+            rec = load_recording(joined_path, reader="auto")
+            fs = float(rec.sampling_frequency)
+            n_ch = int(rec.get_num_channels())
+            n_fr = int(rec.get_num_frames())
+            return {
+                "recording_id": parts[0].stem,
+                "recording_path": joined_path,
+                "duration_s": round(n_fr / fs, 4),
+                "sampling_rate_hz": fs,
+                "hpf_hz": float("nan"),
+                "lfp_eligible": "unknown",
                 "n_channels": n_ch,
                 "events_in_h5": 0,
                 "estimated_cache_gib": round((n_ch * n_fr * 2) / (1024.0**3), 3),
@@ -403,11 +611,22 @@ def init_experiment_project(
 
     rec_rows: list[dict[str, Any]] = []
     phase_rows: list[dict[str, Any]] = []
+    skipped_h5: list[str] = []
     seen_ids: set[str] = set()
 
     for idx, h5_file in enumerate(h5_files, start=1):
-        info = _measure_h5_quick(h5_file)
-        rec_id = str(info["recording_id"]).replace(".raw", "")
+        try:
+            info = _measure_h5_quick(h5_file)
+        except Exception as exc:
+            warnings.warn(
+                f"Skipping unreadable/non-MEA HDF5 file {h5_file}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            skipped_h5.append(str(h5_file))
+            continue
+        raw_rec_id = str(info["recording_id"]).replace(".raw", "")
+        rec_id = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_rec_id).strip("._-") or f"rec_{idx:03d}"
         if rec_id in seen_ids:
             rec_id = f"{rec_id}_{idx:02d}"
         seen_ids.add(rec_id)
@@ -429,6 +648,12 @@ def init_experiment_project(
             }
         )
         phase_rows.extend(_default_phase_rows_for_recording(rec_id, float(info["duration_s"]), protocol_template))
+
+    if not rec_rows:
+        raise ValueError(
+            f"No readable MEA .h5 recordings found under {src_dir} "
+            f"(skipped {len(skipped_h5)} unreadable file(s): {skipped_h5[:5]})"
+        )
 
     pulses_df = pd.DataFrame(
         columns=[
@@ -481,6 +706,8 @@ def compile_experiment_sheet(
     duration_tolerance_s: float = 2.0,
     allow_partial_coverage: bool = False,
     auto_read_h5_pulses: bool = True,
+    default_blank_before_ms: float = 0.2,
+    default_blank_after_ms: float = 1.5,
 ) -> dict[str, Any]:
     """Validate `experiment_sheet.xlsx` (or CSV folder), snap `END` to H5 duration, and emit CSV contracts."""
     src = Path(sheet_path).expanduser().resolve()
@@ -504,42 +731,66 @@ def compile_experiment_sheet(
     # Normalize Recordings table
     rec_records: list[dict[str, Any]] = []
     duration_by_rec: dict[str, float] = {}
-    h5_by_rec: dict[str, Path] = {}
+    h5_parts_by_rec: dict[str, list[Path]] = {}
 
     for row in rec_raw.to_dict(orient="records"):
-        rec_id = str(row["recording_id"]).strip()
-        raw_path_str = str(row["recording_path"]).strip()
-        r_path = Path(raw_path_str).expanduser()
-        if not r_path.is_absolute():
-            r_path = (src.parent / r_path).resolve()
-        h5_by_rec[rec_id] = r_path
+        rec_id = _clean_str(row.get("recording_id"))
+        if not rec_id:
+            raise ValueError("Recordings sheet contains a row with missing recording_id")
+        raw_path_str = _clean_str(row.get("recording_path"))
+        if not raw_path_str:
+            raise ValueError(f"Recordings sheet is missing recording_path for {rec_id!r}")
+        r_parts = split_recording_paths(raw_path_str, base_dir=src.parent)
+        joined_r_path = ";".join(str(p) for p in r_parts)
+        h5_parts_by_rec[rec_id] = r_parts
 
-        if r_path.is_file():
-            measured = _measure_h5_quick(r_path)
+        hpf_val: float | None = None
+        if all(p.is_file() for p in r_parts):
+            measured = _measure_h5_quick(joined_r_path)
             dur_s = float(measured["duration_s"])
-        elif row.get("duration_s") is not None and pd.notna(row.get("duration_s")):
+            if measured.get("hpf_hz") is not None and np.isfinite(float(measured["hpf_hz"])):
+                hpf_val = float(measured["hpf_hz"])
+        elif _clean_str(row.get("duration_s")):
             dur_s = float(row["duration_s"])
         else:
-            raise FileNotFoundError(f"H5 file does not exist and duration_s is missing for {rec_id!r}: {r_path}")
+            raise FileNotFoundError(
+                f"H5 file does not exist and duration_s is missing for {rec_id!r}: {joined_r_path}"
+            )
+        if hpf_val is None and _clean_str(row.get("hpf_hz")):
+            try:
+                cand_hpf = float(row["hpf_hz"])
+                if np.isfinite(cand_hpf):
+                    hpf_val = cand_hpf
+            except (TypeError, ValueError):
+                hpf_val = None
         duration_by_rec[rec_id] = dur_s
 
-        subj = str(row.get("subject_id") or row.get("experimental_unit_id") or rec_id).strip()
-        slice_id = str(row.get("slice_id") or row.get("experimental_unit_id") or subj).strip()
-        exp_unit = str(row.get("experimental_unit_id") or slice_id).strip()
-        grp = str(row.get("group") or "all").strip()
-        arm = str(row.get("treatment_arm") or "all").strip()
-        rec_records.append(
-            {
-                "recording_id": rec_id,
-                "recording_path": str(r_path),
-                "experimental_unit_id": exp_unit,
-                "subject_id": subj,
-                "slice_id": slice_id,
-                "group": grp,
-                "treatment_arm": arm,
-                "duration_s": dur_s,
-            }
+        subj = (
+            _clean_str(row.get("subject_id"))
+            or _clean_str(row.get("experimental_unit_id"))
+            or rec_id
         )
+        slice_id = (
+            _clean_str(row.get("slice_id"))
+            or _clean_str(row.get("experimental_unit_id"))
+            or subj
+        )
+        exp_unit = _clean_str(row.get("experimental_unit_id")) or slice_id
+        grp = _clean_str(row.get("group"), default="all")
+        arm = _clean_str(row.get("treatment_arm"), default="all")
+        rec_entry: dict[str, Any] = {
+            "recording_id": rec_id,
+            "recording_path": joined_r_path,
+            "experimental_unit_id": exp_unit,
+            "subject_id": subj,
+            "slice_id": slice_id,
+            "group": grp,
+            "treatment_arm": arm,
+            "duration_s": dur_s,
+        }
+        if hpf_val is not None:
+            rec_entry["hpf_hz"] = hpf_val
+        rec_records.append(rec_entry)
 
     recordings_df = pd.DataFrame(rec_records)
 
@@ -569,20 +820,17 @@ def compile_experiment_sheet(
                 raise ValueError(f"Recording {rec_id!r} phase {idx} has stop_s ({stop_s}) <= start_s ({start_s})")
             prev_stop = stop_s
 
-            cond = str(p_row.get("condition") or "UNKNOWN").strip()
-            role = str(p_row.get("role") or "custom").strip().lower()
-            phase = str(p_row.get("phase") or f"{role}_{cond}").strip()
-            ev_id = str(p_row.get("event_id") or f"condition_{idx:02d}").strip()
+            cond = _clean_str(p_row.get("condition"), default="UNKNOWN")
+            role = _clean_str(p_row.get("role"), default="custom").lower()
+            phase = _clean_str(p_row.get("phase"), default=f"{role}_{cond}")
+            ev_id = _clean_str(p_row.get("event_id"), default=f"condition_{idx:02d}")
 
-            conc_um = p_row.get("concentration_uM")
+            conc_um_txt = _clean_str(p_row.get("concentration_uM"))
+            conc_nm_txt = _clean_str(p_row.get("concentration_nM"))
             conc_nm = (
-                float(conc_um) * 1000.0
-                if conc_um is not None and pd.notna(conc_um) and str(conc_um).strip() != ""
-                else (
-                    float(p_row["concentration_nM"])
-                    if p_row.get("concentration_nM") is not None and pd.notna(p_row.get("concentration_nM"))
-                    else np.nan
-                )
+                float(conc_um_txt) * 1000.0
+                if conc_um_txt
+                else (float(conc_nm_txt) if conc_nm_txt else np.nan)
             )
             event_records.append(
                 {
@@ -614,7 +862,7 @@ def compile_experiment_sheet(
                 )
 
     events_df = pd.DataFrame(event_records)
-    require_files = all(p.is_file() for p in h5_by_rec.values())
+    require_files = all(all(p.is_file() for p in parts) for parts in h5_parts_by_rec.values())
     _, _, issues, report = validate_analysis_contracts(
         recordings_df, events_df, require_source_files=require_files
     )
@@ -625,52 +873,61 @@ def compile_experiment_sheet(
     all_pulses: list[pd.DataFrame] = []
     for rec_id in recordings_df["recording_id"].astype(str):
         h5_dur = duration_by_rec[rec_id]
-        h5_file = h5_by_rec[rec_id]
+        h5_parts = h5_parts_by_rec[rec_id]
+        h5_spec = ";".join(str(p) for p in h5_parts)
         explicit_rows: list[dict[str, Any]] = []
         train_rows: list[dict[str, Any]] = []
         if pul_raw is not None and not pul_raw.empty and "recording_id" in pul_raw.columns:
             sub_p = pul_raw.loc[pul_raw["recording_id"].astype(str).str.strip() == rec_id]
             for pr in sub_p.to_dict(orient="records"):
-                pt = pr.get("pulse_time_s")
-                if pt is not None and pd.notna(pt) and str(pt).strip() != "":
+                pt_txt = _clean_str(pr.get("pulse_time_s"))
+                st_txt = _clean_str(pr.get("start_time"))
+                b_pre_txt = _clean_str(pr.get("blank_before_ms"))
+                b_post_txt = _clean_str(pr.get("blank_after_ms"))
+                if pt_txt:
                     explicit_rows.append(
                         {
                             "recording_id": rec_id,
-                            "train_id": str(pr.get("train_id") or "sheet_ttl"),
-                            "stim_type": str(pr.get("stim_type") or "electrical"),
-                            "pulse_time_s": parse_flexible_time_spec(pt, duration_s=h5_dur, allow_end=False),
-                            "blank_before_ms": float(pr["blank_before_ms"]) if pr.get("blank_before_ms") is not None and pd.notna(pr.get("blank_before_ms")) else 0.2,
-                            "blank_after_ms": float(pr["blank_after_ms"]) if pr.get("blank_after_ms") is not None and pd.notna(pr.get("blank_after_ms")) else 1.5,
+                            "train_id": _clean_str(pr.get("train_id"), default="sheet_ttl"),
+                            "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
+                            "pulse_time_s": parse_flexible_time_spec(pt_txt, duration_s=h5_dur, allow_end=False),
+                            "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
+                            "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
                         }
                     )
-                elif pr.get("start_time") is not None and pd.notna(pr.get("start_time")):
-                    s_val = parse_flexible_time_spec(pr["start_time"], duration_s=h5_dur, allow_end=False)
+                elif st_txt:
+                    s_val = parse_flexible_time_spec(st_txt, duration_s=h5_dur, allow_end=False)
+                    stop_txt = _clean_str(pr.get("stop_time"))
                     e_val = (
-                        parse_flexible_time_spec(pr["stop_time"], duration_s=h5_dur, allow_end=True)
-                        if pr.get("stop_time") is not None and pd.notna(pr.get("stop_time")) and str(pr.get("stop_time")).strip() != ""
+                        parse_flexible_time_spec(stop_txt, duration_s=h5_dur, allow_end=True)
+                        if stop_txt
                         else np.nan
                     )
+                    freq_txt = _clean_str(pr.get("frequency_hz"))
+                    npul_txt = _clean_str(pr.get("n_pulses"))
                     train_rows.append(
                         {
                             "recording_id": rec_id,
-                            "train_id": str(pr.get("train_id") or "train_01"),
-                            "stim_type": str(pr.get("stim_type") or "electrical"),
+                            "train_id": _clean_str(pr.get("train_id"), default="train_01"),
+                            "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
                             "start_s": s_val,
                             "stop_s": e_val,
-                            "frequency_hz": float(pr["frequency_hz"]) if pr.get("frequency_hz") is not None and pd.notna(pr.get("frequency_hz")) else np.nan,
-                            "n_pulses": int(float(pr["n_pulses"])) if pr.get("n_pulses") is not None and pd.notna(pr.get("n_pulses")) else None,
-                            "blank_before_ms": float(pr["blank_before_ms"]) if pr.get("blank_before_ms") is not None and pd.notna(pr.get("blank_before_ms")) else 0.2,
-                            "blank_after_ms": float(pr["blank_after_ms"]) if pr.get("blank_after_ms") is not None and pd.notna(pr.get("blank_after_ms")) else 1.5,
+                            "frequency_hz": float(freq_txt) if freq_txt else np.nan,
+                            "n_pulses": int(float(npul_txt)) if npul_txt else None,
+                            "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
+                            "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
                         }
                     )
 
         resolved_p = resolve_stimulus_pulses(
             recording_id=rec_id,
             duration_s=h5_dur,
-            h5_path=h5_file if (auto_read_h5_pulses and h5_file.is_file()) else None,
+            h5_path=h5_spec if (auto_read_h5_pulses and all(p.is_file() for p in h5_parts)) else None,
             pulses_table=pd.DataFrame(explicit_rows) if explicit_rows else None,
             train_specs=pd.DataFrame(train_rows) if train_rows else None,
             auto_read_h5_events=auto_read_h5_pulses,
+            default_blank_before_ms=float(default_blank_before_ms),
+            default_blank_after_ms=float(default_blank_after_ms),
         )
         if not resolved_p.empty:
             all_pulses.append(resolved_p)
@@ -679,8 +936,24 @@ def compile_experiment_sheet(
     out_dir.mkdir(parents=True, exist_ok=True)
     rec_csv = out_dir / "recordings.csv"
     ev_csv = out_dir / "events.csv"
-    recordings_df.to_csv(rec_csv, index=False)
-    events_df.to_csv(ev_csv, index=False)
+
+    def _atomic_write_text(target: Path, text: str) -> None:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    _atomic_write_text(rec_csv, recordings_df.to_csv(index=False))
+    _atomic_write_text(ev_csv, events_df.to_csv(index=False))
 
     pulses_csv: Path | None = None
     n_total_pulses = 0
@@ -689,12 +962,13 @@ def compile_experiment_sheet(
         pulses_merged = pd.concat(all_pulses, ignore_index=True)
         n_total_pulses = len(pulses_merged)
         pulses_csv = stale_pulses_csv
-        pulses_merged.to_csv(pulses_csv, index=False)
+        _atomic_write_text(pulses_csv, pulses_merged.to_csv(index=False))
     elif stale_pulses_csv.exists():
         stale_pulses_csv.unlink()
 
     manifest = {
         "source_sheet": str(src),
+        "source_sheet_sha256": full_sha256(src) if src.is_file() else None,
         "recordings_csv": str(rec_csv),
         "events_csv": str(ev_csv),
         "pulses_csv": str(pulses_csv) if pulses_csv else None,
@@ -702,5 +976,5 @@ def compile_experiment_sheet(
         "n_events": len(events_df),
         "n_pulses": n_total_pulses,
     }
-    (out_dir / "protocol_table_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "protocol_table_manifest.json", json.dumps(manifest, indent=2) + "\n")
     return manifest

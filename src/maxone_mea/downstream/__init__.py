@@ -38,6 +38,7 @@ from .exposure import ExposureClock
 from .inference import (
     SubjectInferenceEngine,
     assert_inference_unit_table,
+    bh_adjust,
 )
 
 __all__ = [
@@ -49,6 +50,7 @@ __all__ = [
     "ExposureClock",
     "SubjectInferenceEngine",
     "assert_inference_unit_table",
+    "bh_adjust",
     "bundle_lock_path",
     "detrend_rundown",
     "freeze_canonical_bundle",

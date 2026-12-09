@@ -37,8 +37,7 @@ MEA 数据的诱惑在于数量：一块 MaxOne 芯片一次记录就能给出�
 对比本身来自一份预先写好的 `analysis_plan.yaml`，其中的 `reference` / `comparison` 必须是 `label_column` 里真实出现过的值。写错标签不会静默消失：`contrast_diagnostics` 会给出 `label_not_in_data` 并附上实际可用标签列表；标签存在但没有任何推断单元同时具备两个标签时，状态是 `no_paired_experimental_units`。这两种状态在语义上完全不同——前者是拼写或词表错误，后者是设计缺陷（例如给药组和基线组不是同一批切片）——所以它们没有被合并成一个"无结果"。
 
 ```bash
-PYTHONPATH=SKILL_DIR/scripts/pipeline/src \
-python -m maxone_mea.cli group-summary \
+axonflow group-summary \
   --recordings DERIVATIVES/metadata/recordings.csv \
   --events DERIVATIVES/metadata/events.csv \
   --features DERIVATIVES/recordings/REC1/spikes/kilosort4/features/unit_condition_features.parquet \
@@ -180,9 +179,9 @@ phenotypic_rescue_score = (disease_baseline_probability_median - S)
                              - healthy_baseline_probability_median)
 ```
 
-约等于 0 表示没有移动，约等于 1 表示移动到了健康基线的水平。`compound_screen_scores` 再给出一个探索性排序：`clip(中位 rescue, -1, 1) - 0.25 × off_axis_excess`，其中 `off_axis_excess` 是疾病组给药后的中位离轴距离超出健康基线 95 分位数的相对量。
+约等于 0 表示没有移动，约等于 1 表示移动到了健康基线的水平。`compound_screen_scores` 在此基础上同时惩罚离轴偏移与跨过健康质心的过度压制（`axis_overshoot_past_healthy`），并配合 `screen_reversible_features` 的地板钳位静默守卫（`floor_clamped_silencing_suspect`），防止 TTX 类非特异性网络静默被误判为有效逆转。
 
-三条必须写进结果说明的限制。第一，**锚点是 in-sample 的**：两个概率中位数来自最终模型对训练数据自身的预测，过拟合会把健康与疾病两端推得更开，从而系统性压低 rescue 的绝对值；换句话说这个刻度是相对的，不能解释成"恢复了百分之多少的疗效"。第二，`score_external_signature()` 应用冻结模型时**不重算锚点**，外部队列拿到的分数仍在发现队列的刻度上，所以外部验证应当同时计算该队列自身的健康/疾病基线概率中位数并对照。第三，off-axis 惩罚是几何代理而非生理异常检测：它能发现"移到了一个既不像疾病也不像健康的地方"，但不会识别放电崩塌、极端高同步或癫痫样爆发本身。因此每一行都硬编码写着 `toxicity_or_viability_assessed = False` 与 `screening_status = "efficacy_profile_only_requires_orthogonal_safety_assay"`，模型 artifact 里则是 `external_validation_required = True`。这些不是礼貌用语，是这条管线能力边界的机器可读声明。
+三条必须写进结果说明的限制。第一，**基线锚点来自折外交叉验证（OOF CV）预测**：健康与疾病基线概率中位数均基于折外预测构建（避免训练内重代入过拟合拉伸锚点），但这个刻度依然是相对本发现队列的探索性标度，不能解释成"恢复了百分之多少的临床疗效"。第二，`score_external_signature()` 应用冻结模型时**不重算锚点**，外部队列拿到的分数仍在发现队列的刻度上，所以外部验证应当同时计算该队列自身的健康/疾病基线概率中位数并对照。第三，`signatures.py` 的离轴惩罚是几何代理而非完整毒理学验证（显式活性地板静默与高同步惩罚可在 `SubjectInferenceEngine.score_drug_rescue_trajectories()` 及 `AxonFlow-Agent` 药物筛选模板中联合启用）。因此每一行仍硬编码写着 `toxicity_or_viability_assessed = False` 与 `screening_status = "efficacy_profile_only_requires_orthogonal_safety_assay"`，模型 artifact 里则是 `external_validation_required = True`。这些不是礼貌用语，是这条管线能力边界的机器可读声明。
 
 ---
 
@@ -234,7 +233,7 @@ equivalent_to_healthy_within_margin = (tost_p < 0.05)
 
 于是典型现象是：`feature_reversal_statistics` 有几百行，`selected_reversible_feature` 全是 False；或者筛选表写出来了，但命令在拟合疾病轴时以 `signature_model_status.json`（`status: not_fitted`，附原因）终止。**这是诚实退化，不是"不存在可逆表型"的证据。** 正确的读法是：在当前样本量下，这套预先声明的门槛无法把任何特征与噪声区分开。正确的写法是报告效应量、方向、`reversal_fraction` 的点估计与自助区间、以及 `underpowered_by_design` 标志，并明确声明未通过预设门槛；错误的写法是事后把 `fdr_alpha` 调到 0.2、把 `minimum_bootstrap_reversal_probability` 调到 0.6，直到有东西被选中。
 
-有一个失效场景值得单独警告，因为它会让筛选结果**必然**全空而看起来像生物学结论：没有跑健康组 + 干预。此时 `paired_healthy` 为空，`drug_effect_in_healthy` 是 NaN，`healthy_effect_fraction_of_disease_effect` 是 NaN，交互效应与交互 p 也是 NaN；由于 NaN 的比较一律为 False，`disease_specific_intervention_effect` 恒为 False，而 `require_disease_specificity` 默认为 true，`selected_reversible_feature` 就永远不可能为 True。这正是 MEA_SNI 模型文档第 4.1 节把 `Sham + ketamine` 列为必需组的原因：没有它，"疾病特异性"这个概念在数据里根本无法定义。要么补做这一组，要么显式把 `require_disease_specificity` 设为 false 并在正文里承认结论只到"药物相关"而非"疾病特异"。
+有一个失效场景值得单独警告，因为它会让筛选结果**必然**全空而看起来像生物学结论：没有跑健康组 + 干预。此时 `paired_healthy` 为空，`drug_effect_in_healthy` 是 NaN，`healthy_effect_fraction_of_disease_effect` 是 NaN，交互效应与交互 p 也是 NaN；由于 NaN 的比较一律为 False，`disease_specific_intervention_effect` 恒为 False，而 `require_disease_specificity` 默认为 true，`selected_reversible_feature` 就永远不可能为 True。这正是完整疾病特异性实验设计必须包含 `Sham + 阳性对照药` 组的原因：没有它，"疾病特异性"这个概念在数据里根本无法定义。要么补做这一组，要么显式把 `require_disease_specificity` 设为 false 并在正文里承认结论只到"药物相关"而非"疾病特异"。
 
 样本量小还有一个反直觉的后果：AUC 会很高。四对四的完全分离在随机数据里也时有发生，所以 `roc_auc = 1.0` 配上宽得几乎无信息的自助区间是常态。判断依据应当是置换 p 与区间下界，而不是 AUC 点估计。
 
@@ -246,15 +245,14 @@ equivalent_to_healthy_within_margin = (tost_p < 0.05)
 | `selected_reversible_feature = True` | 在本队列中满足预设的方向、幅度、稳定性与特异性门槛 | 已验证的可逆生物标志；换一批动物同样成立 |
 | `roc_auc` 及其自助区间 | 按动物分组的内部嵌套交叉验证表现 | 诊断准确率；外部泛化能力 |
 | `permutation_p ≈ 0.0099` | 在 100 次置换下达到了可达的最小 p | p < 0.001；效应量大 |
-| `phenotypic_rescue_score` | 相对本队列训练内锚点的探索性逆转刻度 | 恢复了百分之多少的疗效；临床效力比例 |
+| `phenotypic_rescue_score` | 相对本队列折外（OOF）基线锚点的探索性逆转刻度 | 恢复了百分之多少的疗效；临床效力比例 |
 | `exploratory_rescue_minus_off_axis_score` 排名靠前 | 疗效侧的候选优先级 | 命中化合物；安全或无毒 |
 
-已知且必须在局限性段落中列出的缺口，全部来自 MEA_SNI 模型文档提出而管线尚未落地的要求：
+已知且必须在局限性段落中列出的当前边界：
 
-- **subject 之上没有批次层级。** `recordings_metadata_template.csv` 里有 `operator`、`chip_id` 等列可以填写，但没有任何分析阶段按实验日期、操作者、芯片、培养基批号或药物配制批次做分层、校正或划分；模型文档第 15.2、15.3 节要求的 leave-one-batch-out 与"检查模型是否在识别批次而非疾病"目前无法由本管线自动完成。如果疾病组与健康组的记录日期不平衡，AUC 有多少来自批次是未知量。
-- **概率校准未评估。** `signature_model_performance` 报告 `roc_auc`（含按 subject 整群自助区间）、`accuracy`、`balanced_accuracy`、`brier_score` 与置换 p；模型文档第 16.1 节还要求 PR-AUC、敏感度/特异度、校准曲线和动物级混淆矩阵。Brier 分数已有，但没有可靠性曲线或任何重新校准步骤，而 rescue 分数直接建立在概率标度上——概率是否校准良好会直接影响 rescue 的解释。动物级混淆矩阵可以从 `signature_cv_predictions` 手工构造。
+- **subject 之上没有批次层级。** 元数据表里可以记录 `operator`、`chip_id` 等列，但 `signatures.py` 尚未自动按实验日期、操作者、芯片、培养基批号或药物配制批次执行 leave-one-batch-out 交叉验证。如果疾病组与健康组的记录日期不平衡，AUC 有多少来自批次需要额外审计。
+- **概率校准未评估。** `signature_model_performance` 报告 `roc_auc`（含按 subject 整群自助区间）、`accuracy`、`balanced_accuracy`、`brier_score` 与置换 p；目前不包含可靠性校准曲线或后验重校准，动物级混淆矩阵可以从 `signature_cv_predictions` 构造。
 - **置换分辨率受重复数限制。** 默认 100 次给出 p ≥ 0.0099 的地板。
-- **rescue 分数不含 ketamine 方向一致性项。** 模型文档第 11.3 节定义的 `cos(v_drug, v_ket)` 未在代码中实现；参考干预只通过 `reference_signature` 标记与单特征可逆面板参与，`compound_screen_scores` 里的排序只由 rescue 与离轴惩罚两项构成。若要做方向一致性分析，需要另行在冻结模型的变换空间里计算。
-- **异常状态惩罚是几何代理。** 模型文档第 11.4 节列出的放电崩塌、活跃电极骤降、broadband power collapse、极端高同步、癫痫样爆发等判据均未实现为显式检测。
+- **与 `SubjectInferenceEngine.score_drug_rescue_trajectories()` 的分工。** `signatures.py` 的 `compound_screen_scores` 侧重探索性逆转与离轴/过冲惩罚；若需要同时纳入参考药（如 Ketamine）向量方向一致性 `R_ket`（留一法 LOO 参考向量）及对数倍频静默/超高同步异常惩罚 `P_abnormal`，请直接调用 `maxone_mea.downstream.SubjectInferenceEngine.score_drug_rescue_trajectories()` 或运行 `AxonFlow-Agent` 的药物逆转筛选模板。
 
 最后一条报告纪律最简单也最重要：任何写进结果的 n，都应当同时写出它的层级。管线已经把这件事做成了机器可读的——`inference_unit_type`、`n_inference_units`、`n_paired_inference_units`、`inference_unit_level` 表本身——正文只需要如实转述。写"n = 8 animals（24 slices，1842 units）"永远比写"n = 24"更容易通过审稿，也更接近这份数据真正支持的结论。

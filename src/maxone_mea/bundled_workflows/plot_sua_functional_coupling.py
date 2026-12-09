@@ -15,11 +15,11 @@ from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 import sys  # noqa: E402
 
-WORKFLOW_DIR = Path(__file__).resolve().parent
-if str(WORKFLOW_DIR) not in sys.path:
-    sys.path.insert(0, str(WORKFLOW_DIR))
+PIPELINE_SRC = Path(__file__).resolve().parents[2]
+if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_SRC))
 
-from layout_cli import UNCONFIGURED, parse_layout_args  # noqa: E402
+from maxone_mea.bundled_workflows.layout_cli import UNCONFIGURED, parse_layout_args  # noqa: E402
 
 # Directories are resolved through maxone_mea.paths by configure(); nothing
 # here builds a directory name or reads its location from the environment.

@@ -205,7 +205,9 @@ def extract_mua_channel_waveforms(
     geometry = geometry.dropna(subset=["x_um", "y_um"]).set_index("channel_id")
 
     # The extractor's own channel order is the only safe way to index traces.
-    channel_ids = [str(item) for item in recording.channel_ids]
+    raw_channel_ids = list(recording.channel_ids)
+    channel_ids = [str(item) for item in raw_channel_ids]
+    raw_id_by_str = {str(item): item for item in raw_channel_ids}
     channel_position = {channel: index for index, channel in enumerate(channel_ids)}
 
     counts = selected["channel_id"].astype(str).value_counts()
@@ -218,17 +220,24 @@ def extract_mua_channel_waveforms(
     ]
     active.sort(key=lambda channel: channel_position[channel])
 
-    processed = apply_ap_signal_processing(recording, preprocessing_config)
+    # Restrict CMR/bandpass to QC-passing channels when supported so noisy/dead/rail channels
+    # cannot contaminate the common median reference.
+    rec_for_ap = recording
+    if hasattr(recording, "select_channels"):
+        good_raw_ids = [raw_id_by_str[ch] for ch in geometry.index if ch in raw_id_by_str]
+        if good_raw_ids and set(active).issubset({str(c) for c in good_raw_ids}):
+            rec_for_ap = recording.select_channels(good_raw_ids)
+
+    processed = apply_ap_signal_processing(rec_for_ap, preprocessing_config)
     pre = int(round(ms_before * sampling_rate / 1e3))
     post = int(round(ms_after * sampling_rate / 1e3))
     margin = int(round(filter_margin_ms * sampling_rate / 1e3))
     search = int(round(align_search_ms * sampling_rate / 1e3))
     n_frames = int(recording.get_num_frames())
 
-    waveforms: list[np.ndarray] = []
-    rows: list[dict[str, Any]] = []
-    dropped_degenerate: list[str] = []
-    n_dropped_no_snippet = 0
+    # Batch snippet requests chronologically into bounded chunks instead of triggering one
+    # full-array HDF5 decode + bandpass filter per individual spike snippet.
+    snippet_requests: list[tuple[int, int, str]] = []
     for channel in active:
         times = np.sort(
             selected.loc[selected["channel_id"].astype(str).eq(channel), "time_s"].to_numpy(float)
@@ -238,24 +247,66 @@ def extract_mua_channel_waveforms(
             # first N: activity is not stationary across a pharmacology phase.
             picks = np.linspace(0, len(times) - 1, int(max_spikes_per_channel))
             times = times[np.unique(picks.astype(int))]
-        snippets: list[np.ndarray] = []
         for spike_time in times:
             centre = int(round(spike_time * sampling_rate))
             start = centre - pre - search - margin
             stop = centre + post + search + margin
             if start < 0 or stop > n_frames:
                 continue
-            trace = processed.get_traces(
-                start_frame=start, end_frame=stop, channel_ids=[channel]
+            snippet_requests.append((start, stop, channel))
+
+    snippets_by_channel: dict[str, list[np.ndarray]] = {ch: [] for ch in active}
+    if snippet_requests:
+        snippet_requests.sort(key=lambda item: (item[0], item[1]))
+        max_merge_gap = max(20_000, int(round(1.0 * sampling_rate)))
+        max_chunk_frames = max(200_000, int(round(10.0 * sampling_rate)))
+        chunks: list[tuple[int, int, list[tuple[int, int, str]]]] = []
+        cur_start, cur_stop, cur_items = (
+            snippet_requests[0][0],
+            snippet_requests[0][1],
+            [snippet_requests[0]],
+        )
+        for req in snippet_requests[1:]:
+            r_start, r_stop, _ = req
+            proposed_stop = max(cur_stop, r_stop)
+            if r_start <= cur_stop + max_merge_gap and (proposed_stop - cur_start) <= max_chunk_frames:
+                cur_stop = proposed_stop
+                cur_items.append(req)
+            else:
+                chunks.append((cur_start, cur_stop, cur_items))
+                cur_start, cur_stop, cur_items = r_start, r_stop, [req]
+        chunks.append((cur_start, cur_stop, cur_items))
+
+        proc_id_by_str = {str(item): item for item in processed.channel_ids}
+        nominal = pre + search
+        for c_start, c_stop, items in chunks:
+            chunk_ch_strs = sorted({ch for _, _, ch in items}, key=lambda ch: channel_position[ch])
+            chunk_raw_ids = [proc_id_by_str[ch] for ch in chunk_ch_strs]
+            col_idx = {ch: idx for idx, ch in enumerate(chunk_ch_strs)}
+            traces = np.asarray(
+                processed.get_traces(start_frame=c_start, end_frame=c_stop, channel_ids=chunk_raw_ids),
+                dtype=float,
             )
-            trimmed = np.asarray(trace, dtype=float).reshape(-1)[margin:-margin]
-            nominal = pre + search
-            lo_search = max(0, nominal - search)
-            hi_search = min(len(trimmed), nominal + search + 1)
-            trough = lo_search + int(np.argmin(trimmed[lo_search:hi_search]))
-            lo, hi = trough - pre, trough + post
-            if lo >= 0 and hi <= len(trimmed):
-                snippets.append(trimmed[lo:hi])
+            if traces.ndim == 1:
+                traces = traces[:, None]
+            for r_start, r_stop, ch in items:
+                seg = traces[r_start - c_start : r_stop - c_start, col_idx[ch]]
+                trimmed = seg[margin:-margin] if margin > 0 else seg
+                lo_search = max(0, nominal - search)
+                hi_search = min(len(trimmed), nominal + search + 1)
+                if hi_search <= lo_search:
+                    continue
+                trough = lo_search + int(np.argmin(trimmed[lo_search:hi_search]))
+                lo, hi = trough - pre, trough + post
+                if lo >= 0 and hi <= len(trimmed):
+                    snippets_by_channel[ch].append(trimmed[lo:hi])
+
+    waveforms: list[np.ndarray] = []
+    rows: list[dict[str, Any]] = []
+    dropped_degenerate: list[str] = []
+    n_dropped_no_snippet = 0
+    for channel in active:
+        snippets = snippets_by_channel[channel]
         if not snippets:
             n_dropped_no_snippet += 1
             continue
@@ -367,6 +418,7 @@ def extract_sua_template_waveforms(
 
     curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     template_source = "unavailable"
+    analyzer_in_uv = False
     if templates is not None and len(templates):
         table = templates.copy()
         table["unit_id"] = table["unit_id"].astype(str)
@@ -381,6 +433,14 @@ def extract_sua_template_waveforms(
         from spikeinterface import load_sorting_analyzer
 
         analyzer = load_sorting_analyzer(str(analyzer_dir))
+        analyzer_rec = getattr(analyzer, "recording", None)
+        analyzer_in_uv = bool(
+            getattr(analyzer, "return_in_uV", getattr(analyzer, "return_scaled", False))
+            and (
+                analyzer_rec is None
+                or getattr(analyzer_rec, "has_scaleable_traces", lambda: True)()
+            )
+        )
         template_data = analyzer.get_extension("templates").get_data()
         sampling_rate = float(analyzer.sampling_frequency)
         for index, unit_id in enumerate(analyzer.unit_ids):
@@ -412,7 +472,14 @@ def extract_sua_template_waveforms(
         raise ValueError("SUA templates do not share a usable time grid")
     grid = np.arange(grid_start, grid_stop + 0.5 * step, step)
 
-    scale = float(lsb_uv) if lsb_uv else 1.0
+    features_in_uv = (
+        "amplitude_unit" in features.columns
+        and not features["amplitude_unit"].dropna().empty
+        and set(features["amplitude_unit"].dropna().astype(str).str.strip().str.lower()) == {"uv"}
+    )
+    already_in_uv = features_in_uv or analyzer_in_uv
+    scale = 1.0 if already_in_uv else (float(lsb_uv) if lsb_uv else 1.0)
+    resolved_unit = "uV" if (already_in_uv or lsb_uv) else "adc_counts"
     waveforms: list[np.ndarray] = []
     rows: list[dict[str, Any]] = []
     dropped_degenerate: list[str] = []
@@ -454,7 +521,7 @@ def extract_sua_template_waveforms(
         summary=summary,
         waveforms=waveform_array,
         time_ms=grid,
-        amplitude_unit="uV" if lsb_uv else "adc_counts",
+        amplitude_unit=resolved_unit,
         view="sua",
         metadata={
             "template_source": template_source,
@@ -462,8 +529,9 @@ def extract_sua_template_waveforms(
             "n_units_dropped_flat_template": int(len(dropped_degenerate)),
             "units_dropped_flat_template": dropped_degenerate,
             "quality_tiers": list(quality_tiers) if quality_tiers else None,
-            "amplitude_unit": "uV" if lsb_uv else "adc_counts",
-            "lsb_uv": float(lsb_uv) if lsb_uv else None,
+            "amplitude_unit": resolved_unit,
+            "lsb_uv": None if already_in_uv else (float(lsb_uv) if lsb_uv else None),
+            "already_scaled_in_uV": bool(already_in_uv),
             "position": "sorted-unit main channel",
             "interpretation": (
                 "curated single-unit templates from postprocessing; labels are not "

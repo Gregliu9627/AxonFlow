@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the maxone-mea-analysis stage flowchart used by the learning manual.
+"""Render the AxonFlow (v2.0.5) stage flowchart used by the learning manual.
 
 The stage list and the default/opt-in split are read from the pipeline driver
 itself, so the figure cannot drift away from the code it documents.
@@ -52,7 +52,7 @@ matplotlib.rcParams["axes.unicode_minus"] = False
 
 DOCS_ASSETS = Path(__file__).resolve().parent
 REPO = DOCS_ASSETS.parents[1]
-DRIVER = REPO / "scripts" / "pipeline" / "workflows" / "run_mea_pipeline.py"
+DRIVER = REPO / "src" / "maxone_mea" / "bundled_workflows" / "run_mea_pipeline.py"
 
 INK = "#1B2429"
 MUTED = "#5C6E77"
@@ -73,6 +73,7 @@ POSITIONS: dict[str, tuple[float, float]] = {
     "lfp": (-6, 1),
     "lfp-pac": (-6, 2),
     "vendor-mua": (-3, 2),
+    "drift-audit": (-3, 3),
     "prepare": (0, 2),
     "sort-prepared": (0, 3),
     "sort-comparisons": (3, 3),
@@ -93,13 +94,15 @@ POSITIONS: dict[str, tuple[float, float]] = {
 }
 
 # The one or two inputs that define each stage. Secondary inputs (QC tables and
-# artifact masks reach almost every stage) are listed in references/workflow.md
+# artifact masks reach almost every stage) are listed in docs/parts/part8_appendix.md
 # and enforced by STAGE_PRODUCERS in the driver; drawing them all hides the flow.
 EDGES = [
     ("qc", "scan-artifacts"),
     ("scan-artifacts", "lfp"),
     ("scan-artifacts", "lfp-pac"),
     ("scan-artifacts", "vendor-mua"),
+    ("scan-artifacts", "drift-audit"),
+    ("vendor-mua", "drift-audit"),
     ("scan-artifacts", "prepare"),
     ("prepare", "sort-prepared"),
     ("prepare", "sort-comparisons"),
@@ -127,7 +130,7 @@ HUMAN_STAGES = {"export-waveform-review"}
 
 def load_driver_stages() -> tuple[tuple[str, ...], set[str]]:
     """Read STAGE_ORDER and the opt-in set straight from the driver module."""
-    package_src = REPO / "scripts" / "pipeline" / "src"
+    package_src = REPO / "src"
     if str(package_src) not in sys.path:
         sys.path.insert(0, str(package_src))
     spec = importlib.util.spec_from_file_location("_mea_driver", DRIVER)

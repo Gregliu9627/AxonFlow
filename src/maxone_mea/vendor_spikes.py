@@ -7,8 +7,14 @@ import h5py
 import numpy as np
 import pandas as pd
 
-from .io import DATASTORE, inspect_maxwell_h5, read_mapping
-from .intervals import bad_for_recording, mask_times_to_intervals, subtract_bad_intervals, total_interval_duration
+from .io import _discover_maxwell_datastore, inspect_maxwell_h5, read_mapping, split_recording_paths
+from .intervals import (
+    bad_for_recording,
+    mask_times_to_intervals,
+    pulse_blank_intervals,
+    subtract_bad_intervals,
+    total_interval_duration,
+)
 
 
 def _assign_conditions(times_s: np.ndarray, events: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -57,31 +63,56 @@ def export_vendor_spikes(
     recording_id: str | None = None,
     max_frame_drop_offset_s: float = 0.005,
     allow_unmasked_frame_drops: bool = False,
+    pulses: pd.DataFrame | None = None,
+    well: str | None = None,
+    rec: str | None = None,
+    reader_kwargs: dict[str, Any] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    h5_path = Path(h5_path)
-    info = inspect_maxwell_h5(h5_path, hash_mode="none")
+    from .io import extract_well_rec
+
+    if well is None and rec is None and reader_kwargs:
+        well, rec = extract_well_rec(reader_kwargs)
+    parts = split_recording_paths(h5_path)
+    display_name = ";".join(p.name for p in parts)
+    info = inspect_maxwell_h5(h5_path, hash_mode="none", well=well, rec=rec)
     if not info.has_vendor_spikes:
         raise ValueError(
-            f"{h5_path.name}: recording has no vendor spike dataset "
-            f"({DATASTORE}/spikes). Online detection was not stored for this "
+            f"{display_name}: recording has no vendor spike dataset "
+            "(/data_store/*/spikes). Online detection was not stored for this "
             "file, so there is nothing to export as vendor MUA."
         )
     selected_recording_id = str(recording_id or info.recording_id)
-    # The alignment check runs unconditionally: dropped frames shift the vendor
-    # frame-number timeline even when no masks are applied, so an unmasked
-    # export can silently carry the same drift (io.py tolerates up to 0.01%
-    # dropped frames, ~0.7 s on a two-hour 20 kHz file).
-    alignment = check_frame_drop_alignment(
-        info.raw_frame_stop_exclusive - info.raw_frame_start - info.n_frames,
-        info.sampling_rate_hz,
-        max_offset_s=max_frame_drop_offset_s,
-    )
-    mapping = read_mapping(h5_path).set_index("channel_id")
-    recording_bad = bad_for_recording(bad_intervals, selected_recording_id)
+    if "recording_id" in events.columns:
+        events = events.loc[events["recording_id"].astype(str) == selected_recording_id].copy()
+        if events.empty:
+            raise ValueError(f"No event rows for recording {selected_recording_id!r}")
+    # The alignment check runs unconditionally per segment: dropped frames shift
+    # the vendor frame-number timeline even when no masks are applied, so an
+    # unmasked export can silently carry the same drift.
+    seg_infos = [inspect_maxwell_h5(p, hash_mode="none", well=well, rec=rec) for p in parts]
+    seg_alignments = [
+        check_frame_drop_alignment(
+            si_info.raw_frame_stop_exclusive - si_info.raw_frame_start - si_info.n_frames,
+            si_info.sampling_rate_hz,
+            max_offset_s=max_frame_drop_offset_s,
+        )
+        for si_info in seg_infos
+    ]
+    alignment = max(seg_alignments, key=lambda item: float(item["frame_drop_offset_s"]))
+    mapping = read_mapping(h5_path, well=well, rec=rec).set_index("channel_id")
+    effective_bad = bad_intervals
+    if pulses is not None and not pulses.empty:
+        pulse_bad = pulse_blank_intervals(pulses, selected_recording_id)
+        if not pulse_bad.empty:
+            if effective_bad is not None and not effective_bad.empty:
+                effective_bad = pd.concat([effective_bad, pulse_bad], ignore_index=True)
+            else:
+                effective_bad = pulse_bad
+    recording_bad = bad_for_recording(effective_bad, selected_recording_id)
     if not alignment["masks_alignable"]:
         if not recording_bad.empty:
             raise ValueError(
-                f"{h5_path.name}: {alignment['frame_drop_extra_frames']} dropped frames shift the "
+                f"{display_name}: {alignment['frame_drop_extra_frames']} dropped frames shift the "
                 f"vendor frame-number timeline {alignment['frame_drop_offset_s'] * 1000:.1f} ms "
                 "away from the stored-sample timeline that bad_intervals use, so artifact masks "
                 "cannot be applied to vendor detections. Re-run without --bad-intervals to export "
@@ -89,72 +120,112 @@ def export_vendor_spikes(
             )
         if not allow_unmasked_frame_drops:
             raise ValueError(
-                f"{h5_path.name}: {alignment['frame_drop_extra_frames']} dropped frames shift "
+                f"{display_name}: {alignment['frame_drop_extra_frames']} dropped frames shift "
                 f"vendor spike timestamps {alignment['frame_drop_offset_s'] * 1000:.1f} ms away "
                 "from the stored-sample timeline, so exported times, event assignments, and "
                 "rates drift by that amount even without masks. Supply bad intervals and "
                 "investigate the drops, raise max_frame_drop_offset_s if the offset is "
                 "acceptable, or set allow_unmasked_frame_drops=true to export anyway."
             )
-    shared_bad = bad_for_recording(bad_intervals, selected_recording_id, ())
+    shared_bad = bad_for_recording(effective_bad, selected_recording_id, ())
     common_clean = subtract_bad_intervals(0.0, info.duration_s, recording_bad)
     global_clean = subtract_bad_intervals(0.0, info.duration_s, shared_bad)
     local_masks = {}
-    if bad_intervals is not None and "channel_id" in bad_intervals:
-        rows = bad_intervals
+    if effective_bad is not None and "channel_id" in effective_bad:
+        rows = effective_bad
         if "recording_id" in rows:
             rows = rows.loc[rows.recording_id.astype(str) == selected_recording_id]
         for ch in rows.channel_id.dropna().astype(str).unique():
             local_masks[ch] = bad_for_recording(rows, selected_recording_id, (ch,))
     blocks: list[pd.DataFrame] = []
     outside_raw = 0
-    with h5py.File(h5_path, "r") as handle:
-        dataset = handle[f"{DATASTORE}/spikes"]
-        for start in range(0, len(dataset), block_size):
-            data = dataset[start : min(start + block_size, len(dataset))]
-            frames = data["frameno"].astype(np.int64)
-            keep = (frames >= info.raw_frame_start) & (frames < info.raw_frame_stop_exclusive)
-            outside_raw += int((~keep).sum())
-            if not np.any(keep):
-                continue
-            frames = frames[keep]
-            channels = data["channel"][keep].astype(int)
-            times_s = (frames - info.raw_frame_start) / info.sampling_rate_hz
-            conditions, event_ids = _assign_conditions(times_s, events)
-            block = pd.DataFrame(
-                {
-                    "recording_id": selected_recording_id,
-                    "frame_no_absolute": frames,
-                    "frame_no_relative": frames - info.raw_frame_start,
-                    "time_s": times_s,
-                    "channel_id": channels,
-                    "amplitude_vendor": data["amplitude"][keep].astype(float),
-                    "amplitude_unit": "vendor_native_unverified",
-                    "condition": conditions,
-                    "event_id": event_ids,
-                }
-            )
-            block = block.join(mapping, on="channel_id", how="left")
-            block["population_time_is_good"] = mask_times_to_intervals(times_s, common_clean)
-            time_is_good = mask_times_to_intervals(times_s, global_clean)
-            if local_masks:
-                for ch, idx in block.groupby("channel_id", sort=False).indices.items():
-                    if str(ch) in local_masks:
-                        clean = subtract_bad_intervals(0.0, info.duration_s, local_masks[str(ch)])
-                        time_is_good[idx] = mask_times_to_intervals(times_s[idx], clean)
-            block["time_is_good"] = time_is_good
-            blocks.append(block)
-    spikes = pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame()
-    if spikes.empty:
-        raise ValueError(f"No vendor spikes fall inside the raw frame range for {h5_path.name}")
-    # The vendor stream can contain exact duplicate detections (same absolute
+    time_offset_s = 0.0
+    frame_offset = 0
+    for seg_path, seg_info in zip(parts, seg_infos):
+        if seg_info.has_vendor_spikes:
+            has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
+            with h5py.File(seg_path, "r") as handle:
+                datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+                dataset = handle[f"{datastore}/spikes"]
+                frame_nos = (
+                    np.asarray(handle[f"{datastore}/groups/routed/frame_nos"][:], dtype=np.int64)
+                    if has_drops and len(dataset) > 0 and f"{datastore}/groups/routed/frame_nos" in handle
+                    else None
+                )
+                for start in range(0, len(dataset), block_size):
+                    data = dataset[start : min(start + block_size, len(dataset))]
+                    frames = data["frameno"].astype(np.int64)
+                    keep = (frames >= seg_info.raw_frame_start) & (frames < seg_info.raw_frame_stop_exclusive)
+                    outside_raw += int((~keep).sum())
+                    if not np.any(keep):
+                        continue
+                    frames = frames[keep]
+                    channels = data["channel"][keep].astype(int)
+                    if frame_nos is not None and len(frame_nos) > 0:
+                        sample_idx = np.clip(
+                            np.searchsorted(frame_nos, frames, side="left"),
+                            0,
+                            seg_info.n_frames - 1,
+                        )
+                        rel_frames = frame_offset + sample_idx
+                        times_s = time_offset_s + sample_idx.astype(float) / seg_info.sampling_rate_hz
+                    else:
+                        rel_frames = frame_offset + (frames - seg_info.raw_frame_start)
+                        times_s = time_offset_s + (frames - seg_info.raw_frame_start) / seg_info.sampling_rate_hz
+                    conditions, event_ids = _assign_conditions(times_s, events)
+                    block = pd.DataFrame(
+                        {
+                            "recording_id": selected_recording_id,
+                            "frame_no_absolute": frames,
+                            "frame_no_relative": rel_frames,
+                            "time_s": times_s,
+                            "channel_id": channels,
+                            "amplitude_vendor": data["amplitude"][keep].astype(float),
+                            "amplitude_unit": "vendor_native_unverified",
+                            "condition": conditions,
+                            "event_id": event_ids,
+                        }
+                    )
+                    block = block.join(mapping, on="channel_id", how="left")
+                    block["population_time_is_good"] = mask_times_to_intervals(times_s, common_clean)
+                    time_is_good = mask_times_to_intervals(times_s, global_clean)
+                    if local_masks:
+                        for ch, idx in block.groupby("channel_id", sort=False).indices.items():
+                            if str(ch) in local_masks:
+                                clean = subtract_bad_intervals(0.0, info.duration_s, local_masks[str(ch)])
+                                time_is_good[idx] = mask_times_to_intervals(times_s[idx], clean)
+                    block["time_is_good"] = time_is_good
+                    blocks.append(block)
+        time_offset_s += float(seg_info.duration_s)
+        frame_offset += int(seg_info.n_frames)
+    spikes = pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame(
+        columns=[
+            "recording_id",
+            "frame_no_absolute",
+            "frame_no_relative",
+            "time_s",
+            "channel_id",
+            "amplitude_vendor",
+            "amplitude_unit",
+            "condition",
+            "event_id",
+            "electrode_id",
+            "x_um",
+            "y_um",
+            "population_time_is_good",
+            "time_is_good",
+        ]
+    )
+    if spikes.empty and outside_raw > 0:
+        raise ValueError(f"No vendor spikes fall inside the raw frame range for {display_name}")
+    # The vendor stream can contain exact duplicate detections (same relative
     # frame number on the same channel). Left in, they double-count spikes in
     # every downstream rate. Dedup after concatenation so duplicates that
     # straddle a block boundary are caught too; the drop is audited in the
     # summary, never silent.
     n_rows_before_dedup = len(spikes)
     spikes = spikes.drop_duplicates(
-        subset=["frame_no_absolute", "channel_id"], keep="first"
+        subset=["frame_no_relative", "channel_id"], keep="first"
     ).reset_index(drop=True)
     n_duplicate_vendor_rows_dropped = n_rows_before_dedup - len(spikes)
 
@@ -169,9 +240,9 @@ def export_vendor_spikes(
         spike_channel_ids = set(spikes["channel_id"].astype(str).unique())
         qc_channel_ids = set(good)
         matched_ids = spike_channel_ids & qc_channel_ids
-        if not matched_ids:
+        if spike_channel_ids and not matched_ids:
             raise ValueError(
-                f"{h5_path.name}: channel_qc channel_ids share no ids with the H5 vendor "
+                f"{display_name}: channel_qc channel_ids share no ids with the H5 vendor "
                 f"spike channels (spike channel ids look like "
                 f"{sorted(spike_channel_ids)[:5]}, QC channel_ids look like "
                 f"{sorted(qc_channel_ids)[:5]}). These are different id namespaces; every "
@@ -179,16 +250,16 @@ def export_vendor_spikes(
                 "0 Hz. Provide channel_qc keyed by the same channel ids the vendor spike "
                 "stream uses."
             )
-        qc_channel_match_fraction = float(len(matched_ids) / len(spike_channel_ids))
-        spikes["channel_in_qc"] = spikes["channel_id"].astype(str).isin(qc_channel_ids)
-        spikes["channel_is_good"] = spikes["channel_id"].astype(str).map(good).fillna(False)
+        qc_channel_match_fraction = float(len(matched_ids) / len(spike_channel_ids)) if spike_channel_ids else 1.0
+        spikes["channel_in_qc"] = spikes["channel_id"].astype(str).isin(qc_channel_ids).astype(bool)
+        spikes["channel_is_good"] = spikes["channel_id"].astype(str).map(good).fillna(False).astype(bool)
         analysis_channels = sorted(
             channel_qc.loc[channel_qc["is_good"], "channel_id"].astype(str).unique()
         )
     else:
         qc_channel_match_fraction = None
         spikes["channel_in_qc"] = pd.NA
-        spikes["channel_is_good"] = spikes["channel_id"].isin(mapping.index)
+        spikes["channel_is_good"] = spikes["channel_id"].isin(mapping.index).astype(bool)
         analysis_channels = sorted(str(item) for item in mapping.index)
 
     # Event windows come from events.csv and may extend beyond the recorded
@@ -213,7 +284,9 @@ def export_vendor_spikes(
             subtract_bad_intervals(clipped_start, clipped_stop, shared_bad)
         )
     spikes["included_in_condition_rates"] = (
-        spikes["channel_is_good"] & spikes["time_is_good"] & spikes["event_id"].ne("UNASSIGNED")
+        spikes["channel_is_good"].astype(bool)
+        & spikes["time_is_good"].astype(bool)
+        & spikes["event_id"].astype(str).ne("UNASSIGNED")
     )
     rate_source = spikes.loc[spikes["included_in_condition_rates"]]
     observed_rates = (

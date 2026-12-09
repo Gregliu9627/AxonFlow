@@ -18,10 +18,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from maxone_mea.contracts import validate_analysis_contracts
-
-
-RAW_PATH = "/data_store/data0000/groups/routed/raw"
-SAMPLING_PATH = "/data_store/data0000/settings/sampling"
+from maxone_mea.io import _discover_maxwell_datastore, inspect_maxwell_h5, split_recording_paths
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,11 +34,21 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def recording_duration_s(path: Path) -> float:
-    with h5py.File(path, "r") as handle:
-        raw = handle[RAW_PATH]
-        sampling = float(handle[SAMPLING_PATH][0])
-        return int(raw.shape[1]) / sampling
+def recording_duration_s(path: str | Path) -> float:
+    parts = split_recording_paths(path)
+    joined = ";".join(str(p) for p in parts)
+    try:
+        return float(inspect_maxwell_h5(joined, hash_mode="none").duration_s)
+    except Exception:
+        total_frames = 0
+        sampling = 0.0
+        for part in parts:
+            with h5py.File(part, "r") as handle:
+                base = _discover_maxwell_datastore(handle)
+                raw = handle[f"{base}/groups/routed/raw"]
+                sampling = float(handle[f"{base}/settings/sampling"][0])
+                total_frames += int(raw.shape[1])
+        return total_frames / sampling
 
 
 def protocol_rows(protocol: Path, allow_duration_mismatch: bool):
@@ -58,9 +65,11 @@ def protocol_rows(protocol: Path, allow_duration_mismatch: bool):
     missing = required_recording - set(recording)
     if missing:
         raise SystemExit(f"recording is missing fields: {sorted(missing)}")
-    source = (protocol.parent / Path(recording["recording_path"]).expanduser()).resolve()
-    if not source.is_file():
-        raise SystemExit(f"recording_path does not exist: {source}")
+    source_parts = split_recording_paths(str(recording["recording_path"]), base_dir=protocol.parent)
+    missing_sources = [p for p in source_parts if not p.is_file()]
+    if missing_sources:
+        raise SystemExit(f"recording_path does not exist: {missing_sources[0]}")
+    source = ";".join(str(p) for p in source_parts)
     if not phases:
         raise SystemExit("phases must contain at least one interval")
 

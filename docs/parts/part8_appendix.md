@@ -29,10 +29,14 @@
 第一次执行应当只包含两个阶段：
 
 ```bash
-python "$SKILL_DIR/scripts/run_pipeline.py" \
+# 推荐：使用高层预检命令（自动完成 Excel 编译、QC、闭环伪迹扫描、漂移审计与中文 HTML 报告）
+mea precheck ./my_study
+
+# 或调用底层阶段驱动仅运行 qc 与 scan-artifacts
+python -m maxone_mea.bundled_workflows.run_mea_pipeline \
   --recordings "$DERIVATIVES/metadata/recordings.csv" \
   --events "$DERIVATIVES/metadata/events.csv" \
-  --config "$SKILL_DIR/scripts/pipeline/configs/maxwell_pharmacology.yaml" \
+  --config maxwell_pharmacology.yaml \
   --output-root "$DERIVATIVES" \
   --stages qc,scan-artifacts
 ```
@@ -49,24 +53,30 @@ python "$SKILL_DIR/scripts/run_pipeline.py" \
 | `bad_fraction` | 硬掩膜占扫描时长的比例 | 比例高时先看 `artifact_candidate_bins.parquet`，确认掩掉的是伪迹而不是网络爆发 |
 | `saturation_detection_enabled` | 饱和检测器是否真的在工作 | `false` 意味着这一路检测全程没有触发过任何一次判定 |
 
-第三个字段值得单独说。默认配置 `default.yaml` 里 `artifact_scan.hard_mask_candidate_reasons` 只含 `saturation`，而 `adc_min_count` / `adc_max_count` 都是 `null`。这两件事放在一起意味着：唯一的硬掩膜理由永远不可能被触发，硬掩膜会是一个语法正确、内容为空的表。管线对此的处理不是警告，而是**直接拒绝运行**——`scan_artifacts()` 在这种组合下抛出 `ValueError`，明确告诉你要么填入经过验证的原生计数轨（例如 `0` / `1023`），要么把 `saturation` 从掩膜理由里移除。这是第 4.6 节 fail-loud 原则最典型的一次落地：一个空掩膜表看起来和"这段记录很干净"一模一样，而两者的科学含义完全相反。
+第三个字段值得单独说。默认配置 `default.yaml` 里 `artifact_scan.hard_mask_candidate_reasons` 包含 `[saturation, flat_top_clipping]`，而 `adc_min_count` / `adc_max_count` 都是 `null`。这两件事放在一起意味着：`saturation` 硬掩膜理由永远不可能被触发，轨道饱和会悄无声息地漏网。管线对此的处理不是警告，而是**直接拒绝运行**——`scan_artifacts()` 在这种组合下抛出 `ValueError`，明确告诉你要么填入经过验证的原生计数轨（例如 `0` / `1023`），要么把 `saturation` 从掩膜理由里移除。这是第 4.6 节 fail-loud 原则最典型的一次落地：一个漏掉饱和段的掩膜表看起来和"这段记录很干净"一模一样，而两者的科学含义完全相反。
 
 ## 26.3 核心阶段的一次完整调用
 
 首次运行核心链条时，使用同一组经过核对的输入参数。
 
 ```bash
-RUN=(python "$SKILL_DIR/scripts/run_pipeline.py"
+# 方式一（推荐）：高层工作流（自动绑定 Canonical MEA Bundle）
+mea upstream ./my_study
+# 打开终端提示的 spike_waveform_review.html 完成审核并导出 CSV 后：
+mea resume ./my_study --review-csv manual_waveform_review.csv
+
+# 方式二：底层阶段驱动
+RUN=(python -m maxone_mea.bundled_workflows.run_mea_pipeline
   --recordings "$DERIVATIVES/metadata/recordings.csv"
   --events "$DERIVATIVES/metadata/events.csv"
-  --config "$SKILL_DIR/scripts/pipeline/configs/maxwell_pharmacology.yaml"
+  --config maxwell_pharmacology.yaml
   --output-root "$DERIVATIVES")
 
 # 使用默认阶段生成审核页。退出码 3 表示等待人工审核。
 "${RUN[@]}" --execute
 
 # 查看终端给出的 HTML，逐个看波形，下载完整 CSV 后导入。
-python -m maxone_mea.cli apply-waveform-curation --derivatives "$DERIVATIVES" --config "$SKILL_DIR/scripts/pipeline/configs/maxwell_pharmacology.yaml" --browser-csv manual_waveform_review.csv
+axonflow apply-waveform-curation --derivatives "$DERIVATIVES" --config maxwell_pharmacology.yaml --browser-csv manual_waveform_review.csv
 
 # 在同一份分选与人工决定上继续。
 "${RUN[@]}" --stages cluster-waveforms-group,unit-features,network,array-waveform-map --execute
@@ -158,7 +168,7 @@ python -m maxone_mea.cli apply-waveform-curation \
 
 有一个已知弱点必须如实写出来。它不影响结果正确性，但会影响溯源记录的可信度。
 
-**`hash_mode: fast` 不是全文件校验。** `fast_file_hash()` 用 blake2b，输入只有文件大小、首 1 MB 和末 1 MB，中间完全没读——足以发现截断或换了文件，发现不了中段被改写。该模式只被 `inventory` 用于原始 H5 清单；`prepare` 写进 `recording_metadata.json` 的 `fast_hash_blake2b` 同样是快哈希，`sort-prepared` 加载前会对一次，不符就拒绝。真正的 SHA-256 全文件哈希只出现在人工审核链路上：`export-waveform-review` 记录 HTML、索引与 `units.json` 的 `*_sha256`，`apply-waveform-curation` 记录决定文件与索引的 `*_sha256`。需要严格校验原始数据时把 `project.hash_mode` 设为 `full`。
+**`hash_mode: fast` 不是全文件校验。** `fast_file_hash()` 用 blake2b，输入为文件大小加上在文件全长上均匀跨步采样的 **16 块 × 1 MiB**（涵盖首尾与中段区间，小文件直接全量哈希），比纯首尾 2 块更能捕获中段截断或损坏，但对超大文件仍非逐字节全校验。该模式用于原始 H5 清单与 `prepare` 写进 `recording_metadata.json` 的 `fast_hash_blake2b`（`sort-prepared` 加载前会复验，不符即拒绝）。真正的 SHA-256 全文件哈希覆盖人工审核与 Canonical Bundle 链路：`export-waveform-review` 记录 HTML、索引与 `units.json` 的 `*_sha256`，`apply-waveform-curation` 记录决定文件与索引的 `*_sha256`，`bundle_lock.json` 对全部元数据表与冻结下游产物执行全量 SHA-256 校验。需要严格逐字节校验原始 H5 时把 `project.hash_mode` 设为 `full`。
 
 ## 27.3 重入规则：改了什么就要重算什么
 
@@ -205,11 +215,13 @@ python -m maxone_mea.cli apply-waveform-curation \
 `cleanup_prepared_cache.py` 把这条边界写进了代码：只匹配父目录名恰好为 `prepared_ap`、文件名恰好为 `recording.dat`、且大于 `--minimum-gib`（默认 1 GiB）的常规文件，跳过符号链接，删除前再校验一次路径形状，不满足就抛 `RuntimeError`。默认 dry-run 只打印 JSON 清单；真要删除必须同时给 `--apply` 和 `--confirm-root`，且后者解析后必须与被检查的根**完全相等**：
 
 ```bash
-# 先看清单
-python "$SKILL_DIR/scripts/cleanup_prepared_cache.py" "$DERIVATIVES"
+# 推荐高层入口（先验证 bundle_lock.json 完整性再预览/清理）
+mea clean ./my_study
+mea clean ./my_study --apply
 
-# 审阅后再删
-python "$SKILL_DIR/scripts/cleanup_prepared_cache.py" "$DERIVATIVES" \
+# 或直接调用底层清理脚本（预览 / 审阅后删除）
+python scripts/cleanup_prepared_cache.py "$DERIVATIVES"
+python scripts/cleanup_prepared_cache.py "$DERIVATIVES" \
   --apply --confirm-root /absolute/resolved/path/to/derivatives
 ```
 
@@ -258,8 +270,8 @@ sorted separately. [如做了对比：Agreement with MountainSort5 / SpykingCirc
 reported as sensitivity evidence, not ground truth.]
 
 SUA curation. Units were labelled SUA_strict (≥[500] spikes, SNR ≥[5], ISI
-violation ratio ≤[0.01], amplitude cutoff ≤[0.15]) or SUA_lenient (≥[100]
-spikes, SNR ≥[3], ISI violation ratio ≤[0.05]); all other units remained
+violation ratio ≤[0.1], amplitude cutoff ≤[0.15]) or SUA_lenient (≥[100]
+spikes, SNR ≥[3], ISI violation ratio ≤[0.5]); all other units remained
 multi_unit_or_noise. An orthogonal high-confidence sensitivity tier using
 presence ratio, drift, isolation distance, L-ratio and nearest-neighbour
 metrics is reported separately. [如做了人工审核：Every candidate waveform was
@@ -339,13 +351,14 @@ package versions; these are provided with the source data.
 
 # 附录 A　阶段与 CLI 命令速查
 
-驱动脚本 `scripts/pipeline/workflows/run_mea_pipeline.py` 的 `STAGE_ORDER` 定义了二十二个阶段。"作用域"一列区分 per-recording（对每条记录各发一次命令）、global（在 per-recording 阶段之后统一发一次）与 late（per-recording，但要读跨记录模型，所以排在 global 之后）。产物路径中 `R` 代表 `recordings/RECORDING_ID`，`S` 代表主分选器名。
+驱动模块 `maxone_mea.bundled_workflows.run_mea_pipeline`（兼容入口 `workflows/run_mea_pipeline.py`）的 `STAGE_ORDER` 定义了二十三个阶段。"作用域"一列区分 per-recording（对每条记录各发一次命令）、global（在 per-recording 阶段之后统一发一次）与 late（per-recording，但要读跨记录模型，所以排在 global 之后）。产物路径中 `R` 代表 `recordings/RECORDING_ID`，`S` 代表主分选器名；完整冻结后产物锁存于 `derivatives/bundle_lock.json`，标准药理学范式输出到 `derivatives/recipes/<recipe>/`。
 
 | # | 阶段 | 作用域 | 默认 | 底层命令 | 主要产物（相对 `DERIVATIVES`） |
 |---|---|---|---|---|---|
 | 1 | `qc` | per-recording | ✓ | `qc` | `R/qc/` |
 | 2 | `scan-artifacts` | per-recording | ✓ | `scan-artifacts` | `R/artifacts/` |
 | 3 | `vendor-mua` | per-recording | ✓ | `vendor-mua` | `R/vendor_mua/` |
+| 3a | `drift-audit` | per-recording | ✓ | `drift-audit` | `R/drift_audit/` |
 | 4 | `lfp` | per-recording | ✓ | `lfp` | `R/lfp/` |
 | 4a | `lfp-pac` | per-recording | opt-in | `lfp-pac` | `R/lfp_pac/`（仅通过 LFP 资格门的记录） |
 | 5 | `prepare` | per-recording | ✓ | `prepare` | `R/prepared_ap/` |
@@ -382,13 +395,17 @@ package versions; these are provided with the source data.
 | `--primary-cluster-view` / `--network-cluster-view` | `none` | 下游视角，必须显式指定 |
 | `--signature-plan` | 无 | 选中 `phenotype-signatures` 时必填 |
 | `--python` | 当前解释器 | 生成命令时使用的解释器 |
+| `--pulses` | 无 | 可选刺激脉冲表（透传至 `scan-artifacts` / `vendor-mua` / `drift-audit` / `prepare` / `postprocess` 等阶段） |
+| `--sorter` | 配置值 | 覆盖主分选器名称（如 `mountainsort5`） |
+| `--skip-completed` | 关 | 跳过已完成且输入与配置均新鲜的单记录阶段 |
+| `--clean-prepared-on-the-fly` | 关 | 单记录 `postprocess` 完成后立即回收其 `prepared_ap/recording.dat` 缓存 |
 | `--ignore-manual-curation` | 关 | 显式跳过必经的人工审核，使用自动质量层；写入各阶段 manifest |
 | `--discard-manual-review` | 关 | 允许在已有完成审核时重跑 `sort-prepared` / `postprocess`（审核需重做） |
 | `--allow-stale-upstream` | 关 | 越过上游新鲜度检查；写入 `run_provenance.json` |
 | `--version` | — | 打印管线版本 |
 | `--execute` | 关 | 不加则只打印命令 |
 
-CLI（`python -m maxone_mea.cli <command>`）共 24 个命令，除上表出现过的以外还有六个只能手动调用：
+CLI（`axonflow <command>` / `mea <command>` / `python -m maxone_mea.cli <command>`）提供 **9 条高层项目命令**（`init`、`doctor`、`precheck`、`upstream`、`resume`、`analyze`、`status`、`report`、`clean`）以及 **24 条底层阶段/工具命令**（合计 33 个子命令）。除阶段注册表中的命令以外，以下底层命令用于显式手动调用：
 
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
@@ -399,13 +416,13 @@ CLI（`python -m maxone_mea.cli <command>`）共 24 个命令，除上表出现�
 | `apply-waveform-curation` | 应用人工审核；**驱动永不调用** | `--derivatives` `--browser-csv` 或 `--numbers-file`（后者需 `--review-fingerprint`）；可选 `--recording-id` `--sorter` `--review-dir` |
 | `score-phenotype-signature` | 把冻结的疾病轴套用到独立验证队列 | `--phenotype-matrix` `--model` `--signature-plan` |
 
-几乎所有命令都接受 `--config` / `-c`，缺省指向包内的 `configs/default.yaml`。
+几乎所有命令都接受 `--config` / `-c`，缺省指向包内打包的 `bundled_configs/default.yaml`（仓库根目录对应 `configs/default.yaml`）。
 
 ---
 
 # 附录 B　重要默认值
 
-以下数值取自 `scripts/pipeline/configs/default.yaml`。`maxwell_pharmacology.yaml` 通过 `extends: default.yaml` 继承并覆盖其中少数几项，覆盖值在最后一张表里单列。**这些是政策起点，不是普适生物学真理**；改动任何一项都要写进方法学。
+以下数值取自 `configs/default.yaml`（与包内 `src/maxone_mea/bundled_configs/default.yaml` 逐字节一致）。`maxwell_pharmacology.yaml` 通过 `extends: default.yaml` 继承并覆盖其中少数几项，覆盖值在最后一张表里单列。**这些是政策起点，不是普适生物学真理**；改动任何一项都要写进方法学。
 
 | 配置块 | 键 | 默认值 |
 |---|---|---|
@@ -418,11 +435,11 @@ CLI（`python -m maxone_mea.cli <command>`）共 24 个命令，除上表出现�
 | `artifact_scan` | `scan_chunk_duration_s` / `metric_bin_s` / `channel_count` | `5.0` / `0.01` / `96` |
 | `artifact_scan` | `voltage_threshold_sigma` / `channel_occupancy_threshold` | `10.0` / `0.25` |
 | `artifact_scan` | `common_median_threshold_sigma` / `saturation_occupancy_threshold` | `12.0` / `0.10` |
-| `artifact_scan` | `hard_mask_candidate_reasons`；`merge_gap_s` / `pad_before_s` / `pad_after_s` | `[saturation]`；`0.05` / `0.01` / `0.02` |
+| `artifact_scan` | `hard_mask_candidate_reasons`；`merge_gap_s` / `pad_before_s` / `pad_after_s` | `[saturation, flat_top_clipping]`；`0.05` / `0.01` / `0.02` |
 | `preprocessing` | `freq_min_hz` / `freq_max_hz`；`common_reference` / `_scope` | `300.0` / `6000.0`；`median` / `global` |
 | `preprocessing` | `silence_artifacts` / `silence_mode`；`kilosort_native_preprocessing` / `center_before_native_sorter` | `true` / `zeros`；`true` / `true` |
 | `sorting` | `primary_sorter` / `comparison_sorters` | `kilosort4` / `[mountainsort5, spykingcircus2]` |
-| `sorting` | `n_jobs` / `chunk_duration` / `native_math_threads` | `8` / `5s` / `8` |
+| `sorting` | `n_jobs` / `chunk_duration`（底层数学线程由环境变量 `MEA_NATIVE_THREADS` 控制） | `8` / `5s` |
 | `sorting.kilosort4` | `nblocks` / `do_correction` / `do_CAR` / `highpass_cutoff` / `nearest_chans` / `whitening_range` / `max_channel_distance` | `1` / `false` / `true` / `300` / `16` / `64` / `70` |
 | `postprocessing` | `sparsity_radius_um` / `sparsity_spikes_per_unit` / `random_spikes_per_unit` | `70.0` / `100` / `500` |
 | `postprocessing` | `waveform_ms_before` / `_after`；`principal_components_n_components` / `mode` | `1.0` / `2.0`；`3` / `by_channel_local` |
@@ -434,7 +451,7 @@ curation 三层（`_rule_failures` 只对配置里出现的规则做判定，缺
 |---|---|---|---|
 | `num_spikes_min` | 100 | 500 | 500 |
 | `snr_min` | 3.0 | 5.0 | 5.0 |
-| `isi_violations_ratio_max` | 0.05 | 0.01 | 0.01 |
+| `isi_violations_ratio_max` | 0.5 | 0.1 | 0.1 |
 | `amplitude_cutoff_max` | — | 0.15 | 0.15 |
 | `amplitude_cv_range_max` | — | — | 0.50 |
 | `presence_ratio_min` | — | — | 0.80 |

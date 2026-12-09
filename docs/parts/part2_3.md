@@ -2,7 +2,7 @@
 
 ## 5.1 文件里到底有什么
 
-一个 MaxOne 录制文件在磁盘上是一个 HDF5 容器，但对这条管线来说它只有一个入口：`/data_store/data0000`。`io.py` 里的 `inspect_maxwell_h5` 在做任何事之前会检查六条路径是否同时存在——`groups/routed/raw`、`groups/routed/frame_nos`、`groups/routed/channels`、`settings/mapping`、`settings/sampling`、`settings/hpf`。缺任何一条就抛出 `Not a supported routed MaxOne recording; missing: [...]` 并停下，而不是退化成"尽力而为"的读取。这是刻意的：对一个结构不符合预期的 HDF5 文件，任何猜测式解析都会产出一份看起来正常、实际上把某个字段读错了的表。
+一个 MaxOne 录制文件在磁盘上是一个 HDF5 容器，`io.py` 中的 `inspect_maxwell_h5` 会动态发现 `/data_store/data*`（MaxOne 默认 `/data_store/data0000`，MaxTwo 可按 `well`/`rec` 指定）并在做任何事之前检查六条核心路径是否同时存在——`groups/routed/raw`、`groups/routed/frame_nos`、`groups/routed/channels`、`settings/mapping`、`settings/sampling`、`settings/hpf`。缺任何一条就抛出 `Not a supported routed MaxOne recording; missing: [...]` 并停下，而不是退化成"尽力而为"的读取。这是刻意的：对一个结构不符合预期的 HDF5 文件，任何猜测式解析都会产出一份看起来正常、实际上把某个字段读错了的表。
 
 紧接着是一个三重通道计数契约：`raw` 的第一维、`settings/mapping` 的长度、`groups/routed/channels` 的长度必须完全相等，否则报 `Channel contract failed`。为什么值得单独校验？因为 HD-MEA 是**路由**的：芯片上有远多于记录通道数的电极，每次实验只有一个子集被接到放大器上，而 `mapping` 是把 `channel`、`electrode`、`x`、`y` 绑在一起的唯一凭据。三个数字对不上，通道与几何坐标之间就发生了错位，而错位不会自己暴露——它会一路传到伪迹扫描的空间铺开、分选器的通道邻接、以及最后那张阵列波形图上，每一步都"成功"，每一步都错。
 
@@ -18,7 +18,7 @@
 | `raw_frame_start` / `raw_frame_stop_exclusive` | `frame_nos` 首末 | vendor spike 的帧号窗口 |
 | `x_min_um` … `y_max_um` | `settings/mapping` | 路由区域范围 |
 
-有一处实现细节值得知道：那六条必检路径之外，构造函数还会直接解引用 `/version`、`/mxw_version`、`/assay/inputs/spike_only`、`spikes`、`events`。缺了这些的文件不会得到上面那条友好的契约错误，而是一个原始的 `KeyError`；遇到时问题通常仍然是"这不是一个路由过的 MaxOne 录制"，只是消息没说清楚。
+有一处实现细节值得知道：那六条必检路径之外，`/version`、`/mxw_version`、`/assay/inputs/spike_only`、`spikes`、`events` 等辅助字段会做防御性读取（缺失时自动标注未知/空集合而非盲猜）；多段 `;` 拼接的 H5 文件还会交叉校验各段采样率、`gain` 与 `lsb_volts` 一致性。
 
 ## 5.2 spike_only 不等于"只有 spike"
 
@@ -26,7 +26,7 @@
 
 不管 `spike_only` 取什么值，文件里通常都还有一个 `spikes` 数据集：MaxLab 在采集时做的在线阈值检测。这些检测是**电极级的多单位活动**，不是分选出来的单个神经元。`export_vendor_spikes` 导出时把幅值单位硬编码为 `vendor_native_unverified`，summary 里还带两条固定告诫：`amplitude_warning` 和 `entity_warning`（vendor 检测是电极级 MUA，不是分选单元）。把它们叫作"单元"是审稿人第一个会抓的地方。
 
-这些检测还有一个技术上的陷阱：它们用 `frameno`（墙钟帧号）计时，而掩膜、分选、LFP 全部活在存储样本时间轴上。导出时代码用 `times_s = (frames - raw_frame_start) / sampling_rate_hz` 做换算，并且丢弃落在 `[raw_frame_start, raw_frame_stop_exclusive)` 之外的检测——注意这里又是半开区间。一旦采集过程中掉过帧，两条时间轴就从掉帧处开始永久错开。`check_frame_drop_alignment` 把这个偏移量化为 `frame_drop_offset_s`，默认容忍上限 `max_frame_drop_offset_s = 0.005` 秒；只要你传了 `--bad-intervals` 而偏移超过 5 ms，`export_vendor_spikes` 直接报错，并告诉你要么去掉掩膜导出未掩膜的 MUA，要么显式抬高容忍度。
+这些检测还有一个技术上的陷阱：它们用 `frameno`（墙钟帧号）计时，而掩膜、分选、LFP 全部活在存储样本时间轴上。导出时代码通过 `np.searchsorted(frame_nos, frames)` 将每个有效帧号单调映射回实际存储样本索引，并丢弃落在 `[raw_frame_start, raw_frame_stop_exclusive)` 之外的检测（同时在存在刺激脉冲时排除脉冲消隐区间）。即便如此，一旦采集过程中掉过帧且掉帧落在非掩膜区，两条时间轴仍可能出现偏移；`check_frame_drop_alignment` 会量化 `frame_drop_offset_s`，并在默认未启用 `vendor_mua.allow_unmasked_frame_drops: true` 时拒绝套用可能错位的掩膜。
 
 为什么不干脆"差不多对齐就用"？因为错位的掩膜是**双向**错的：本该删掉的饱和时段被当成好时间计入分子和分母，同样长度的一段真正干净的时间却被无辜扣掉。两个方向不会互相抵消，它们只是让你既保留了伪迹又损失了数据，而 `bad_fraction` 看上去完全正常。
 
@@ -64,11 +64,11 @@
 审计脚本直接读 H5，不建缓存、不解压、不写中间二进制：
 
 ```bash
-python SKILL_DIR/scripts/audit_maxwell_recording.py RECORDING.h5 \
+python scripts/audit_maxwell_recording.py RECORDING.h5 \
   --output-dir DERIVATIVES/audit
 
-# 附带谱检查：从每个相位各取一个起点
-python SKILL_DIR/scripts/audit_maxwell_recording.py RECORDING.h5 \
+# 附带谱检查：从每个相位各取一个起点（常规项目也可直接运行 `mea doctor --dir ./my_study`）
+python scripts/audit_maxwell_recording.py RECORDING.h5 \
   --times-s BASELINE_START,DRUG_START,WASHOUT_START \
   --segment-seconds 4 --output-dir DERIVATIVES/audit
 ```
@@ -92,10 +92,10 @@ python SKILL_DIR/scripts/audit_maxwell_recording.py RECORDING.h5 \
 
 这条路径还会去同目录找 PNG 注释：用 H5 文件名前 13 个字符 glob，对候选打分。打分的第一顺位是**终点与实际时长的差**，第二才是识别出的标签数。为什么终点优先？因为若按"标签多者胜"，一个提前结束的录制很容易借来隔壁跑满全程的 PNG 注释，最后一相凭空多出十几分钟。异常都写进 `event_parse_warnings.csv`：未标注的终端区间、非递增端点、以及 `duration_tolerance_s`（默认 90 秒）之外的时长不符；覆盖不到录制末尾时还会补一行显式的 `UNLABELED` / `MISSING_TERMINAL_INTERVAL` 相位，而不是悄悄让最后一段变短。
 
-第二种、也是应当用于正式分析的方式，是人工审阅过的协议 YAML：
+第二种、也是应当用于正式分析的方式，是使用 `mea init` 生成并审阅的 `experiment_sheet.xlsx`（参见 `README.md`），或人工审阅过的协议 YAML：
 
 ```bash
-python SKILL_DIR/scripts/make_protocol_tables.py PROTOCOL.yaml \
+python scripts/make_protocol_tables.py PROTOCOL.yaml \
   --output-dir DERIVATIVES/metadata
 ```
 
@@ -164,8 +164,7 @@ DERIVATIVES/metadata/
 ## 6.5 契约校验会拦下什么
 
 ```bash
-PYTHONPATH=SKILL_DIR/scripts/pipeline/src \
-python -m maxone_mea.cli validate \
+axonflow validate \
   --recordings DERIVATIVES/metadata/recordings.csv \
   --events DERIVATIVES/metadata/events.csv \
   --output-dir DERIVATIVES/validation
@@ -177,14 +176,14 @@ python -m maxone_mea.cli validate \
 | error | `recording_id` 重复；`(recording_id, event_id)` 重复；`experimental_unit_id` 为空 |
 | error | `recording_path` 文件不存在（`require_source_files=True` 时）；`events` 引用未知 `recording_id` |
 | error | `start_s`/`stop_s` 非有限、`start_s < 0`、`stop_s <= start_s`；同一录制内区间重叠 |
-| error | 一个 `experimental_unit_id` 对应多个 `subject_id` 或 `group`；一个 `subject_id` 对应多个 `group` |
+| error | 一个 `experimental_unit_id` 对应多个 `subject_id` 或 `group` |
 | error | 某些录制没有任何事件 |
-| warning | `subject_id` 或 `group` 缺失（分别从 `experimental_unit_id` 复制、赋 `"all"`） |
+| warning | `subject_id` 或 `group` 缺失（分别从 `experimental_unit_id` 复制、赋 `"all"`）；或同一 `subject_id` 映射多个 `group`（仅允许用于有意为之的同源供体/分脑区配对设计） |
 | warning | 存在贡献多个实验单位的 subject（提示推断应聚合到 `subject_id`） |
 
 缺列是短路的：一旦发现必需列缺失就立即返回，不再做后续检查，所以修完缺列要重跑一次才能看到剩下的问题。校验器同时写回规范化后的表——`recordings_validated.csv` 里 `recording_path` 已解析为绝对路径，`events_validated.csv` 里缺失的 `phase` 已用 `condition` 填上——后续阶段应当消费这两份而不是原始输入。
 
-有两件事 `validate` **不做**。第一，它不打开 H5，因此**不检查事件窗口是否落在录制时长之内**；`workflow.md` 第 3 节把"protocol phases extending beyond the recording"列在 validate 的停止条件里，但代码里没有这项检查。这个保护实际在两个别的地方：`make_protocol_tables.py` 的时长对账，以及 6.3 描述的运行时裁剪。第二，它不检查相位之间是否留有缝隙——重叠是 error，但两相之间空出三十秒完全合法，连续性只由 `make_protocol_tables.py` 强制。手写 `events.csv` 会把这两道防线一起绕过。
+有两件事 `validate` **不做**。第一，它不打开 H5，因此**不检查事件窗口是否落在录制时长之内**；该保护实际由第 3 章、第 27.3 节的重入规则配合 `mea init` / `make_protocol_tables.py` 的时长对账，以及 6.3 描述的运行时裁剪共同完成。第二，它不检查相位之间是否留有缝隙——重叠是 error，但两相之间空出三十秒完全合法，连续性只由 `make_protocol_tables.py` 与 Excel 协议编译强制。手写 `events.csv` 会把这两道防线一起绕过。
 
 ---
 
@@ -208,9 +207,9 @@ python -m maxone_mea.cli validate \
 
 ## 7.2 稳健统计量与三类排除
 
-每一块里，`_channel_metrics` 对每个通道计算：时间中位数 `median_count`；去中位后的 `mad_sigma_count = 1.4826 × median(|x − median|)`；`rms_count = sqrt(mean(centered²))`；降采样分位数 `p01_count` / `p99_count`；以及 `flat_fraction`，即相邻样本完全相等的比例（`mean(diff(traces, axis=0) == 0)`）。跨块聚合用的是**中位数**而不是均值：某一块恰好撞上一段伪迹，不应该改变整条通道的结论。
+每一块里，`_channel_metrics` 对每个通道计算：时间中位数 `median_count`；在 `300 Hz` 零相位高通滤波后估计的背景噪声 `mad_sigma_count` 与 `rms_hpf_count`（避免 1 Hz 宽带记录的生理慢波 LFP 扭曲 AP 噪声基线），同时保留未滤波宽带 `rms_count`；降采样分位数 `p01_count` / `p99_count`；以及 `flat_fraction`，即相邻样本完全相等的比例（`mean(diff(traces, axis=0) == 0)`）。跨块聚合用的是**中位数**而不是均值：某一块恰好撞上一段伪迹，不应该改变整条通道的结论。
 
-判据建立在 `robust_z(log1p(rms_count))` 上——先取 `log1p` 再做以中位数为中心、以 1.4826×MAD 为尺度的稳健 z。
+判据建立在 `robust_z(log1p(rms_hpf_count))` 上——先取 `log1p` 再做以中位数为中心、以 1.4826×MAD 为尺度的稳健 z。
 
 | 标签 | 判据 | 配置键 | 默认值 |
 | --- | --- | --- | --- |
@@ -275,17 +274,22 @@ python -m maxone_mea.cli validate \
 
 电压阈值以单通道背景 MAD 估计噪声，共模阈值以跨通道中位数的估计标准差归一化。同一个电极连续触轨达到 `local_saturation_min_s`（默认 5 ms）时，保存精确的起止时刻和 `channel_id`。读块边界不会截断持续时间。阵列同步饱和和换液缓冲的 `channel_id` 留空。`rail_duration_s_by_channel` 记录各电极实际触轨秒数，包含短于硬掩膜门槛的触轨样本。
 
-但只有 `hard_mask_candidate_reasons`（默认只有 `saturation`）里列出的原因，才会进入 `bad_intervals.parquet`。`candidate_requires_hard_mask` 做的是集合交——一个小格的 `reason` 是多个原因用 `;` 连成的字符串，只要含有一个硬原因，整格进掩膜。
+但只有 `hard_mask_candidate_reasons`（默认 `[saturation, flat_top_clipping]`）里列出的原因，才会进入 `bad_intervals.parquet`；此外启用默认 `closed_loop_channel_demotion: true` 时，全时程扫描还会将局部饱和超限（默认 `>0.5%`）或高频高通噪声漂移超限（默认 `>25%` 窗口）的个别坏电极自动降级并写出 `channel_qc_effective.parquet`，避免单通道故障抹掉全脑片公共干净时间。`candidate_requires_hard_mask` 做的是集合交——一个小格的 `reason` 是多个原因用 `;` 连成的字符串，只要含有一个硬原因，整格进掩膜。
 
 ```bash
-python SKILL_DIR/scripts/run_pipeline.py ... --stages qc,scan-artifacts
+# 推荐：使用高层预检命令（自动完成 QC + 伪迹闭环降级 + 漂移诊断 + MUA + 合规 LFP）
+mea precheck ./my_study
+
+# 或直接调用底层阶段驱动
+python -m maxone_mea.bundled_workflows.run_mea_pipeline ... --stages qc,scan-artifacts
 ```
 
 ```
 DERIVATIVES/recordings/<RECORDING_ID>/artifacts/
-├── artifact_candidate_bins.parquet   # 全部触发格 + 三个连续量（诊断用）
+├── artifact_candidate_bins.parquet   # 全部触发格 + 连续诊断量
 ├── bad_intervals.parquet             # 仅硬原因 + 条件切换缓冲（会被下游消费）
-├── artifact_scan_summary.json        # n_candidate_bins / n_hard_mask_candidate_bins / bad_fraction …
+├── channel_qc_effective.parquet      # 两阶段闭环降级后的有效通道 QC 表
+├── artifact_scan_summary.json        # n_candidate_bins / bad_fraction / closed_loop_demotion …
 └── run_manifest.json
 ```
 
@@ -297,7 +301,7 @@ DERIVATIVES/recordings/<RECORDING_ID>/artifacts/
 
 更要命的是这个删除是**不对称**的。基线期爆发多，药物抑制期爆发少，于是基线被删掉的时间显著多于药物期。`valid_duration_s` 是速率分母，基线分母变小，基线速率被抬高，而药物期几乎不受影响——药效凭空被夸大。这不是随机噪声，是一个与自变量方向一致的偏倚，任何统计检验都无法把它区分出来，因为它长得和真效应一模一样。
 
-所以默认只有 `saturation` 进硬掩膜：撞 ADC 轨是可验证的硬件失效，神经元不会让放大器撞轨。`default.yaml` 在这一段的注释里写得很直白："Synchronous events may be biological network bursts. Only verified hard failures are blanked; review candidate bins before expanding this list."
+所以默认只有 `saturation` 与 `flat_top_clipping`（硬件数字撞轨与模拟前端削顶）进硬掩膜：它们是可验证的硬件非线性失效，正常神经元活动不会让放大器长期卡在常数平台。`default.yaml` 在这一段的注释里写得很直白："Synchronous events may be biological network bursts. Only verified hard failures are blanked; review candidate bins before expanding this list."
 
 第二类进入 `bad_intervals` 的东西是条件切换缓冲，但它不是**探测**出来的，而是从**审阅过的 events 表**推出来的。`include_condition_transitions: true` 时，对每个非零的 `events["start_s"]` 生成一段 `[boundary − transition_exclude_before_s, boundary + transition_exclude_after_s)`，reason 记为 `condition_transition`，source 记为 `events_table`。注意它**跨边界**：吃掉前一相的尾巴和后一相的开头。
 
@@ -328,7 +332,7 @@ DERIVATIVES/recordings/<RECORDING_ID>/artifacts/
 
 ## 8.4 默认配置为什么会主动报错
 
-一个事实：`default.yaml` 同时写着 `hard_mask_candidate_reasons: [saturation]` 和 `adc_min_count: null` / `adc_max_count: null`。用它直接跑 `scan-artifacts` 会得到一个 `ValueError`，消息里给出两条明确的出路。
+一个事实：`default.yaml` 同时写着 `hard_mask_candidate_reasons: [saturation, flat_top_clipping]` 和 `adc_min_count: null` / `adc_max_count: null`。用它直接跑 `scan-artifacts` 会得到一个 `ValueError`，消息里给出两条明确的出路。
 
 这是**故意设计的**。两个设置单独看都合理：ADC 轨是硬件和 dtype 相关的，通用默认不该猜；饱和是唯一足够安全、可以自动清除的硬掩膜理由。但组合起来它们构成一个闭环——探测器永远不会触发，硬掩膜里永远只剩条件切换缓冲，而 `bad_intervals.parquet` 照常生成、`n_bad_intervals` 有值、每个阶段都返回成功。
 

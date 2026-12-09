@@ -100,19 +100,21 @@ subject / animal          ← 真正的独立生物学样本
 
 # 3　阶段注册、依赖与重入
 
-## 3.1 阶段清单
+## 3.1 阶段清单与高层 `mea` 入口
 
-驱动脚本 `workflows/run_mea_pipeline.py` 维护一份有序的阶段注册表。顺序不是装饰，它编码了真实的数据依赖：
+日常湿实验分析推荐直接通过高层 CLI `mea`（与 `axonflow` 等价）的 9 条命令驱动全流程（`mea init / doctor / precheck / upstream / resume / analyze / status / report / clean`）；底层驱动模块 `maxone_mea.bundled_workflows.run_mea_pipeline`（兼容包装器 `workflows/run_mea_pipeline.py`）则维护一份有序的阶段注册表。顺序不是装饰，它编码了真实的数据依赖：
 
 ```text
-qc → scan-artifacts → vendor-mua → lfp → prepare → sort-prepared
-   → sort-comparisons → compare-sorters → postprocess
-   → export-waveform-review → cluster-waveforms-group → unit-features
-   → cluster-baseline-activity → network → array-waveform-map
+qc → scan-artifacts → vendor-mua / drift-audit / lfp / lfp-pac
+   → prepare → sort-prepared → sort-comparisons → compare-sorters
+   → postprocess → export-waveform-review → cluster-waveforms-group
+   → unit-features → cluster-baseline-activity → cluster-hierarchical-taxonomy
+   → network / spike-field → array-waveform-map
    → sua-cluster-downstream → phenotype-signatures
+   → sua-detailed / summary-figures
 ```
 
-其中 `lfp` 是一条平行分支：它挂在 QC 与伪迹扫描之后，与分选完全无关，因为局部场电位不需要 spike。
+其中 `lfp` 与 `lfp-pac` 是平行分支：它们挂在 QC 与伪迹扫描之后，与分选完全无关，因为局部场电位不需要 spike；`drift-audit` 也在 `mea precheck` 阶段运行，在 GPU 分选前诊断 MUA 下降原因。
 
 ## 3.2 默认阶段与 opt-in 阶段
 

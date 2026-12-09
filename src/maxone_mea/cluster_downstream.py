@@ -573,29 +573,78 @@ def cross_view_reorganization(
         observed, inference_type = _add_inference_unit_id(
             observed, metadata
         )
-        inference = (
-            observed.groupby(
-                [
-                    "inference_unit_id",
-                    "subject_id",
-                    "group",
-                    "view_a",
-                    "view_b",
-                    "phenotype_a",
-                    "phenotype_b",
-                ],
-                as_index=False,
-                observed=True,
+        if "experimental_unit_id" in observed.columns and inference_type == "subject_id":
+            eu_level = (
+                observed.groupby(
+                    [
+                        "experimental_unit_id",
+                        "inference_unit_id",
+                        "subject_id",
+                        "group",
+                        "view_a",
+                        "view_b",
+                        "phenotype_a",
+                        "phenotype_b",
+                    ],
+                    as_index=False,
+                    observed=True,
+                )
+                .agg(
+                    conditional_probability_b_given_a=(
+                        "conditional_probability_b_given_a",
+                        "mean",
+                    ),
+                    n_units=("n_units", "sum"),
+                    n_recordings=("recording_id", "nunique"),
+                )
             )
-            .agg(
-                conditional_probability_b_given_a=(
-                    "conditional_probability_b_given_a",
-                    "mean",
-                ),
-                n_units=("n_units", "sum"),
-                n_recordings=("recording_id", "nunique"),
+            inference = (
+                eu_level.groupby(
+                    [
+                        "inference_unit_id",
+                        "subject_id",
+                        "group",
+                        "view_a",
+                        "view_b",
+                        "phenotype_a",
+                        "phenotype_b",
+                    ],
+                    as_index=False,
+                    observed=True,
+                )
+                .agg(
+                    conditional_probability_b_given_a=(
+                        "conditional_probability_b_given_a",
+                        "mean",
+                    ),
+                    n_units=("n_units", "sum"),
+                    n_recordings=("n_recordings", "sum"),
+                )
             )
-        )
+        else:
+            inference = (
+                observed.groupby(
+                    [
+                        "inference_unit_id",
+                        "subject_id",
+                        "group",
+                        "view_a",
+                        "view_b",
+                        "phenotype_a",
+                        "phenotype_b",
+                    ],
+                    as_index=False,
+                    observed=True,
+                )
+                .agg(
+                    conditional_probability_b_given_a=(
+                        "conditional_probability_b_given_a",
+                        "mean",
+                    ),
+                    n_units=("n_units", "sum"),
+                    n_recordings=("recording_id", "nunique"),
+                )
+            )
         inference["inference_unit_type"] = inference_type
         inference["labels_refit_for_cross_view_analysis"] = False
         rows.append(inference)
@@ -647,6 +696,16 @@ def aitchison_permanova(
     paired: bool = False,
 ) -> dict[str, Any]:
     """Group-blind composition test with restricted paired permutations."""
+    if paired and not composition.empty:
+        # Validate cohort design on pre-pivot unique (inference_unit_id, group) rows
+        # so 0-candidate NaN rows cannot trigger spurious unpaired-design crashes, while
+        # true between-subject designs still fail loudly.
+        design_pairs = composition[["inference_unit_id", "group"]].drop_duplicates()
+        _validate_paired_design(
+            design_pairs["inference_unit_id"].astype(str).to_numpy(),
+            design_pairs["group"].astype(str).to_numpy(),
+            "paired PERMANOVA",
+        )
     wide = composition.pivot_table(
         index=["inference_unit_id", "group"],
         columns="phenotype",
@@ -654,17 +713,23 @@ def aitchison_permanova(
         aggfunc="mean",
         fill_value=0.0,
     )
+    if paired and not wide.empty:
+        # Retain only inference units present in every group after pivoting finite compositions.
+        expected_groups = set(wide.index.get_level_values("group").astype(str).unique())
+        counts_per_unit = (
+            wide.index.to_frame(index=False)
+            .groupby("inference_unit_id")["group"]
+            .nunique()
+        )
+        complete_units = set(counts_per_unit.loc[counts_per_unit == len(expected_groups)].index.astype(str))
+        wide = wide.loc[wide.index.get_level_values("inference_unit_id").astype(str).isin(complete_units)]
     labels = wide.index.get_level_values("group").astype(str).to_numpy()
     pair_ids = (
         wide.index.get_level_values("inference_unit_id")
         .astype(str)
         .to_numpy()
     )
-    if paired:
-        # Validate at the entry of the paired path: on a between-subject
-        # design every pair has one member, the restricted permutation
-        # reproduces the observed labels every draw, and the test silently
-        # reports p = 1.0.
+    if paired and len(wide) > 0:
         _validate_paired_design(pair_ids, labels, "paired PERMANOVA")
     if len(wide) < 4 or wide.shape[1] < 2 or len(np.unique(labels)) < 2:
         return {
@@ -778,8 +843,12 @@ def pairwise_inference_contrasts(
     *,
     value_column: str,
     family_columns: list[str],
+    bh_family_columns: list[str] | tuple[str, ...] | None = None,
     paired: bool = False,
+    minimum_n_for_test: int = 5,
+    group_column: str = "group",
 ) -> pd.DataFrame:
+    min_n = max(2, int(minimum_n_for_test))
     rows: list[dict[str, Any]] = []
     groupby: str | list[str] = (
         family_columns[0] if len(family_columns) == 1 else family_columns
@@ -787,29 +856,31 @@ def pairwise_inference_contrasts(
     for keys, subset in table.groupby(groupby, dropna=False, observed=True):
         keys = keys if isinstance(keys, tuple) else (keys,)
         identity = dict(zip(family_columns, keys))
-        groups = sorted(subset["group"].dropna().astype(str).unique())
+        groups = sorted(subset[group_column].dropna().astype(str).unique())
         for first, second in combinations(groups, 2):
-            first_table = subset.loc[
-                subset["group"].astype(str).eq(first),
+            first_raw = subset.loc[
+                subset[group_column].astype(str).eq(first),
                 ["inference_unit_id", value_column],
-            ].dropna()
-            second_table = subset.loc[
-                subset["group"].astype(str).eq(second),
+            ]
+            second_raw = subset.loc[
+                subset[group_column].astype(str).eq(second),
                 ["inference_unit_id", value_column],
-            ].dropna()
+            ]
+            first_table = first_raw.dropna()
+            second_table = second_raw.dropna()
             if paired:
-                # Validate the design at the entry of the paired path: on a
-                # between-subject design the inference_unit_id merge below
-                # silently produces zero rows and every paired statistic
-                # degenerates to NaN, so fail loudly instead.
-                first_ids = set(first_table["inference_unit_id"].astype(str))
-                second_ids = set(second_table["inference_unit_id"].astype(str))
-                unpaired_ids = first_ids ^ second_ids
-                if unpaired_ids:
+                # Validate cohort design on the pre-dropna inference_unit_id roster
+                # so true between-subject designs fail loudly, while complete-case
+                # NaN missingness on one condition (e.g. 0/0 unassigned fraction or
+                # <5 spikes for CV2) intersects cleanly on finite paired subjects.
+                raw_first_ids = set(first_raw["inference_unit_id"].astype(str))
+                raw_second_ids = set(second_raw["inference_unit_id"].astype(str))
+                if raw_first_ids ^ raw_second_ids:
+                    unpaired_ids = raw_first_ids ^ raw_second_ids
                     raise ValueError(
                         f"paired contrast {second}_minus_{first} "
                         f"(family {identity}): {len(unpaired_ids)} of "
-                        f"{len(first_ids | second_ids)} pair_ids appear in "
+                        f"{len(raw_first_ids | raw_second_ids)} pair_ids appear in "
                         "only one group; `--paired` requires a within-subject "
                         "design in which every inference unit is observed "
                         "once in each group"
@@ -817,21 +888,32 @@ def pairwise_inference_contrasts(
                 paired_values = first_table.merge(
                     second_table,
                     on="inference_unit_id",
+                    how="inner",
                     suffixes=("_first", "_second"),
                     validate="one_to_one",
                 )
                 a = paired_values[f"{value_column}_first"].to_numpy(float)
                 b = paired_values[f"{value_column}_second"].to_numpy(float)
-                p_primary = (
-                    float(stats.ttest_rel(a, b).pvalue)
-                    if len(a) >= 2
-                    else np.nan
-                )
-                p_secondary = (
-                    float(stats.wilcoxon(b - a).pvalue)
-                    if len(a) >= 2 and np.any(~np.isclose(a, b))
-                    else np.nan
-                )
+                if len(a) >= min_n:
+                    from .downstream.inference import _wilcoxon_two_sided_exact_ties
+
+                    diffs = b - a
+                    p_secondary = (
+                        _wilcoxon_two_sided_exact_ties(diffs)
+                        if np.any(~np.isclose(a, b))
+                        else 1.0
+                    )
+                    if np.allclose(a, b):
+                        p_primary = 1.0
+                    elif np.isclose(float(np.std(diffs, ddof=1)), 0.0):
+                        p_primary = p_secondary
+                    else:
+                        p_primary = float(stats.ttest_rel(a, b).pvalue)
+                    test_status = "tested_paired"
+                else:
+                    p_primary = np.nan
+                    p_secondary = np.nan
+                    test_status = f"descriptive_underpowered_n<{min_n}"
                 effect = float(np.mean(b - a)) if len(a) else np.nan
                 effect_hedges_g = np.nan
                 effect_paired_d = _paired_cohen_d(b - a)
@@ -839,20 +921,21 @@ def pairwise_inference_contrasts(
             else:
                 a = first_table[value_column].to_numpy(float)
                 b = second_table[value_column].to_numpy(float)
-                p_primary = (
-                    float(
-                        stats.ttest_ind(
-                            a, b, equal_var=False, nan_policy="omit"
-                        ).pvalue
-                    )
-                    if len(a) >= 2 and len(b) >= 2
-                    else np.nan
-                )
-                p_secondary = (
-                    float(stats.mannwhitneyu(a, b).pvalue)
-                    if len(a) and len(b)
-                    else np.nan
-                )
+                if len(a) >= min_n and len(b) >= min_n:
+                    p_secondary = float(stats.mannwhitneyu(a, b).pvalue)
+                    if np.isclose(float(np.std(a, ddof=1)), 0.0) and np.isclose(float(np.std(b, ddof=1)), 0.0):
+                        p_primary = 1.0 if np.isclose(float(np.mean(a)), float(np.mean(b))) else p_secondary
+                    else:
+                        p_primary = float(
+                            stats.ttest_ind(
+                                a, b, equal_var=False, nan_policy="omit"
+                            ).pvalue
+                        )
+                    test_status = "tested_independent"
+                else:
+                    p_primary = np.nan
+                    p_secondary = np.nan
+                    test_status = f"descriptive_underpowered_n<{min_n}"
                 effect = (
                     float(np.mean(b) - np.mean(a))
                     if len(a) and len(b)
@@ -879,6 +962,7 @@ def pairwise_inference_contrasts(
                     "effect_paired_d": effect_paired_d,
                     "p_primary": p_primary,
                     "p_secondary": p_secondary,
+                    "test_status": test_status,
                     "analysis_level": "inference_unit",
                     "experimental_design": (
                         "paired" if paired else "independent"
@@ -887,11 +971,15 @@ def pairwise_inference_contrasts(
             )
     result = pd.DataFrame(rows)
     if not result.empty:
-        # BH within each declared family (the ``family_columns`` identity):
-        # correcting over the entire returned frame would mix families and
-        # contradict the declared multiplicity scope.
+        # BH within the declared multiplicity scope (`bh_family_columns` when
+        # supplied, else `family_columns` for backward compatibility).
+        scope_columns = (
+            list(family_columns)
+            if bh_family_columns is None
+            else list(bh_family_columns)
+        )
         family_keys = [
-            column for column in family_columns if column in result
+            column for column in scope_columns if column in result
         ]
         if family_keys:
             grouped = result.groupby(
@@ -956,8 +1044,7 @@ def within_phenotype_summary(
         current = merged.copy()
         current["value"] = pd.to_numeric(current[metric], errors="coerce")
         recording_summary = (
-            current.dropna(subset=["value"])
-            .groupby(
+            current.groupby(
                 [
                     "recording_id",
                     "experimental_unit_id",
@@ -971,7 +1058,7 @@ def within_phenotype_summary(
             )
             .agg(
                 value=("value", "median"),
-                n_units=("unit_key", "nunique"),
+                n_units=("value", lambda s: int(s.notna().sum())),
             )
         )
         recording_summary["metric"] = metric
@@ -993,18 +1080,37 @@ def within_phenotype_summary(
         "phenotype",
         "metric",
     ]
-    inference = (
-        recording_level.groupby(
-            group_columns,
-            as_index=False,
-            observed=True,
+    if "experimental_unit_id" in recording_level.columns and inference_type == "subject_id":
+        eu_cols = ["experimental_unit_id", *group_columns]
+        eu_level = (
+            recording_level.groupby(eu_cols, as_index=False, observed=True)
+            .agg(
+                value=("value", "mean"),
+                n_units=("n_units", "sum"),
+                n_recordings=("recording_id", "nunique"),
+            )
         )
-        .agg(
-            value=("value", "mean"),
-            n_units=("n_units", "sum"),
-            n_recordings=("recording_id", "nunique"),
+        inference = (
+            eu_level.groupby(group_columns, as_index=False, observed=True)
+            .agg(
+                value=("value", "mean"),
+                n_units=("n_units", "sum"),
+                n_recordings=("n_recordings", "sum"),
+            )
         )
-    )
+    else:
+        inference = (
+            recording_level.groupby(
+                group_columns,
+                as_index=False,
+                observed=True,
+            )
+            .agg(
+                value=("value", "mean"),
+                n_units=("n_units", "sum"),
+                n_recordings=("recording_id", "nunique"),
+            )
+        )
     inference["view"] = view
     inference["inference_role"] = np.where(
         view in {"pharmacodynamic", "evoked"},
@@ -1012,7 +1118,11 @@ def within_phenotype_summary(
         np.where(
             view == "baseline_activity",
             "fixed_baseline_phenotype_baseline_metrics_are_post_selection",
-            "fixed_group_blind_phenotype",
+            np.where(
+                view == "hierarchical_taxonomy",
+                "fixed_hierarchical_phenotype_level2_baseline_activity_metrics_are_post_selection",
+                "fixed_group_blind_phenotype",
+            ),
         ),
     )
     inference["inference_unit_type"] = inference_type
@@ -1173,6 +1283,12 @@ def trajectory_cluster_permutation_test(
     rng = np.random.default_rng(random_seed)
 
     if design == "paired":
+        pair_summary = selected[[pair_id_column, "group"]].drop_duplicates()
+        _validate_paired_design(
+            pair_summary[pair_id_column].to_numpy(),
+            pair_summary["group"].to_numpy(),
+            f"trajectory {second}_minus_{first}",
+        )
         wide = selected.pivot_table(
             index=pair_id_column,
             columns=["group", time_column],
@@ -1415,11 +1531,22 @@ def run_cluster_downstream(
     random_seed: int = 0,
     network_edges: pd.DataFrame | None = None,
     network_view: str = "none",
+    minimum_n_for_test: int = 5,
+    analysis_label_column: str = "phase",
 ) -> ClusterDownstreamTables:
     units, catalog = integrate_cluster_views(
         unit_features, view_assignments
     )
     catalog = select_primary_view(catalog, primary_view)
+    rec_meta_check = _recording_metadata(recordings)
+    n_groups_total = int(rec_meta_check["group"].dropna().astype(str).nunique())
+    # Detect longitudinal within-subject designs (e.g. single group or distinct groups across
+    # subjects where pairing occurs across phases/conditions rather than across `group`).
+    subj_groups_max = int(
+        rec_meta_check.groupby("subject_id", observed=True)["group"].nunique().max()
+    ) if not rec_meta_check.empty else 0
+    pair_across_phases = bool(paired and subj_groups_max <= 1)
+
     composition_recording_parts: list[pd.DataFrame] = []
     composition_inference_parts: list[pd.DataFrame] = []
     composition_contrast_parts: list[pd.DataFrame] = []
@@ -1437,53 +1564,88 @@ def run_cluster_downstream(
         )
         composition_recording_parts.append(recording)
         composition_inference_parts.append(inference)
-        composition_contrast_parts.append(
-            pairwise_inference_contrasts(
-                inference,
-                value_column="fraction_all_candidates",
-                family_columns=["view", "phenotype"],
-                paired=paired,
-            )
-        )
-        permanova_rows.append(
-            {
-                "view": view,
-                "test": "Aitchison_PERMANOVA_with_unassigned_part",
-                **aitchison_permanova(
+        if not (pair_across_phases and n_groups_total < 2):
+            composition_contrast_parts.append(
+                pairwise_inference_contrasts(
                     inference,
-                    n_permutations=n_permutations,
-                    random_seed=random_seed,
-                    paired=paired,
-                ),
-            }
-        )
+                    value_column="fraction_all_candidates",
+                    family_columns=["view", "phenotype"],
+                    bh_family_columns=["view"],
+                    paired=paired and not pair_across_phases,
+                    minimum_n_for_test=minimum_n_for_test,
+                )
+            )
+            permanova_rows.append(
+                {
+                    "view": view,
+                    "test": "Aitchison_PERMANOVA_with_unassigned_part",
+                    **aitchison_permanova(
+                        inference,
+                        n_permutations=n_permutations,
+                        random_seed=random_seed,
+                        paired=paired and not pair_across_phases,
+                    ),
+                }
+            )
+        else:
+            permanova_rows.append(
+                {
+                    "view": view,
+                    "test": "Aitchison_PERMANOVA_with_unassigned_part",
+                    "pseudo_f": np.nan,
+                    "p_permutation": np.nan,
+                    "n_inference_units": int(inference["inference_unit_id"].nunique()) if not inference.empty else 0,
+                    "n_composition_parts": int(inference["phenotype"].nunique()) if not inference.empty else 0,
+                    "includes_unassigned_part": UNASSIGNED in set(inference["phenotype"]) if not inference.empty else False,
+                }
+            )
         within = within_phenotype_summary(
             unit_features,
             units,
             recordings,
             view=view,
             label_column=label_column,
+            analysis_label_column=analysis_label_column,
         )
         if not within.empty:
             within_parts.append(within)
-            analysis_label = (
-                "phase"
-                if "phase" in within
-                else ("condition" if "condition" in within else "event_id")
-            )
-            within_contrast_parts.append(
-                pairwise_inference_contrasts(
-                    within,
-                    value_column="value",
-                    family_columns=[
-                        "view",
-                        "phenotype",
-                        "metric",
-                        analysis_label,
-                    ],
-                    paired=paired,
+            resolved_label = (
+                analysis_label_column
+                if analysis_label_column in within
+                else (
+                    "phase"
+                    if "phase" in within
+                    else ("condition" if "condition" in within else "event_id")
                 )
             )
+            if pair_across_phases and within[resolved_label].dropna().astype(str).nunique() >= 2:
+                within_contrast_parts.append(
+                    pairwise_inference_contrasts(
+                        within,
+                        value_column="value",
+                        family_columns=["view", "group", "phenotype", "metric"],
+                        bh_family_columns=["view", "group", "metric"],
+                        paired=True,
+                        minimum_n_for_test=minimum_n_for_test,
+                        group_column=resolved_label,
+                    )
+                )
+            else:
+                within_contrast_parts.append(
+                    pairwise_inference_contrasts(
+                        within,
+                        value_column="value",
+                        family_columns=[
+                            "view",
+                            "phenotype",
+                            "metric",
+                            resolved_label,
+                        ],
+                        bh_family_columns=["view", "metric", resolved_label],
+                        paired=paired and not pair_across_phases,
+                        minimum_n_for_test=minimum_n_for_test,
+                    )
+                )
     network = pd.DataFrame()
     if network_edges is not None and not network_edges.empty:
         if network_view not in view_assignments:
@@ -1515,9 +1677,11 @@ def run_cluster_downstream(
                 "phenotype_a",
                 "phenotype_b",
             ],
-            paired=paired,
+            bh_family_columns=["view_a", "view_b"],
+            paired=paired and not pair_across_phases,
+            minimum_n_for_test=minimum_n_for_test,
         )
-        if not cross_view.empty
+        if (not cross_view.empty and not (pair_across_phases and n_groups_total < 2))
         else pd.DataFrame()
     )
     return ClusterDownstreamTables(

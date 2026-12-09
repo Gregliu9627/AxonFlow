@@ -37,6 +37,7 @@ from ..core.bundle import (
     BUNDLE_LOCK_NAME,
     bundle_lock_path,
     freeze_canonical_bundle,
+    load_canonical_bundle,
     unit_features_stale_reasons,
 )
 from ..io import inspect_maxwell_h5
@@ -48,10 +49,16 @@ from ..paths import (
     run_manifest_path,
     safe_name,
 )
-from ..provenance import stale_manifest_config, stale_manifest_inputs
+from ..provenance import full_sha256, stale_manifest_config, stale_manifest_inputs
 from ..recipes import AVAILABLE_RECIPES, run_standard_recipe
+from ..waveform_review import verify_manual_curation_freshness
 from .excel_sheet import compile_experiment_sheet, init_experiment_project
-from .reports import generate_qc_report_html, generate_summary_report_html
+from .reports import (
+    _discover_recipes_by_freshness,
+    _verify_bundle_integrity,
+    generate_qc_report_html,
+    generate_summary_report_html,
+)
 
 HUMAN_PANEL = "Project Workflow Commands (Recommended)"
 STATE_FILENAME = "project_state.json"
@@ -125,6 +132,27 @@ def _resolved_pulses_csv(meta_dir: Path) -> Path | None:
     return fallback if fallback.is_file() else None
 
 
+def _sheet_needs_recompile(sheet_path: Path, meta_dir: Path) -> tuple[bool, str]:
+    """Detect whether `experiment_sheet.xlsx` has never been compiled or changed since compilation."""
+    if not sheet_path.exists():
+        return False, "no_sheet"
+    if not (meta_dir / "recordings.csv").is_file() or not (meta_dir / "events.csv").is_file():
+        return True, "missing compiled recordings.csv/events.csv"
+    manifest_file = meta_dir / "protocol_table_manifest.json"
+    if not manifest_file.is_file():
+        return True, "missing protocol_table_manifest.json"
+    try:
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True, "unreadable protocol_table_manifest.json"
+    recorded_sha = manifest.get("source_sheet_sha256")
+    if sheet_path.is_file() and recorded_sha:
+        current_sha = full_sha256(sheet_path)
+        if str(recorded_sha) != current_sha:
+            return True, f"{sheet_path.name} modified after last compile ({str(recorded_sha)[:12]} -> {current_sha[:12]})"
+    return False, "fresh"
+
+
 def _update_project_state(project_dir: Path, **updates: Any) -> dict[str, Any]:
     state_file = project_dir / STATE_FILENAME
     current = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
@@ -137,7 +165,7 @@ def _update_project_state(project_dir: Path, **updates: Any) -> dict[str, Any]:
 def _py_env() -> dict[str, str]:
     env = os.environ.copy()
     src_dir = _repo_root() / "src"
-    if src_dir.is_dir():
+    if (src_dir / "maxone_mea" / "__init__.py").is_file():
         src = str(src_dir)
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = src if not existing else f"{src}:{existing}"
@@ -158,11 +186,40 @@ def collect_doctor_report(target_dir: Path | None = None) -> dict[str, Any]:
         "ready_for_qc_and_downstream": True,
         "ready_for_gpu_kilosort": False,
     }
-    for pkg in ("numpy", "scipy", "pandas", "pyarrow", "h5py", "sklearn", "spikeinterface", "kilosort", "mountainsort5", "openpyxl"):
+    for pkg in (
+        "numpy",
+        "scipy",
+        "pandas",
+        "pyarrow",
+        "h5py",
+        "sklearn",
+        "matplotlib",
+        "yaml",
+        "typer",
+        "numba",
+        "networkx",
+        "spikeinterface",
+        "kilosort",
+        "mountainsort5",
+        "openpyxl",
+    ):
         spec = importlib.util.find_spec(pkg)
         checks["packages"][pkg] = bool(spec is not None)
 
-    if not all(checks["packages"][k] for k in ("numpy", "scipy", "pandas", "pyarrow", "h5py", "spikeinterface")):
+    core_required = (
+        "numpy",
+        "scipy",
+        "pandas",
+        "pyarrow",
+        "h5py",
+        "matplotlib",
+        "yaml",
+        "typer",
+        "numba",
+        "networkx",
+        "spikeinterface",
+    )
+    if not all(checks["packages"][k] for k in core_required):
         checks["ready_for_qc_and_downstream"] = False
 
     if importlib.util.find_spec("torch") is not None:
@@ -191,14 +248,18 @@ def collect_doctor_report(target_dir: Path | None = None) -> dict[str, Any]:
     )
 
     probe_dir = Path(target_dir).expanduser().resolve() if target_dir else Path.cwd().resolve()
-    check_anchor = probe_dir if probe_dir.exists() else probe_dir.parent
+    est_gib = 0.0
+    disk_target = probe_dir
+    if (probe_dir / "project.yaml").is_file():
+        ctx = resolve_project_context(probe_dir)
+        est_gib = ctx["estimated_cache_gib"]
+        disk_target = ctx["derivatives_dir"]
+    check_anchor = disk_target
+    while not check_anchor.exists() and check_anchor != check_anchor.parent:
+        check_anchor = check_anchor.parent
     if check_anchor.exists():
         usage = shutil.disk_usage(check_anchor)
         free_gib = usage.free / (1024.0**3)
-        est_gib = 0.0
-        if (probe_dir / "project.yaml").is_file():
-            ctx = resolve_project_context(probe_dir)
-            est_gib = ctx["estimated_cache_gib"]
         checks["disk_check"] = {
             "path": str(check_anchor),
             "free_gib": round(free_gib, 2),
@@ -213,8 +274,8 @@ def inspect_project_status(project_or_deriv: Path, *, sorter_override: str | Non
     ctx = resolve_project_context(project_or_deriv, sorter_override=sorter_override)
     deriv: Path = ctx["derivatives_dir"]
     sorter: str = ctx["primary_sorter"]
-    lock_exists = bundle_lock_path(deriv).is_file()
-    lock_data = json.loads(bundle_lock_path(deriv).read_text(encoding="utf-8")) if lock_exists else {}
+    has_lock, lock_verified, integrity_error = _verify_bundle_integrity(deriv)
+    lock_data = json.loads(bundle_lock_path(deriv).read_text(encoding="utf-8")) if has_lock else {}
 
     rec_ids = list_recording_ids(deriv)
     if not rec_ids and (deriv / "metadata" / "recordings.csv").is_file():
@@ -229,8 +290,29 @@ def inspect_project_status(project_or_deriv: Path, *, sorter_override: str | Non
         if (layout.drift_audit / "drift_audit_summary.json").is_file():
             drift_status = json.loads((layout.drift_audit / "drift_audit_summary.json").read_text(encoding="utf-8")).get("primary_status")
         sort_done = (layout.sorting / "sorting_summary.json").is_file() or (layout.sorting / "sorting").is_dir()
-        post_done = (layout.sua / AUTOMATIC_METRICS_NAME).is_file()
-        curated_done = (layout.sua / CURATED_METRICS_NAME).is_file()
+        auto_path = layout.sua / AUTOMATIC_METRICS_NAME
+        curated_path = layout.sua / CURATED_METRICS_NAME
+        post_done = auto_path.is_file()
+        curated_done = curated_path.is_file()
+        rec_lock = lock_data.get("recordings", {}).get(rid, {}) if has_lock else {}
+        bypassed_flag = bool(
+            lock_data.get("manual_curation_bypassed", False)
+            or rec_lock.get("manual_review_bypassed", False)
+        )
+        if curated_done and post_done:
+            try:
+                verify_manual_curation_freshness(curated_path, auto_path)
+                review_state = "applied"
+            except Exception:
+                review_state = "stale_review"
+        elif curated_done:
+            review_state = "applied"
+        elif has_lock and rid in lock_data.get("recordings", {}) and bypassed_flag:
+            review_state = "bypassed"
+        elif post_done:
+            review_state = "awaiting_review"
+        else:
+            review_state = "pending"
         feat_done = (layout.features / "sorted_unit_spikes.parquet").is_file()
         rows.append(
             {
@@ -238,26 +320,29 @@ def inspect_project_status(project_or_deriv: Path, *, sorter_override: str | Non
                 "qc_and_mask": "done" if (qc_done and art_done) else ("partial" if qc_done else "pending"),
                 "drift_verdict": drift_status or "pending",
                 "sorting_and_postprocess": "done" if (sort_done and post_done) else ("sorted" if sort_done else "pending"),
-                "manual_review": "applied" if curated_done else ("awaiting_review" if post_done else "pending"),
+                "manual_review": review_state,
                 "unit_features": "done" if feat_done else "pending",
-                "bundle_locked": bool(lock_exists and rid in lock_data.get("recordings", {})),
+                "bundle_locked": bool(has_lock and lock_verified and rid in lock_data.get("recordings", {})),
             }
         )
 
-    completed_recipes: list[str] = []
-    if (deriv / "recipes").is_dir():
-        completed_recipes = sorted(
-            p.name for p in (deriv / "recipes").iterdir() if (p / "recipe_summary.json").is_file()
-        )
+    current_recipes, stale_recipe_entries = _discover_recipes_by_freshness(
+        deriv, bundle_integrity=(has_lock, lock_verified, integrity_error)
+    )
+    completed_recipes = [p.name for p in current_recipes]
+    stale_recipes = [{"recipe": p.name, "reason": reason} for p, reason in stale_recipe_entries]
 
     return {
         "project_dir": str(ctx["project_dir"]),
         "derivatives_dir": str(deriv),
         "primary_sorter": sorter,
-        "bundle_locked": lock_exists,
+        "bundle_locked": has_lock,
+        "bundle_integrity_ok": lock_verified,
+        "bundle_integrity_error": integrity_error,
         "qc_report_html": str(deriv / "qc_report.html") if (deriv / "qc_report.html").is_file() else None,
         "summary_report_html": str(deriv / "summary_report.html") if (deriv / "summary_report.html").is_file() else None,
         "completed_recipes": completed_recipes,
+        "stale_recipes": stale_recipes,
         "recordings": rows,
     }
 
@@ -272,8 +357,11 @@ def register_human_commands(app: typer.Typer) -> None:
     ) -> None:
         """Check Python environment, GPU/CUDA, installed sorters, and free disk space."""
         rep = collect_doctor_report(project_dir)
+        disk_ok = True if not rep["disk_check"] else bool(rep["disk_check"]["sufficient_space"])
         if as_json:
             typer.echo(json.dumps(rep, indent=2, ensure_ascii=False))
+            if not rep["ready_for_qc_and_downstream"] or not disk_ok:
+                raise typer.Exit(code=1)
             return
         typer.echo(f"AxonFlow v{rep['pipeline_version']} ({rep['python_executable']})")
         typer.echo(f"  Core QC & Downstream Ready : {'YES' if rep['ready_for_qc_and_downstream'] else 'NO'}")
@@ -286,6 +374,8 @@ def register_human_commands(app: typer.Typer) -> None:
                 f"(estimated prepared_ap cache: {dc['estimated_prepared_cache_gib']:.2f} GiB -> "
                 f"{'OK' if dc['sufficient_space'] else 'LOW DISK WARNING'})"
             )
+        if not rep["ready_for_qc_and_downstream"] or not disk_ok:
+            raise typer.Exit(code=1)
 
     @app.command("init", rich_help_panel=HUMAN_PANEL)
     def init_cmd(
@@ -313,15 +403,31 @@ def register_human_commands(app: typer.Typer) -> None:
     def precheck_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder (containing project.yaml) or derivatives root.")],
         config: Annotated[Path | None, typer.Option("--config", help="Override pipeline YAML.")] = None,
+        skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Skip per-recording precheck stages that are already complete and fresh.")] = True,
     ) -> None:
         """Compile Excel sheet, run closed-loop QC + drift audit + MUA + eligible LFP, and render `qc_report.html`."""
+        from ..bundled_workflows.run_mea_pipeline import _per_recording_stage_completed
+
         ctx = resolve_project_context(project)
         deriv: Path = ctx["derivatives_dir"]
         cfg_path: Path = resolve_config_path(config) if config else ctx["config_path"]
+        loaded_cfg = load_config(cfg_path)
+        if config is not None:
+            proj_yaml = ctx["project_dir"] / "project.yaml"
+            if proj_yaml.is_file():
+                p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
+                p_meta["config_path"] = str(cfg_path)
+                proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
         meta_dir = deriv / "metadata"
 
         if ctx["sheet_path"].exists():
-            compile_info = compile_experiment_sheet(ctx["sheet_path"], meta_dir)
+            prep_cfg = loaded_cfg.get("preprocessing", {})
+            compile_info = compile_experiment_sheet(
+                ctx["sheet_path"],
+                meta_dir,
+                default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
+                default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
+            )
             typer.echo(
                 f"Compiled {compile_info['n_recordings']} recordings, {compile_info['n_events']} phase rows, "
                 f"{compile_info['n_pulses']} pulses -> {meta_dir}"
@@ -341,21 +447,25 @@ def register_human_commands(app: typer.Typer) -> None:
             layout = ProjectLayout(deriv, rid, ctx["primary_sorter"], events_csv)
 
             # 1) Sampled QC
-            subprocess.run(
-                [*cli_base, "qc", "--recording", str(h5_file), "--events", str(events_csv),
-                 "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.qc)],
-                env=env, check=True,
-            )
+            if not (skip_completed and _per_recording_stage_completed("qc", layout, loaded_cfg, pulses_csv)):
+                qc_cmd = [
+                    *cli_base, "qc", "--recording", str(h5_file), "--events", str(events_csv),
+                    "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.qc),
+                ]
+                if pulses_csv is not None:
+                    qc_cmd += ["--pulses", str(pulses_csv)]
+                subprocess.run(qc_cmd, env=env, check=True)
             # 2) Full-recording artifact scan + closed-loop channel demotion + stimulus pulse exemption
-            scan_cmd = [
-                *cli_base, "scan-artifacts", "--recording", str(h5_file),
-                "--channel-qc", str(layout.qc / "channel_qc.parquet"),
-                "--events", str(events_csv), "--recording-id", rid,
-                "--config", str(cfg_path), "-o", str(layout.artifacts),
-            ]
-            if pulses_csv is not None:
-                scan_cmd += ["--pulses", str(pulses_csv)]
-            subprocess.run(scan_cmd, env=env, check=True)
+            if not (skip_completed and _per_recording_stage_completed("scan-artifacts", layout, loaded_cfg, pulses_csv)):
+                scan_cmd = [
+                    *cli_base, "scan-artifacts", "--recording", str(h5_file),
+                    "--channel-qc", str(layout.qc / "channel_qc.parquet"),
+                    "--events", str(events_csv), "--recording-id", rid,
+                    "--config", str(cfg_path), "-o", str(layout.artifacts),
+                ]
+                if pulses_csv is not None:
+                    scan_cmd += ["--pulses", str(pulses_csv)]
+                subprocess.run(scan_cmd, env=env, check=True)
 
             eff_qc = layout.artifacts / "channel_qc_effective.parquet"
             qc_for_downstream = eff_qc if eff_qc.is_file() else (layout.qc / "channel_qc.parquet")
@@ -367,33 +477,39 @@ def register_human_commands(app: typer.Typer) -> None:
                 has_vendor = inspect_maxwell_h5(h5_file, hash_mode="none").has_vendor_spikes
             except Exception:
                 has_vendor = False
-            if has_vendor:
-                subprocess.run(
-                    [*cli_base, "vendor-mua", "--recording", str(h5_file), "--events", str(events_csv),
-                     "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
-                     "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.vendor_mua)],
-                    env=env, check=True,
-                )
+            if has_vendor and not (skip_completed and _per_recording_stage_completed("vendor-mua", layout, loaded_cfg, pulses_csv)):
+                vm_cmd = [
+                    *cli_base, "vendor-mua", "--recording", str(h5_file), "--events", str(events_csv),
+                    "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
+                    "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.vendor_mua),
+                ]
+                if pulses_csv is not None:
+                    vm_cmd += ["--pulses", str(pulses_csv)]
+                subprocess.run(vm_cmd, env=env, check=True)
 
             # 4) Longitudinal Drift & Z-Axis Coupling Audit
-            drift_cmd = [
-                *cli_base, "drift-audit", "--recording", str(h5_file),
-                "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
-                "--events", str(events_csv), "--recording-id", rid,
-                "--config", str(cfg_path), "-o", str(layout.drift_audit),
-            ]
-            vendor_sp = layout.vendor_mua / "vendor_mua_spikes.parquet"
-            if vendor_sp.is_file():
-                drift_cmd += ["--vendor-spikes", str(vendor_sp)]
-            subprocess.run(drift_cmd, env=env, check=True)
+            if not (skip_completed and _per_recording_stage_completed("drift-audit", layout, loaded_cfg, pulses_csv)):
+                drift_cmd = [
+                    *cli_base, "drift-audit", "--recording", str(h5_file),
+                    "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
+                    "--events", str(events_csv), "--recording-id", rid,
+                    "--config", str(cfg_path), "-o", str(layout.drift_audit),
+                ]
+                vendor_sp = layout.vendor_mua / "vendor_mua_spikes.parquet"
+                if vendor_sp.is_file():
+                    drift_cmd += ["--vendor-spikes", str(vendor_sp)]
+                if pulses_csv is not None:
+                    drift_cmd += ["--pulses", str(pulses_csv)]
+                subprocess.run(drift_cmd, env=env, check=True)
 
             # 5) LFP branch (self-gates on hardware HPF <= 5 Hz)
-            subprocess.run(
-                [*cli_base, "lfp", "--recording", str(h5_file), "--events", str(events_csv),
-                 "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
-                 "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.lfp)],
-                env=env, check=True,
-            )
+            if not (skip_completed and _per_recording_stage_completed("lfp", layout, loaded_cfg, pulses_csv)):
+                subprocess.run(
+                    [*cli_base, "lfp", "--recording", str(h5_file), "--events", str(events_csv),
+                     "--channel-qc", str(qc_for_downstream), "--bad-intervals", str(bad_parquet),
+                     "--recording-id", rid, "--config", str(cfg_path), "-o", str(layout.lfp)],
+                    env=env, check=True,
+                )
 
         qc_html = generate_qc_report_html(deriv)
         _update_project_state(ctx["project_dir"], phase="precheck_complete", qc_report_html=str(qc_html))
@@ -405,6 +521,8 @@ def register_human_commands(app: typer.Typer) -> None:
         project: Annotated[Path, typer.Argument(help="Project folder or derivatives root.")],
         sorter: Annotated[str | None, typer.Option("--sorter", help="Override primary sorter (default from project.yaml).")] = None,
         config: Annotated[Path | None, typer.Option("--config", help="Override pipeline YAML.")] = None,
+        skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Skip already-completed, fresh per-recording upstream stages (default: True).")] = True,
+        clean_prepared_on_the_fly: Annotated[bool, typer.Option("--clean-prepared-on-the-fly", help="Delete each recording's prepared_ap/recording.dat right after postprocess finishes.")] = False,
         dry_run: Annotated[bool, typer.Option("--dry-run", help="Print stage commands without executing.")] = False,
     ) -> None:
         """Run AP preparation, whole-recording spike sorting, postprocessing, and export manual waveform review HTML."""
@@ -414,14 +532,29 @@ def register_human_commands(app: typer.Typer) -> None:
         cfg_path: Path = resolve_config_path(config) if config else ctx["config_path"]
         used_sorter: str = ctx["primary_sorter"]
         meta_dir = deriv / "metadata"
-        if ctx["sheet_path"].exists() and not (meta_dir / "recordings.csv").is_file():
-            compile_experiment_sheet(ctx["sheet_path"], meta_dir)
-
-        pulses_csv = _resolved_pulses_csv(meta_dir)
         loaded_cfg = load_config(cfg_path)
         loaded_cfg.setdefault("sorting", {})["primary_sorter"] = used_sorter
+        needs_recompile, recompile_reason = _sheet_needs_recompile(ctx["sheet_path"], meta_dir)
+        if needs_recompile:
+            if dry_run and (meta_dir / "recordings.csv").is_file() and (meta_dir / "events.csv").is_file():
+                typer.echo(f"# NOTE: {ctx['sheet_path'].name} needs recompile ({recompile_reason}); will recompile on execute.")
+            else:
+                prep_cfg = loaded_cfg.get("preprocessing", {})
+                compile_info = compile_experiment_sheet(
+                    ctx["sheet_path"],
+                    meta_dir,
+                    default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
+                    default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
+                )
+                typer.echo(
+                    f"Recompiled {ctx['sheet_path'].name} ({recompile_reason}): "
+                    f"{compile_info['n_recordings']} recordings, {compile_info['n_events']} phase rows -> {meta_dir}"
+                )
 
-        # Reuse precheck's pulse-bound qc + full-recording scan-artifacts when every recording's manifests are current
+        pulses_csv = _resolved_pulses_csv(meta_dir)
+
+        # Evaluate precheck and prepared_ap freshness PER RECORDING so resuming a
+        # multi-slice GPU run never wipes healthy prepared_ap caches of completed slices.
         recs_df = read_table(meta_dir / "recordings.csv")
         events_df = read_table(meta_dir / "events.csv")
         max_event_stop_by_rec: dict[str, float] = {}
@@ -432,12 +565,20 @@ def register_human_commands(app: typer.Typer) -> None:
                     max_event_stop_by_rec[str(rid_key)] = float(stops.max())
 
         rec_ids = list(recs_df["recording_id"].astype(str))
-        precheck_fresh = True
+        wants_native = used_sorter.startswith("kilosort") and bool(
+            loaded_cfg.get("preprocessing", {}).get("kilosort_native_preprocessing", True)
+        )
+        precheck_fresh_by_rec: dict[str, bool] = {}
+        prepared_reusable_by_rec: dict[str, bool] = {}
+        stale_prepared_dirs: list[Path] = []
+        aborted_sorting_dirs: list[Path] = []
+
         for rid in rec_ids:
             lay = ProjectLayout(deriv, rid, used_sorter, meta_dir / "events.csv")
             qc_man = run_manifest_path(lay.qc)
             art_man = run_manifest_path(lay.artifacts)
             scan_sum_path = lay.artifacts / "artifact_scan_summary.json"
+            rec_precheck_ok = True
             if (
                 not (lay.qc / "channel_qc.parquet").is_file()
                 or not (lay.artifacts / "bad_intervals.parquet").is_file()
@@ -447,45 +588,31 @@ def register_human_commands(app: typer.Typer) -> None:
                 or stale_manifest_inputs(art_man)
                 or stale_manifest_config(art_man, loaded_cfg)
             ):
-                precheck_fresh = False
-                break
-            try:
-                scan_sum = json.loads(scan_sum_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                precheck_fresh = False
-                break
-            if scan_sum.get("full_recording_scanned") is not True:
-                precheck_fresh = False
-                break
-            scan_dur = scan_sum.get("scan_duration_s")
-            max_ev_stop = max_event_stop_by_rec.get(rid)
-            if (
-                scan_dur is not None
-                and max_ev_stop is not None
-                and float(scan_dur) + 1.0 < float(max_ev_stop)
-            ):
-                precheck_fresh = False
-                break
-            if pulses_csv is not None:
-                art_fp = (json.loads(art_man.read_text(encoding="utf-8")).get("input_fingerprints") or {})
-                if str(pulses_csv.resolve()) not in art_fp:
-                    precheck_fresh = False
-                    break
+                rec_precheck_ok = False
+            else:
+                try:
+                    scan_sum = json.loads(scan_sum_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    scan_sum = {}
+                if scan_sum.get("full_recording_scanned") is not True:
+                    rec_precheck_ok = False
+                scan_dur = scan_sum.get("scan_duration_s")
+                max_ev_stop = max_event_stop_by_rec.get(rid)
+                if (
+                    scan_dur is not None
+                    and max_ev_stop is not None
+                    and float(scan_dur) + 1.0 < float(max_ev_stop)
+                ):
+                    rec_precheck_ok = False
+                if rec_precheck_ok and pulses_csv is not None:
+                    try:
+                        art_fp = json.loads(art_man.read_text(encoding="utf-8")).get("input_fingerprints") or {}
+                    except (OSError, json.JSONDecodeError):
+                        art_fp = {}
+                    if str(pulses_csv.resolve()) not in art_fp:
+                        rec_precheck_ok = False
+            precheck_fresh_by_rec[rid] = rec_precheck_ok
 
-        # Inspect existing prepared_ap caches so switching sorters (e.g. failed kilosort4 ->
-        # mountainsort5) reuses a compatible AP binary or cleanly rebuilds an incompatible cache
-        # without clobbering any other sorter's spikes/* directories.
-        wants_native = used_sorter.startswith("kilosort") and bool(
-            loaded_cfg.get("preprocessing", {}).get("kilosort_native_preprocessing", True)
-        )
-        prepared_reusable_all = precheck_fresh and bool(rec_ids)
-        non_empty_prepared: list[Path] = []
-        aborted_sorting_dirs: list[Path] = []
-        for rid in rec_ids:
-            lay = ProjectLayout(deriv, rid, used_sorter, meta_dir / "events.csv")
-            prep_dir = lay.prepared_ap
-            if prep_dir.exists() and any(prep_dir.iterdir()):
-                non_empty_prepared.append(prep_dir)
             if (
                 lay.sorting.exists()
                 and any(lay.sorting.iterdir())
@@ -494,37 +621,42 @@ def register_human_commands(app: typer.Typer) -> None:
             ):
                 aborted_sorting_dirs.append(lay.sorting)
 
-            if not prepared_reusable_all:
-                continue
+            prep_dir = lay.prepared_ap
+            rec_prep_ok = rec_precheck_ok
             bin_path = prep_dir / "recording.dat"
             meta_path = prep_dir / "recording_metadata.json"
             prep_man = run_manifest_path(prep_dir)
-            if not (bin_path.is_file() and meta_path.is_file() and prep_man.is_file()):
-                prepared_reusable_all = False
-                continue
-            try:
-                prep_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                prep_man_data = json.loads(prep_man.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                prepared_reusable_all = False
-                continue
-            if bin_path.stat().st_size != int(prep_meta.get("expected_bytes", -1)):
-                prepared_reusable_all = False
-                continue
-            if stale_manifest_inputs(prep_man) or stale_manifest_config(prep_man, loaded_cfg):
-                prepared_reusable_all = False
-                continue
-            if pulses_csv is not None:
-                prep_fp = prep_man_data.get("input_fingerprints") or {}
-                if str(pulses_csv.resolve()) not in prep_fp:
-                    prepared_reusable_all = False
-                    continue
-            sig_prep = str(prep_meta.get("signal_preprocessing", ""))
-            sig_compatible = (sig_prep == "centered_masked_then_sorter_native") or (
-                (not wants_native) and sig_prep == "external_ap_filtered_referenced_masked"
-            )
-            if not sig_compatible:
-                prepared_reusable_all = False
+            if rec_prep_ok and bin_path.is_file() and meta_path.is_file() and prep_man.is_file():
+                try:
+                    prep_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    prep_man_data = json.loads(prep_man.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    rec_prep_ok = False
+                    prep_meta, prep_man_data = {}, {}
+                if rec_prep_ok and bin_path.stat().st_size != int(prep_meta.get("expected_bytes", -1)):
+                    rec_prep_ok = False
+                if rec_prep_ok and (stale_manifest_inputs(prep_man) or stale_manifest_config(prep_man, loaded_cfg)):
+                    rec_prep_ok = False
+                if rec_prep_ok and pulses_csv is not None:
+                    prep_fp = prep_man_data.get("input_fingerprints") or {}
+                    if str(pulses_csv.resolve()) not in prep_fp:
+                        rec_prep_ok = False
+                if rec_prep_ok:
+                    sig_prep = str(prep_meta.get("signal_preprocessing", ""))
+                    sig_compatible = (sig_prep == "centered_masked_then_sorter_native") or (
+                        (not wants_native) and sig_prep == "external_ap_filtered_referenced_masked"
+                    )
+                    if not sig_compatible:
+                        rec_prep_ok = False
+            else:
+                rec_prep_ok = False
+
+            prepared_reusable_by_rec[rid] = rec_prep_ok
+            if not rec_prep_ok and prep_dir.exists() and any(prep_dir.iterdir()):
+                stale_prepared_dirs.append(prep_dir)
+
+        precheck_fresh = bool(rec_ids) and all(precheck_fresh_by_rec.values())
+        prepared_reusable_all = bool(rec_ids) and all(prepared_reusable_by_rec.values())
 
         if prepared_reusable_all:
             typer.echo(
@@ -532,23 +664,23 @@ def register_human_commands(app: typer.Typer) -> None:
             )
             stages = "sort-prepared,postprocess,export-waveform-review"
         else:
-            if non_empty_prepared:
+            if stale_prepared_dirs:
                 if dry_run:
                     typer.echo(
-                        f"# NOTE: {len(non_empty_prepared)} existing prepared_ap directory(ies) are stale/incompatible "
-                        f"with '{used_sorter}' and will be rebuilt on execute (existing spikes/* preserved)."
+                        f"# NOTE: {len(stale_prepared_dirs)} stale/incompatible prepared_ap directory(ies) "
+                        f"will be rebuilt on execute (healthy prepared_ap caches & existing spikes/* preserved)."
                     )
                 else:
                     typer.echo(
-                        f"Rebuilding {len(non_empty_prepared)} stale/incompatible prepared_ap directory(ies) "
-                        f"for sorter '{used_sorter}' (preserving all existing spikes/* results)."
+                        f"Rebuilding {len(stale_prepared_dirs)} stale/incompatible prepared_ap directory(ies) "
+                        f"for sorter '{used_sorter}' (preserving healthy caches & all existing spikes/* results)."
                     )
-                    for pdir in non_empty_prepared:
+                    for pdir in stale_prepared_dirs:
                         shutil.rmtree(pdir)
             stages = (
                 "prepare,sort-prepared,postprocess,export-waveform-review"
                 if precheck_fresh
-                else "qc,scan-artifacts,prepare,sort-prepared,postprocess,export-waveform-review"
+                else "qc,scan-artifacts,drift-audit,prepare,sort-prepared,postprocess,export-waveform-review"
             )
 
         if aborted_sorting_dirs and not dry_run:
@@ -566,6 +698,10 @@ def register_human_commands(app: typer.Typer) -> None:
             "--sorter", used_sorter,
             "--stages", stages,
         ]
+        if skip_completed:
+            cmd.append("--skip-completed")
+        if clean_prepared_on_the_fly:
+            cmd.append("--clean-prepared-on-the-fly")
         if pulses_csv is not None:
             cmd.extend(["--pulses", str(pulses_csv)])
         if not dry_run:
@@ -575,9 +711,12 @@ def register_human_commands(app: typer.Typer) -> None:
         if res.returncode in {0, 3}:
             if not dry_run:
                 proj_yaml = ctx["project_dir"] / "project.yaml"
-                if proj_yaml.is_file() and valid_sorter is not None:
+                if proj_yaml.is_file() and (valid_sorter is not None or config is not None):
                     p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
-                    p_meta["primary_sorter"] = used_sorter
+                    if valid_sorter is not None:
+                        p_meta["primary_sorter"] = used_sorter
+                    if config is not None:
+                        p_meta["config_path"] = str(cfg_path)
                     proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
                 _update_project_state(
                     ctx["project_dir"],
@@ -603,9 +742,18 @@ def register_human_commands(app: typer.Typer) -> None:
             return
         typer.echo(f"Project     : {st['project_dir']}")
         typer.echo(f"Derivatives : {st['derivatives_dir']} (sorter: {st['primary_sorter']})")
-        typer.echo(f"Bundle Lock : {'LOCKED (ready for instant downstream)' if st['bundle_locked'] else 'UNLOCKED'}")
+        if st["bundle_locked"] and st["bundle_integrity_ok"]:
+            lock_str = "LOCKED (verified, ready for instant downstream)"
+        elif st["bundle_locked"]:
+            lock_str = f"INVALID / TAMPERED ({st['bundle_integrity_error']})"
+        else:
+            lock_str = "UNLOCKED"
+        typer.echo(f"Bundle Lock : {lock_str}")
         if st["completed_recipes"]:
             typer.echo(f"Recipes Run : {', '.join(st['completed_recipes'])}")
+        if st.get("stale_recipes"):
+            stale_str = ", ".join(f"{r['recipe']} ({r['reason']})" for r in st["stale_recipes"])
+            typer.echo(f"Stale Recipe: {stale_str}")
         if st["recordings"]:
             df = pd.DataFrame(st["recordings"])
             typer.echo("\n" + df.to_string(index=False))
@@ -615,18 +763,34 @@ def register_human_commands(app: typer.Typer) -> None:
         project: Annotated[Path, typer.Argument(help="Project folder or derivatives root.")],
         review_csv: Annotated[Path | None, typer.Option("--review-csv", exists=True, readable=True, help="CSV exported from spike_waveform_review.html.")] = None,
         sorter: Annotated[str | None, typer.Option("--sorter", help="Override primary sorter.")] = None,
+        config: Annotated[Path | None, typer.Option("--config", "-c", help="Override pipeline YAML.")] = None,
         ignore_manual_curation: Annotated[bool, typer.Option("--ignore-manual-curation", help="Deliberately bypass manual review (recorded in bundle_lock.json).")] = False,
     ) -> None:
         """Apply human waveform curation CSV, extract/refresh unit features, and freeze `bundle_lock.json`."""
         valid_sorter = safe_name(sorter, "sorter name") if sorter else None
         ctx = resolve_project_context(project, sorter_override=valid_sorter)
         deriv: Path = ctx["derivatives_dir"]
-        cfg_path: Path = ctx["config_path"]
+        cfg_path: Path = resolve_config_path(config) if config else ctx["config_path"]
         used_sorter: str = ctx["primary_sorter"]
         loaded_cfg = load_config(cfg_path)
         loaded_cfg.setdefault("sorting", {})["primary_sorter"] = used_sorter
+        if config is not None:
+            proj_yaml = ctx["project_dir"] / "project.yaml"
+            if proj_yaml.is_file():
+                p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
+                p_meta["config_path"] = str(cfg_path)
+                proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
         env = _py_env()
         cli_base = [sys.executable, "-m", "maxone_mea.cli"]
+        meta_dir = deriv / "metadata"
+        if ctx["sheet_path"].is_file():
+            needs_rec, rec_reason = _sheet_needs_recompile(ctx["sheet_path"], meta_dir)
+            if needs_rec and "modified after last compile" in rec_reason:
+                raise typer.BadParameter(
+                    f"Refusing to lock canonical bundle: {rec_reason}. "
+                    f"Re-run `mea precheck {ctx['project_dir']}` or `mea upstream {ctx['project_dir']}` "
+                    "so compiled metadata/events.csv and upstream stages match the edited Excel sheet."
+                )
 
         if review_csv is not None:
             subprocess.run(
@@ -634,6 +798,23 @@ def register_human_commands(app: typer.Typer) -> None:
                  "--sorter", used_sorter, "--config", str(cfg_path), "--browser-csv", str(review_csv.resolve())],
                 env=env, check=True,
             )
+        elif not ignore_manual_curation:
+            review_idx = deriv / "group" / used_sorter / "waveform_review" / "waveform_review_index.csv"
+            if review_idx.is_file():
+                idx_df = read_table(review_idx)
+                if idx_df.empty:
+                    recs_check = read_table(meta_dir / "recordings.csv")
+                    missing_curated = any(
+                        (ProjectLayout(deriv, str(rid), used_sorter).sua / AUTOMATIC_METRICS_NAME).is_file()
+                        and not (ProjectLayout(deriv, str(rid), used_sorter).sua / CURATED_METRICS_NAME).is_file()
+                        for rid in recs_check["recording_id"].astype(str)
+                    )
+                    if missing_curated:
+                        subprocess.run(
+                            [*cli_base, "apply-waveform-curation", "--derivatives", str(deriv),
+                             "--sorter", used_sorter, "--config", str(cfg_path)],
+                            env=env, check=True,
+                        )
 
         recordings_df = read_table(deriv / "metadata" / "recordings.csv")
         events_csv = deriv / "metadata" / "events.csv"
@@ -689,9 +870,13 @@ def register_human_commands(app: typer.Typer) -> None:
     def analyze_cmd(
         project: Annotated[Path, typer.Argument(help="Project folder or derivatives root.")],
         recipe: Annotated[str | None, typer.Option("--recipe", "-r", help=f"Standard recipe: {' | '.join(AVAILABLE_RECIPES)}")] = None,
-        detrend: Annotated[bool, typer.Option("--detrend/--no-detrend", help="Apply baseline-washout rundown detrending in washin-washout.")] = True,
+        detrend: Annotated[bool, typer.Option("--detrend/--no-detrend", help="Apply baseline-washout rundown detrending in washin-washout (default: off to preserve irreversible drug effects).")] = False,
         submode: Annotated[str, typer.Option("--submode", help="For blocker-challenge: auto | pulse_evoked | chemical_challenge.")] = "auto",
-        vehicle_arm: Annotated[str, typer.Option("--vehicle-arm", help="Vehicle control arm name for DiD.")] = "Vehicle",
+        vehicle_arm: Annotated[str, typer.Option("--vehicle-arm", help="Vehicle control arm name for DiD / cohort rundown.")] = "Vehicle",
+        treatment_arm: Annotated[str | None, typer.Option("--treatment-arm", help="Optional treatment arm name for cohort-compare DiD.")] = None,
+        healthy_group: Annotated[str | None, typer.Option("--healthy-group", help="Optional healthy/control reference group for cohort-compare.")] = None,
+        disease_group: Annotated[str | None, typer.Option("--disease-group", help="Optional disease/target group for cohort-compare.")] = None,
+        output_dir: Annotated[Path | None, typer.Option("--output-dir", "-o", help="Optional custom output directory for recipe artifacts.")] = None,
         min_n: Annotated[int, typer.Option("--min-n", help="Minimum biological replicates N required for hypothesis p-values.")] = 6,
     ) -> None:
         """Run a standard downstream recipe on the hash-locked `CanonicalMEABundle`."""
@@ -700,9 +885,13 @@ def register_human_commands(app: typer.Typer) -> None:
         summary = run_standard_recipe(
             ctx["derivatives_dir"],
             chosen,
+            output_dir=output_dir,
             detrend=detrend,
             submode=submode,
             vehicle_arm=vehicle_arm,
+            treatment_arm=treatment_arm,
+            healthy_group=healthy_group,
+            disease_group=disease_group,
             minimum_n_for_test=min_n,
         )
         _update_project_state(ctx["project_dir"], last_recipe=chosen, last_recipe_dir=summary["output_dir"])
@@ -731,15 +920,24 @@ def register_human_commands(app: typer.Typer) -> None:
         apply: Annotated[bool, typer.Option("--apply", help="Actually delete eligible prepared_ap/recording.dat caches.")] = False,
         minimum_gib: Annotated[float, typer.Option("--minimum-gib", help="Minimum size in GiB to include.")] = 0.5,
         force_unlocked: Annotated[bool, typer.Option("--force-unlocked", help="Allow deletion even if bundle_lock.json is absent.")] = False,
+        as_json: Annotated[bool, typer.Option("--json", help="Emit machine-readable JSON.")] = False,
     ) -> None:
         """Safely inventory or delete reproducible `prepared_ap/recording.dat` caches after bundle lock."""
         ctx = resolve_project_context(project)
         deriv: Path = ctx["derivatives_dir"].resolve()
-        if apply and not force_unlocked and not bundle_lock_path(deriv).is_file():
-            raise typer.BadParameter(
-                f"Refusing to delete prepared_ap caches before {BUNDLE_LOCK_NAME} is frozen! "
-                "Complete `mea resume` first so SUA curation and features are verified, or pass --force-unlocked."
-            )
+        if apply and not force_unlocked:
+            if not bundle_lock_path(deriv).is_file():
+                raise typer.BadParameter(
+                    f"Refusing to delete prepared_ap caches before {BUNDLE_LOCK_NAME} is frozen! "
+                    "Complete `mea resume` first so SUA curation and features are verified, or pass --force-unlocked."
+                )
+            try:
+                load_canonical_bundle(deriv, verify_hashes=True)
+            except Exception as exc:
+                raise typer.BadParameter(
+                    f"Refusing to delete prepared_ap caches because {BUNDLE_LOCK_NAME} failed "
+                    f"SHA-256 verification ({exc}). Re-freeze with `mea resume` or pass --force-unlocked."
+                ) from exc
         cmd = [
             sys.executable,
             "-m",
@@ -750,4 +948,20 @@ def register_human_commands(app: typer.Typer) -> None:
         ]
         if apply:
             cmd += ["--apply", "--confirm-root", str(deriv)]
-        subprocess.run(cmd, env=_py_env(), check=True)
+        proc = subprocess.run(cmd, env=_py_env(), capture_output=True, text=True, check=True)
+        if as_json:
+            typer.echo(proc.stdout.rstrip())
+            return
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            typer.echo(proc.stdout.rstrip())
+            return
+        mode_lbl = "APPLIED (deleted)" if payload.get("applied") else "DRY RUN (no files deleted)"
+        typer.echo(f"Cache Clean [{mode_lbl}] under {payload.get('root', deriv)}")
+        typer.echo(
+            f"  Eligible caches : {payload.get('n_candidates', 0)} file(s), "
+            f"{float(payload.get('total_gib', 0.0)):.2f} GiB"
+        )
+        if not payload.get("applied") and int(payload.get("n_candidates", 0)) > 0:
+            typer.echo(f"  Re-run with --apply to reclaim disk space: mea clean {ctx['project_dir']} --apply")

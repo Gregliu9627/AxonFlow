@@ -1,13 +1,13 @@
 <div class="cover">
-  <div class="cover-kicker">MAXONE MEA · LEARNING MANUAL</div>
-  <h1>maxone-mea-analysis<br>从 HD-MEA 原始记录到可辩护的药理学结论</h1>
+  <div class="cover-kicker">AXONFLOW · MAXONE HD-MEA LEARNING MANUAL</div>
+  <h1>AxonFlow (maxone-mea-analysis)<br>从 HD-MEA 原始记录到可辩护的药理学结论</h1>
   <div class="subtitle">一份按数据流、科学推理与决策点组织的中文学习手册</div>
   <div class="rule"></div>
-  <div class="meta">适用版本：共享聚类引擎重构后的 stage registry<br>
-核心入口：scripts/run_pipeline.py → workflows/run_mea_pipeline.py<br>
-覆盖：协议契约、QC 与伪迹、vendor MUA、Kilosort4 SUA、W/A/P/E 四视角表型、
-网络与 LFP、空间波形图、动物层级统计与可逆表型药物筛选<br>
-编制日期：2026-08-21</div>
+  <div class="meta">适用版本：AxonFlow v2.0.5（Canonical MEA Bundle + 23-stage registry + Human CLI `mea`）<br>
+核心入口：`mea`（`init / precheck / upstream / resume / analyze / report`）及 `maxone_mea.bundled_workflows.run_mea_pipeline`<br>
+产物布局：`derivatives/recordings/&lt;recording_id&gt;/...`、`derivatives/group/&lt;sorter&gt;/...`、`derivatives/bundle_lock.json` 与 `derivatives/recipes/`<br>
+覆盖：Excel 协议契约、闭环 QC 与长时程漂移审计、伪迹与刺激消隐、vendor MUA、Kilosort4 SUA、人工波形审核、Canonical Bundle、标准药理学范式与可逆表型药物筛选<br>
+编制日期：2026-12-09</div>
 </div>
 
 # 使用说明

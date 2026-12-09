@@ -12,7 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -65,11 +67,28 @@ class CanonicalMEABundle:
         self.derivatives = Path(derivatives).resolve()
         self.lock_payload = lock_payload
         self.sorter: str = str(lock_payload["sorter"])
-        self.recordings: pd.DataFrame = read_table(self.derivatives / lock_payload["metadata"]["recordings"]["relpath"])
-        self.events: pd.DataFrame = read_table(self.derivatives / lock_payload["metadata"]["events"]["relpath"])
+        rec_path = self._resolve_confined(
+            str(lock_payload["metadata"]["recordings"]["relpath"]),
+            "metadata/recordings.csv",
+        )
+        ev_path = self._resolve_confined(
+            str(lock_payload["metadata"]["events"]["relpath"]),
+            "metadata/events.csv",
+        )
+        self.recordings: pd.DataFrame = read_table(rec_path)
+        self.events: pd.DataFrame = read_table(ev_path)
         self._entries: dict[str, dict[str, Any]] = {
             str(rec_id): dict(info) for rec_id, info in lock_payload["recordings"].items()
         }
+
+    def _resolve_confined(self, relpath: str, label: str) -> Path:
+        target = (self.derivatives / str(relpath)).resolve()
+        if not target.is_relative_to(self.derivatives):
+            raise RuntimeError(
+                f"Canonical MEA Bundle security failure: {label} relpath {relpath!r} "
+                f"escapes bundle root {self.derivatives}"
+            )
+        return target
 
     @property
     def recording_ids(self) -> list[str]:
@@ -86,7 +105,7 @@ class CanonicalMEABundle:
         rec = artifacts.get(artifact_key)
         if not rec:
             return None
-        return self.derivatives / str(rec["relpath"])
+        return self._resolve_confined(str(rec["relpath"]), f"{recording_id}:{artifact_key}")
 
     def channel_qc(self, recording_id: str) -> pd.DataFrame:
         path = self._artifact_path(recording_id, "channel_qc")
@@ -100,6 +119,12 @@ class CanonicalMEABundle:
             raise FileNotFoundError(
                 f"bad_intervals artifact missing for {recording_id!r}; refusing to assume zero artifacts."
             )
+        return read_table(path)
+
+    def waveform_features(self, recording_id: str) -> pd.DataFrame | None:
+        path = self._artifact_path(recording_id, "waveform_features")
+        if path is None or not path.is_file():
+            return None
         return read_table(path)
 
     def pulses(self, recording_id: str) -> pd.DataFrame:
@@ -131,7 +156,15 @@ class CanonicalMEABundle:
         metrics = read_table(path)
         metrics["unit_id"] = metrics["unit_id"].astype(str)
         if quality_tiers:
-            metrics = metrics.loc[metrics["quality_tier"].isin(set(quality_tiers))].copy()
+            tier_set = set(quality_tiers)
+            mask = (
+                metrics["quality_tier"].isin(tier_set)
+                if "quality_tier" in metrics.columns
+                else pd.Series(False, index=metrics.index)
+            )
+            if "quality_tier_enhanced" in metrics.columns:
+                mask |= metrics["quality_tier_enhanced"].isin(tier_set)
+            metrics = metrics.loc[mask].copy()
         return metrics.reset_index(drop=True)
 
     def unit_spike_trains(
@@ -201,23 +234,33 @@ class CanonicalMEABundle:
 
 
 def _record_file_entry(root: Path, path: Path) -> dict[str, Any]:
+    root_resolved = root.resolve()
     resolved = path.resolve()
-    rel = resolved.relative_to(root.resolve())
+    if not resolved.is_relative_to(root_resolved):
+        raise RuntimeError(
+            f"Canonical MEA Bundle security failure: artifact {path} resolves outside bundle root {root_resolved}"
+        )
+    rel = resolved.relative_to(root_resolved)
     if resolved.is_file():
         return {
-            "relpath": str(rel),
+            "relpath": rel.as_posix(),
             "kind": "file",
             "size_bytes": int(resolved.stat().st_size),
             "sha256": full_sha256(resolved),
         }
     # Directory fingerprint (e.g. saved SpikeInterface sorting folder)
     files = sorted(p for p in resolved.rglob("*") if p.is_file())
-    parts = [f"{p.relative_to(resolved)}:{full_sha256(p)}" for p in files]
+    for p in files:
+        if not p.resolve().is_relative_to(root_resolved):
+            raise RuntimeError(
+                f"Canonical MEA Bundle security failure: directory member {p} escapes bundle root {root_resolved}"
+            )
+    parts = [f"{p.relative_to(resolved).as_posix()}:{full_sha256(p)}" for p in files]
     import hashlib
 
     digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
     return {
-        "relpath": str(rel),
+        "relpath": rel.as_posix(),
         "kind": "directory",
         "n_files": len(files),
         "tree_sha256": digest,
@@ -225,7 +268,13 @@ def _record_file_entry(root: Path, path: Path) -> dict[str, Any]:
 
 
 def _verify_file_entry(root: Path, entry: dict[str, Any], label: str) -> None:
-    target = (root / str(entry["relpath"])).resolve()
+    root_resolved = root.resolve()
+    target = (root_resolved / str(entry["relpath"])).resolve()
+    if not target.is_relative_to(root_resolved):
+        raise RuntimeError(
+            f"Canonical MEA Bundle security failure: {label} relpath {entry['relpath']!r} "
+            f"escapes bundle root {root_resolved}"
+        )
     if not target.exists():
         raise RuntimeError(f"Canonical MEA Bundle integrity failure: missing {label} at {target}")
     if entry["kind"] == "file":
@@ -424,20 +473,18 @@ def freeze_canonical_bundle(
     if not report["valid"]:
         raise ValueError("Cannot freeze bundle with invalid contracts: " + "; ".join(issues["message"]))
 
-    # Copy canonical metadata snapshot inside derivatives/metadata if supplied externally
+    # Defer writing canonical metadata snapshots until AFTER all per-recording validations pass
+    # so a failed freeze never mutates derivatives/metadata/.
     canon_rec = meta_dir / "recordings.csv"
     canon_ev = meta_dir / "events.csv"
-    if rec_src != canon_rec.resolve():
-        recordings_df.to_csv(canon_rec, index=False)
-    if ev_src != canon_ev.resolve():
-        events_df.to_csv(canon_ev, index=False)
+    validation_ev_path = canon_ev if ev_src == canon_ev.resolve() else ev_src
 
     rec_ids = recordings_df["recording_id"].astype(str).tolist()
     resolved_sorter = sorter or detect_sorter(root, rec_ids[0])
 
     rec_entries: dict[str, dict[str, Any]] = {}
     for rec_id in rec_ids:
-        layout = ProjectLayout(root, rec_id, resolved_sorter, canon_ev)
+        layout = ProjectLayout(root, rec_id, resolved_sorter, validation_ev_path)
         artifacts_map: dict[str, dict[str, Any]] = {}
 
         eff_qc_path = layout.artifacts / EFFECTIVE_CHANNEL_QC_NAME
@@ -499,7 +546,15 @@ def freeze_canonical_bundle(
         )
         artifacts_map["quality_metrics"] = _record_file_entry(root, resolved_metrics_path)
         metrics_df = read_table(resolved_metrics_path)
-        n_sua = int(metrics_df["quality_tier"].isin(set(quality_tiers)).sum()) if "quality_tier" in metrics_df.columns else 0
+        tier_set = set(quality_tiers)
+        tier_mask = (
+            metrics_df["quality_tier"].isin(tier_set)
+            if "quality_tier" in metrics_df.columns
+            else pd.Series(False, index=metrics_df.index)
+        )
+        if "quality_tier_enhanced" in metrics_df.columns:
+            tier_mask |= metrics_df["quality_tier_enhanced"].isin(tier_set)
+        n_sua = int(tier_mask.sum())
 
         if (layout.features / "sorted_unit_spikes.parquet").is_file():
             stale_uf = unit_features_stale_reasons(
@@ -592,6 +647,12 @@ def freeze_canonical_bundle(
             "artifacts": artifacts_map,
         }
 
+    # All validations passed: commit canonical metadata snapshots and atomic bundle_lock.json
+    if rec_src != canon_rec.resolve():
+        recordings_df.to_csv(canon_rec, index=False)
+    if ev_src != canon_ev.resolve():
+        events_df.to_csv(canon_ev, index=False)
+
     payload = {
         "schema_version": "2.0",
         "pipeline_version": __version__,
@@ -607,7 +668,19 @@ def freeze_canonical_bundle(
         "recordings": rec_entries,
     }
     lock_file = bundle_lock_path(root)
-    lock_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{BUNDLE_LOCK_NAME}.", dir=str(root))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, lock_file)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return CanonicalMEABundle(root, payload)
 
 

@@ -9,23 +9,60 @@ import pandas as pd
 
 RECORDING_REQUIRED = ("recording_id", "recording_path", "experimental_unit_id")
 EVENT_REQUIRED = ("recording_id", "event_id", "start_s", "stop_s", "condition")
+# Standard pandas NA tokens EXCEPT uppercase "NA" (e.g. Noradrenaline / literal ID "NA")
+_CSV_NA_VALUES = (
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+)
 
 
 def read_table(path: str | Path) -> pd.DataFrame:
     path = Path(path)
     if path.suffix.lower() in {".parquet", ".pq"}:
         return pd.read_parquet(path)
-    # CSV type inference turns IDs such as 001 into 1. Converters also
-    # preserve literal identifiers such as NA while other columns retain NA handling.
-    ids = ("recording_id", "event_id", "subject_id", "experimental_unit_id", "unit_id", "unit_key")
-    table = pd.read_csv(path, dtype=dict.fromkeys(ids, str))
-    # On pandas 3 even a converter maps literal "NA" to a missing value.
-    # Re-read only affected ID columns; keep normal NA/numeric inference for measurements.
-    ambiguous = [key for key in ids if key in table and table[key].isna().any()]
-    if ambiguous:
-        table[ambiguous] = pd.read_csv(path, usecols=ambiguous, dtype=str, keep_default_na=False)[ambiguous]
+    # CSV type inference turns IDs such as 001 into 1 or "12" into "12.0".
+    # Explicit na_values without uppercase "NA" preserves literal "NA" (e.g. Noradrenaline)
+    # across all columns while keeping empty cells ("") as NaN (e.g. global bad_intervals).
+    ids = (
+        "recording_id",
+        "event_id",
+        "subject_id",
+        "experimental_unit_id",
+        "slice_id",
+        "animal_id",
+        "unit_id",
+        "unit_key",
+        "channel_id",
+        "electrode_id",
+        "train_id",
+        "pulse_id",
+    )
+    table = pd.read_csv(
+        path,
+        dtype=dict.fromkeys(ids, str),
+        keep_default_na=False,
+        na_values=list(_CSV_NA_VALUES),
+    )
     for key in ids:
-        if key in table:
+        if key in table and (
+            pd.api.types.is_string_dtype(table[key]) or table[key].dtype == object
+        ):
             table[key] = table[key].str.strip()
     return table
 
@@ -82,18 +119,41 @@ def validate_analysis_contracts(
     if recordings["recording_id"].duplicated().any():
         duplicate = sorted(recordings.loc[recordings["recording_id"].duplicated(False), "recording_id"].unique())
         issues.append({"severity": "error", "scope": "recordings", "message": f"duplicate recording_id: {duplicate}"})
+    from .paths import safe_name
+
+    for raw_rid in recordings["recording_id"].dropna().unique():
+        rid_str = str(raw_rid).strip()
+        if not rid_str:
+            continue
+        try:
+            safe_name(rid_str, "recording_id")
+        except ValueError as exc:
+            issues.append(
+                {
+                    "severity": "error",
+                    "scope": "recordings",
+                    "message": f"unsafe recording_id {rid_str!r}: {exc}",
+                }
+            )
     empty_units = recordings["experimental_unit_id"].isna() | recordings["experimental_unit_id"].eq("")
     if empty_units.any():
         issues.append({"severity": "error", "scope": "recordings", "message": "experimental_unit_id is empty"})
 
+    from .io import split_recording_paths
+
     root = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
     resolved_paths: list[str] = []
     for item in recordings["recording_path"]:
-        source = Path(str(item)).expanduser()
-        source = source if source.is_absolute() else root / source
-        resolved_paths.append(str(source.resolve()))
-        if require_source_files and not source.exists():
-            issues.append({"severity": "error", "scope": "recordings", "message": f"recording_path does not exist: {source}"})
+        raw_item = str(item) if pd.notna(item) else ""
+        if not raw_item.strip():
+            resolved_paths.append("")
+            continue
+        parts = split_recording_paths(raw_item, base_dir=root)
+        resolved_paths.append(";".join(str(p) for p in parts))
+        if require_source_files:
+            for source in parts:
+                if not source.exists():
+                    issues.append({"severity": "error", "scope": "recordings", "message": f"recording_path does not exist: {source}"})
     recordings["recording_path"] = resolved_paths
 
     event_key_duplicate = events.duplicated(["recording_id", "event_id"], keep=False)
@@ -194,9 +254,12 @@ def validate_analysis_contracts(
         if group["group"].nunique(dropna=False) != 1:
             issues.append(
                 {
-                    "severity": "error",
+                    "severity": "warning",
                     "scope": f"subject:{subject_id}",
-                    "message": "one subject_id maps to multiple group values",
+                    "message": (
+                        "one subject_id maps to multiple group values "
+                        "(permitted only for intentional split-subject / isogenic-donor paired designs)"
+                    ),
                 }
             )
     subjects_with_multiple_experimental_units = int(

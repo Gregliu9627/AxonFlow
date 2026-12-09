@@ -15,13 +15,12 @@ from typer.testing import CliRunner
 import maxone_mea
 from maxone_mea.cli import app
 from maxone_mea.cli_human.excel_sheet import (
-    init_experiment_project,
     read_excel_workbook,
     write_excel_workbook,
 )
 from maxone_mea.cli_human.reports import build_methods_draft, generate_summary_report_html
 from maxone_mea.config import load_config
-from maxone_mea.downstream import freeze_canonical_bundle, load_canonical_bundle
+from maxone_mea.downstream import freeze_canonical_bundle
 from maxone_mea.paths import AUTOMATIC_METRICS_NAME, CURATED_METRICS_NAME, ProjectLayout
 from maxone_mea.recipes import run_standard_recipe
 from maxone_mea.waveform_review import SOURCE_METRICS_HASH_COLUMN, metrics_file_sha256
@@ -157,7 +156,7 @@ def _write_archived_cohort(
 #    Partial Scan Gate (`full_recording_scanned=False` Blocked in Freeze & Upstream)
 # --------------------------------------------------------------------------- #
 def test_empty_bad_intervals_schema_freezes_and_partial_scan_is_blocked(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.4"
+    assert maxone_mea.__version__ == "2.0.5"
     runner = CliRunner()
 
     raw_dir = tmp_path / "raw_clean"

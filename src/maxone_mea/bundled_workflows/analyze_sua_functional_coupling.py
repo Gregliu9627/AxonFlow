@@ -12,13 +12,11 @@ from numba import njit
 from scipy.ndimage import convolve1d
 from scipy.stats import poisson, wilcoxon
 
-from maxone_mea.intervals import bad_for_recording, subtract_bad_intervals, total_interval_duration
+PIPELINE_SRC = Path(__file__).resolve().parents[2]
+if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_SRC))
 
-WORKFLOW_DIR = Path(__file__).resolve().parent
-if str(WORKFLOW_DIR) not in sys.path:
-    sys.path.insert(0, str(WORKFLOW_DIR))
-
-from events_windows import (  # noqa: E402
+from maxone_mea.bundled_workflows.events_windows import (  # noqa: E402
     analysis_window_table,
     load_events,
     matched_duration_windows,
@@ -26,9 +24,8 @@ from events_windows import (  # noqa: E402
     resolve_role_windows,
     split_half_windows,
 )
-
-
-from layout_cli import UNCONFIGURED, parse_layout_args  # noqa: E402
+from maxone_mea.bundled_workflows.layout_cli import UNCONFIGURED, parse_layout_args  # noqa: E402
+from maxone_mea.intervals import bad_for_recording, subtract_bad_intervals, total_interval_duration  # noqa: E402
 
 # Directories are resolved through maxone_mea.paths by configure(); nothing
 # here builds a directory name or reads its location from the environment.
@@ -131,9 +128,9 @@ CAUSAL_MASK = (LAG_CENTERS_S >= CAUSAL_START_S) & (
 ANTI_CAUSAL_MASK = (LAG_CENTERS_S <= -CAUSAL_START_S) & (
     LAG_CENTERS_S > -CAUSAL_STOP_S
 )
-KERNEL_X = np.arange(-50, 51)
-HOLLOW_KERNEL = np.exp(-0.5 * (KERNEL_X / 10.0) ** 2)
-HOLLOW_KERNEL[np.abs(KERNEL_X) <= 5] = 0
+KERNEL_X = np.arange(-60, 61)
+HOLLOW_KERNEL = np.exp(-0.5 * (KERNEL_X / 15.0) ** 2)
+HOLLOW_KERNEL[np.abs(KERNEL_X) <= 10] = 0
 HOLLOW_KERNEL /= HOLLOW_KERNEL.sum()
 
 
@@ -398,6 +395,7 @@ def classify_edges(table: pd.DataFrame) -> pd.DataFrame:
     table["exploratory_disinhibition_candidate"] = (
         table["is_disinhibition_motif_pair"]
         & table["baseline_nominal_negative_edge"]
+        & (table["treatment_causal_expected"] >= MIN_SMOOTHED_BASELINE_COUNT)
         & (table["treatment_minus_baseline_coupling_log2"] > 0.5)
     )
     table["fdr_supported_disinhibition_candidate"] = (
@@ -642,7 +640,12 @@ def main() -> int:
     MATCHED_WINDOWS = matched_duration_windows(role_windows)
     BASELINE_EVENT_ID = role_windows["baseline"].event_id
     window_table = analysis_window_table(role_windows)
-    bad = bad_for_recording(pd.read_parquet(ARTIFACTS_DIR / "bad_intervals.parquet"), REC_NAME)
+    bad_path = ARTIFACTS_DIR / "bad_intervals.parquet"
+    bad = (
+        bad_for_recording(pd.read_parquet(bad_path), REC_NAME)
+        if bad_path.is_file()
+        else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    )
     window_table["valid_duration_s"] = [
         total_interval_duration(subtract_bad_intervals(row.start_s, row.stop_s, bad))
         for row in window_table.itertuples(index=False)

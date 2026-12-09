@@ -52,10 +52,15 @@ def resolve_config_path(raw_path: str | Path, *, relative_anchor: Path | None = 
         if path.is_file():
             return path.resolve()
 
-    if (BUNDLED_CONFIGS_DIR / path.name).is_file():
+    is_bare_name = len(path.parts) == 1
+    is_bundled_shorthand = len(path.parts) == 2 and path.parts[0] in {"configs", "bundled_configs"}
+    if (is_bare_name or is_bundled_shorthand) and (BUNDLED_CONFIGS_DIR / path.name).is_file():
         return (BUNDLED_CONFIGS_DIR / path.name).resolve()
     pkg_root = Path(__file__).resolve().parents[2]
-    for cand in (pkg_root / path, pkg_root / "configs" / path.name):
+    candidates = [pkg_root / path]
+    if is_bare_name or is_bundled_shorthand:
+        candidates.append(pkg_root / "configs" / path.name)
+    for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     if relative_anchor is not None and path.is_file():
@@ -66,17 +71,35 @@ def resolve_config_path(raw_path: str | Path, *, relative_anchor: Path | None = 
 _resolve_config_file = resolve_config_path
 
 
-def load_config(path: str | Path, override_path: str | Path | None = None) -> dict[str, Any]:
-    resolved = _resolve_config_file(path)
+def _load_yaml_mapping(resolved: Path) -> dict[str, Any]:
     with resolved.open("r", encoding="utf-8") as handle:
-        config = yaml.safe_load(handle) or {}
+        loaded = yaml.safe_load(handle)
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"Pipeline config {resolved} must be a YAML mapping (dict), got {type(loaded).__name__}"
+        )
+    return loaded
+
+
+def load_config(
+    path: str | Path,
+    override_path: str | Path | None = None,
+    *,
+    _seen: frozenset[Path] = frozenset(),
+) -> dict[str, Any]:
+    resolved = _resolve_config_file(path)
+    if resolved in _seen:
+        chain = " -> ".join(str(p) for p in sorted(_seen))
+        raise ValueError(f"Circular config extends chain detected at {resolved} (visited: {chain})")
+    config = _load_yaml_mapping(resolved)
     parent = config.pop("extends", None)
     if parent is not None:
         parent_path = _resolve_config_file(parent, relative_anchor=resolved.parent)
-        config = _deep_merge(load_config(parent_path), config)
+        config = _deep_merge(load_config(parent_path, _seen=_seen | {resolved}), config)
     if override_path is not None:
         ov_resolved = _resolve_config_file(override_path)
-        with ov_resolved.open("r", encoding="utf-8") as handle:
-            override = yaml.safe_load(handle) or {}
+        override = _load_yaml_mapping(ov_resolved)
         config = _deep_merge(config, override)
     return config

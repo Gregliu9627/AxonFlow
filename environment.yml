@@ -4,23 +4,24 @@ channels:
 dependencies:
   - python=3.11
   - pip
-  - numpy<2.4
-  - six
-  - scipy
-  - scikit-learn
-  - pandas
-  - openpyxl
-  - pyarrow
-  - h5py
-  - numba
-  - pyyaml
-  - pydantic
+  - numpy>=1.26,<2.4
+  - six>=1.16
+  - scipy>=1.11
+  - scikit-learn>=1.4
+  - pandas>=2.1
+  - openpyxl>=3.1
+  - pyarrow>=14
+  - h5py>=3.10
+  - matplotlib>=3.8
+  - numba>=0.59
+  - pyyaml>=6
+  - pydantic>=2.6
   # Explicit floor: a new typer resolved against an old click breaks at import.
   - click>=8.2
-  - typer
-  - networkx
-  - pytest
-  - ruff
+  - typer>=0.12
+  - networkx>=3.2
+  - pytest>=8
+  - ruff>=0.6
   # PyTorch is deliberately NOT pinned here: the right CUDA build depends on
   # each machine's NVIDIA driver. pip installs the newest build, which may
   # target a newer CUDA than the driver supports. After creating the env run

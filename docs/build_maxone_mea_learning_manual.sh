@@ -44,7 +44,7 @@ command -v pandoc >/dev/null 2>&1 || { echo "pandoc not found; wrote Markdown on
 pandoc "${manual_md}" \
   --from markdown+raw_html \
   --standalone \
-  --metadata pagetitle="maxone-mea-analysis 学习手册" \
+  --metadata pagetitle="AxonFlow 学习手册 (v2.0.5)" \
   --css assets/maxone_mea_learning_manual.css \
   --resource-path=docs \
   -o "${manual_dir}/maxone_mea_learning_manual_zh.html"

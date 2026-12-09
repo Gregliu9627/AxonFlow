@@ -50,11 +50,11 @@ plt.rcParams.update(
 
 import sys  # noqa: E402
 
-WORKFLOW_DIR = Path(__file__).resolve().parent
-if str(WORKFLOW_DIR) not in sys.path:
-    sys.path.insert(0, str(WORKFLOW_DIR))
+PIPELINE_SRC = Path(__file__).resolve().parents[2]
+if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_SRC))
 
-from layout_cli import UNCONFIGURED, parse_layout_args, workflow_config  # noqa: E402
+from maxone_mea.bundled_workflows.layout_cli import UNCONFIGURED, parse_layout_args, workflow_config  # noqa: E402
 from maxone_mea.provenance import input_fingerprint, require_current_waveform_group, write_run_manifest  # noqa: E402
 
 # Directories are resolved through maxone_mea.paths by configure(); nothing
@@ -289,8 +289,8 @@ def apply_manual_curation(classes: pd.DataFrame) -> tuple[pd.DataFrame, set[str]
     source table.
     """
     global CURATION_INFO
-    src = Path(__file__).resolve().parents[1] / "src"
-    if str(src) not in sys.path:
+    src = Path(__file__).resolve().parents[2]
+    if (src / "maxone_mea" / "__init__.py").is_file() and str(src) not in sys.path:
         sys.path.insert(0, str(src))
     from maxone_mea.waveform_review import manual_curation_ignored, resolve_quality_metrics
 

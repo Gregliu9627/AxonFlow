@@ -5,7 +5,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .intervals import bad_for_recording, mask_times_to_intervals, subtract_bad_intervals, total_interval_duration
+from .intervals import (
+    bad_for_recording,
+    mask_times_to_intervals,
+    pulse_blank_intervals,
+    subtract_bad_intervals,
+    total_interval_duration,
+)
 
 
 def _isi_features(
@@ -28,6 +34,13 @@ def _isi_features(
             "burst_isi_fraction": np.nan,
         }
     isi = np.concatenate(isi_parts)
+    if len(isi) < max(1, int(min_spikes) - 1):
+        return {
+            "isi_median_s": np.nan,
+            "isi_cv": np.nan,
+            "cv2": np.nan,
+            "burst_isi_fraction": np.nan,
+        }
     mean_isi = np.mean(isi)
     # CV2 compares genuinely adjacent ISIs, so pairs are formed inside each
     # clean interval only. Pairing across a masked gap would splice the last ISI
@@ -70,6 +83,7 @@ def unit_condition_features(
     recording_id: str,
     sorting_duration_s: float | None = None,
     bad_intervals: pd.DataFrame | None = None,
+    pulses: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute per-unit, per-event firing and ISI features on artifact-free time.
 
@@ -99,7 +113,21 @@ def unit_condition_features(
     analysis_events["stop_s"] = analysis_events["declared_stop_s"].clip(
         lower=0.0, upper=sorting_duration_s
     )
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
+    recording_bad_macro = bad_for_recording(bad_intervals, recording_id)
+    pulse_bad = pulse_blank_intervals(pulses, recording_id)
+    if not pulse_bad.empty:
+        bad_parts = [pulse_bad]
+        if not recording_bad_macro.empty:
+            bad_parts.append(recording_bad_macro.assign(recording_id=recording_id))
+        recording_bad = bad_for_recording(pd.concat(bad_parts, ignore_index=True), recording_id)
+        wide_pulses = pulse_bad.loc[(pulse_bad["stop_s"] - pulse_bad["start_s"]) > 0.025]
+        if not wide_pulses.empty:
+            macro_parts = [wide_pulses]
+            if not recording_bad_macro.empty:
+                macro_parts.append(recording_bad_macro.assign(recording_id=recording_id))
+            recording_bad_macro = bad_for_recording(pd.concat(macro_parts, ignore_index=True), recording_id)
+    else:
+        recording_bad = recording_bad_macro
     feature_rows: list[dict[str, Any]] = []
     spike_rows: list[dict[str, Any]] = []
     for unit_id in sorting.unit_ids:
@@ -112,10 +140,11 @@ def unit_condition_features(
             # end) yields no clean intervals, so duration == 0 and the rate is
             # NaN rather than a fake 0.0 "complete suppression".
             clean_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad)
+            isi_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad_macro)
             clean_mask = mask_times_to_intervals(all_times, clean_intervals)
             times = all_times[clean_mask]
             times_by_interval = [
-                times[(times >= start_s) & (times < stop_s)] for start_s, stop_s in clean_intervals
+                times[(times >= start_s) & (times < stop_s)] for start_s, stop_s in isi_intervals
             ]
             duration = total_interval_duration(clean_intervals)
             features = _isi_features(
@@ -236,13 +265,22 @@ def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.Da
     result["quality_tier_enhanced"] = enhanced_tiers
     result["quality_tier_enhanced_reason"] = enhanced_reasons
     basis_labels: list[str] = []
-    has_ref_cols = ("presence_ratio_reference_span" in result.columns) or (
-        "amplitude_cv_range_reference_span" in result.columns
+    has_ref_cols = any(
+        col in result.columns
+        for col in (
+            "presence_ratio_reference_span",
+            "amplitude_cv_range_reference_span",
+            "amplitude_cutoff_reference_span",
+        )
     )
     for pos, used in enumerate(corrected_used):
-        if used and has_ref_cols and (
-            ("presence_ratio_reference_span" in result.columns and pd.notna(result.iloc[pos].get("presence_ratio_reference_span")))
-            or ("amplitude_cv_range_reference_span" in result.columns and pd.notna(result.iloc[pos].get("amplitude_cv_range_reference_span")))
+        if used and has_ref_cols and any(
+            col in result.columns and pd.notna(result.iloc[pos].get(col))
+            for col in (
+                "presence_ratio_reference_span",
+                "amplitude_cv_range_reference_span",
+                "amplitude_cutoff_reference_span",
+            )
         ):
             basis_labels.append("challenge_protected_valid_time")
         elif used:
@@ -256,6 +294,7 @@ def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.Da
 _CHALLENGE_PROTECTED_METRIC_COLUMNS = {
     "presence_ratio": "presence_ratio_reference_span",
     "amplitude_cv_range": "amplitude_cv_range_reference_span",
+    "amplitude_cutoff": "amplitude_cutoff_reference_span",
 }
 
 # Valid-time companions computed by postprocessing when a bad-interval mask is

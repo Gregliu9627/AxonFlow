@@ -23,6 +23,7 @@ from ..features import _isi_features
 from ..intervals import (
     bad_for_recording,
     mask_times_to_intervals,
+    pulse_blank_intervals,
     subtract_bad_intervals,
     total_interval_duration,
 )
@@ -34,34 +35,11 @@ def _pulse_blank_dataframe(
     default_before_ms: float = 0.2,
     default_after_ms: float = 1.5,
 ) -> pd.DataFrame:
-    if pulses is None or pulses.empty:
-        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
-    rows = pulses
-    if "recording_id" in rows.columns:
-        rows = rows.loc[rows["recording_id"].astype(str) == str(recording_id)]
-    if rows.empty:
-        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
-    t_col = "pulse_time_s" if "pulse_time_s" in rows.columns else "time_s"
-    times = pd.to_numeric(rows[t_col], errors="coerce").to_numpy(float)
-    before_s = (
-        pd.to_numeric(rows["blank_before_ms"], errors="coerce").fillna(default_before_ms).to_numpy(float) / 1000.0
-        if "blank_before_ms" in rows.columns
-        else np.full(len(times), default_before_ms / 1000.0, dtype=float)
-    )
-    after_s = (
-        pd.to_numeric(rows["blank_after_ms"], errors="coerce").fillna(default_after_ms).to_numpy(float) / 1000.0
-        if "blank_after_ms" in rows.columns
-        else np.full(len(times), default_after_ms / 1000.0, dtype=float)
-    )
-    valid = np.isfinite(times) & (after_s + before_s > 0)
-    if not np.any(valid):
-        return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
-    return pd.DataFrame(
-        {
-            "recording_id": str(recording_id),
-            "start_s": times[valid] - before_s[valid],
-            "stop_s": times[valid] + after_s[valid],
-        }
+    return pulse_blank_intervals(
+        pulses,
+        recording_id,
+        default_before_ms=default_before_ms,
+        default_after_ms=default_after_ms,
     )
 
 
@@ -85,17 +63,30 @@ class ExposureClock:
         self.total_duration_s = float(total_duration_s)
 
         parts: list[pd.DataFrame] = []
+        macro_parts: list[pd.DataFrame] = []
         rec_bad = bad_for_recording(bad_intervals, self.recording_id, channel_ids=retained_channel_ids)
         if not rec_bad.empty:
-            parts.append(rec_bad.assign(recording_id=self.recording_id))
+            rec_bad_tagged = rec_bad.assign(recording_id=self.recording_id)
+            parts.append(rec_bad_tagged)
+            macro_parts.append(rec_bad_tagged)
         pulse_bad = _pulse_blank_dataframe(
             pulses, self.recording_id, stim_blank_before_ms, stim_blank_after_ms
         )
         if not pulse_bad.empty:
             parts.append(pulse_bad)
+            # Only macro blanks (>25 ms) break ISI continuity; narrow <=1.7 ms pulse
+            # blanks must still be subtracted from valid_duration_s and spike times,
+            # but must not censor ISIs >48 ms during >=20 Hz pulse trains.
+            wide_pulses = pulse_bad.loc[
+                (pulse_bad["stop_s"] - pulse_bad["start_s"]) > 0.025
+            ]
+            if not wide_pulses.empty:
+                macro_parts.append(wide_pulses)
 
         combined = pd.concat(parts, ignore_index=True) if parts else None
+        macro_combined = pd.concat(macro_parts, ignore_index=True) if macro_parts else None
         self.excluded_intervals: pd.DataFrame = bad_for_recording(combined, self.recording_id)
+        self.macro_bad_intervals: pd.DataFrame = bad_for_recording(macro_combined, self.recording_id)
 
     def clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
         """Return half-open observable intervals inside `[start_s, stop_s)` clipped to the recording."""
@@ -104,6 +95,14 @@ class ExposureClock:
         if e <= s:
             return []
         return subtract_bad_intervals(s, e, self.excluded_intervals)
+
+    def isi_clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
+        """Return macro-artifact-free intervals for ISI partitioning without sub-25 ms pulse censoring."""
+        s = float(np.clip(float(start_s), 0.0, self.total_duration_s))
+        e = float(np.clip(float(stop_s), 0.0, self.total_duration_s))
+        if e <= s:
+            return []
+        return subtract_bad_intervals(s, e, self.macro_bad_intervals)
 
     def valid_duration(self, start_s: float, stop_s: float) -> float:
         """Exact observable seconds inside `[start_s, stop_s)`."""
@@ -214,6 +213,7 @@ class ExposureClock:
         window_id_column: str = "event_id",
         burst_isi_s: float = 0.1,
         min_spikes_for_isi: int = 5,
+        min_burst_spikes: int = 3,
     ) -> pd.DataFrame:
         """Compute mask-exact rates and gap-safe ISI/burst metrics on a complete entity x window grid."""
         if windows is None or windows.empty:
@@ -221,6 +221,8 @@ class ExposureClock:
         for req in ("start_s", "stop_s"):
             if req not in windows.columns:
                 raise ValueError(f"windows table missing required column {req!r}")
+        min_burst_k = max(2, int(min_burst_spikes))
+        min_burst_isis = min_burst_k - 1
 
         win_df = windows.copy()
         if "recording_id" in win_df.columns:
@@ -238,43 +240,55 @@ class ExposureClock:
             raise ValueError(f"Duplicate {entity_column} keys in entity_spikes")
 
         rows: list[dict[str, Any]] = []
-        # Precompute clean spans per window once
-        window_specs: list[tuple[dict[str, Any], list[tuple[float, float]], float, float]] = []
+        # Precompute clean spans (for exposure/spike filtering) and macro spans (for ISI partitioning)
+        window_specs: list[
+            tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]], float, float]
+        ] = []
         for w_row in win_df.to_dict(orient="records"):
             decl_s = float(w_row["start_s"])
             decl_e = float(w_row["stop_s"])
             if not (np.isfinite(decl_s) and np.isfinite(decl_e) and decl_e > decl_s):
                 raise ValueError(f"Invalid window interval [{decl_s}, {decl_e}) in {w_row.get(window_id_column)!r}")
             spans = self.clean_spans(decl_s, decl_e)
+            isi_spans = self.isi_clean_spans(decl_s, decl_e)
             val_dur = total_interval_duration(spans)
             in_rec_s = max(0.0, min(self.total_duration_s, decl_e) - max(0.0, decl_s))
-            window_specs.append((w_row, spans, val_dur, in_rec_s))
+            window_specs.append((w_row, spans, isi_spans, val_dur, in_rec_s))
 
         for entity_id in entities:
             all_times = np.sort(np.asarray(entity_spikes[entity_id], dtype=float))
-            for w_row, spans, val_dur, in_rec_s in window_specs:
+            for w_row, spans, isi_spans, val_dur, in_rec_s in window_specs:
                 estimable = bool(w_row.get("estimable", True)) and (val_dur > 0.0)
                 if spans and len(all_times):
                     keep = mask_times_to_intervals(all_times, spans)
                     kept_times = all_times[keep]
-                    by_span = [kept_times[(kept_times >= s) & (kept_times < e)] for s, e in spans]
+                    by_isi_span = [
+                        kept_times[(kept_times >= s) & (kept_times < e)]
+                        for s, e in isi_spans
+                    ]
                 else:
                     kept_times = np.empty(0, dtype=float)
-                    by_span = []
+                    by_isi_span = []
 
                 isi_stats = (
-                    _isi_features(by_span, burst_isi_s=float(burst_isi_s), min_spikes=int(min_spikes_for_isi))
+                    _isi_features(by_isi_span, burst_isi_s=float(burst_isi_s), min_spikes=int(min_spikes_for_isi))
                     if estimable
                     else {"isi_median_s": np.nan, "isi_cv": np.nan, "cv2": np.nan, "burst_isi_fraction": np.nan}
                 )
-                # Count discrete burst episodes (>=2 consecutive spikes with ISI <= burst_isi_s inside clean spans)
+                # Count discrete burst episodes (>= min_burst_spikes consecutive spikes with ISI <= burst_isi_s)
                 n_bursts = 0
                 if estimable:
-                    for seg in by_span:
-                        if len(seg) >= 2:
+                    for seg in by_isi_span:
+                        if len(seg) >= min_burst_k:
                             short = np.diff(seg) <= float(burst_isi_s)
-                            # Rising edges of short-ISI runs
-                            n_bursts += int(np.count_nonzero(short & ~np.r_[False, short[:-1]]))
+                            run_len = 0
+                            for is_short in short:
+                                if is_short:
+                                    run_len += 1
+                                    if run_len == min_burst_isis:
+                                        n_bursts += 1
+                                else:
+                                    run_len = 0
 
                 record: dict[str, Any] = {
                     "recording_id": self.recording_id,
@@ -301,7 +315,28 @@ class ExposureClock:
                 )
                 rows.append(record)
 
-        result = pd.DataFrame(rows)
+        passthrough_cols = [c for c in ("condition", "phase", "role") if c in windows.columns]
+        canonical_cols = [
+            "recording_id",
+            entity_column,
+            window_id_column,
+            *passthrough_cols,
+            "start_s",
+            "stop_s",
+            "declared_duration_s",
+            "in_recording_duration_s",
+            "valid_duration_s",
+            "excluded_duration_s",
+            "n_valid_intervals",
+            "n_spikes",
+            "firing_rate_hz",
+            "burst_rate_per_min",
+            "isi_median_s",
+            "isi_cv",
+            "cv2",
+            "burst_isi_fraction",
+        ]
+        result = pd.DataFrame(rows, columns=canonical_cols) if rows else pd.DataFrame(columns=canonical_cols)
         expected_rows = len(entities) * len(window_specs)
         if len(result) != expected_rows:
             raise RuntimeError(

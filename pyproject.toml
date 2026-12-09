@@ -6,9 +6,13 @@ build-backend = "setuptools.build_meta"
 name = "axonflow"
 dynamic = ["version"]
 description = "AxonFlow: Reproducible, platform-adaptable extracellular HD-MEA spike and pharmacology analysis"
+readme = "README.md"
+authors = [{name = "Liu Xiaodong"}]
+license = {text = "MIT"}
 requires-python = ">=3.10,<3.14"
 dependencies = [
   "h5py>=3.10",
+  "matplotlib>=3.8",
   "networkx>=3.2",
   "numba>=0.59",
   "numpy>=1.26,<2.4",
@@ -44,6 +48,11 @@ axonflow = "maxone_mea.cli:app"
 mea = "maxone_mea.cli:app"
 mea-pipeline = "maxone_mea.cli:app"
 maxone-spikes = "maxone_mea.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/Gregliu9627/AxonFlow"
+Repository = "https://github.com/Gregliu9627/AxonFlow"
+Agent = "https://github.com/Gregliu9627/AxonFlow-Agent"
 
 [tool.setuptools.dynamic]
 version = {attr = "maxone_mea.__version__"}

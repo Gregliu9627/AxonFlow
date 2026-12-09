@@ -18,12 +18,11 @@ from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
 
-from maxone_mea.contracts import read_table
-
-PIPELINE_SRC = Path(__file__).resolve().parents[1] / "src"
-if str(PIPELINE_SRC) not in sys.path:
+PIPELINE_SRC = Path(__file__).resolve().parents[2]
+if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
     sys.path.insert(0, str(PIPELINE_SRC))
 
+from maxone_mea.contracts import read_table  # noqa: E402
 from maxone_mea.response_patterns import (  # noqa: E402
     PATTERN_LABELS,
     PATTERN_ORDER,
@@ -46,11 +45,11 @@ plt.rcParams.update(
     }
 )
 
-WORKFLOW_DIR = Path(__file__).resolve().parent
-if str(WORKFLOW_DIR) not in sys.path:
-    sys.path.insert(0, str(WORKFLOW_DIR))
-
-from layout_cli import UNCONFIGURED, parse_layout_args, require_current_detailed_analysis  # noqa: E402
+from maxone_mea.bundled_workflows.layout_cli import (  # noqa: E402
+    UNCONFIGURED,
+    parse_layout_args,
+    require_current_detailed_analysis,
+)
 from maxone_mea.provenance import input_fingerprint  # noqa: E402
 
 # Directories are resolved through maxone_mea.paths by configure(); nothing

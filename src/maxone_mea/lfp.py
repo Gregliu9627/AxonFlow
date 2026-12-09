@@ -273,6 +273,7 @@ def identify_off_tissue_reference_channels(
     min_channels: int = 8,
     max_mua_hz: float = 0.05,
     max_mad_quantile: float = 0.40,
+    require_mua: bool = False,
 ) -> dict[str, Any]:
     """Select quiet, QC-passing off-tissue bath electrodes for LFP referencing.
 
@@ -286,6 +287,7 @@ def identify_off_tissue_reference_channels(
             "eligible": False,
             "reference_channel_ids": [],
             "selection_source": "no_channel_qc",
+            "mua_verified": False,
             "reason": "channel_qc is required to verify off-tissue reference electrodes",
         }
     qc = channel_qc.copy()
@@ -296,6 +298,7 @@ def identify_off_tissue_reference_channels(
             "eligible": False,
             "reference_channel_ids": [],
             "selection_source": "no_good_channels",
+            "mua_verified": False,
             "reason": "no QC-passing channels available",
         }
 
@@ -307,6 +310,7 @@ def identify_off_tissue_reference_channels(
             "eligible": eligible,
             "reference_channel_ids": kept,
             "selection_source": "explicit_config",
+            "mua_verified": False,
             "reason": (
                 f"Selected {len(kept)} explicit QC-passing reference channels"
                 if eligible
@@ -315,14 +319,48 @@ def identify_off_tissue_reference_channels(
         }
 
     candidates = good.copy()
-    if mua_rates is not None and not mua_rates.empty and {"channel_id", "firing_rate_hz"} <= set(mua_rates.columns):
+    mua_filtered = mua_rates
+    if (
+        mua_filtered is not None
+        and not mua_filtered.empty
+        and "recording_id" in mua_filtered.columns
+        and "recording_id" in good.columns
+    ):
+        rec_ids = set(good["recording_id"].astype(str).unique())
+        if len(rec_ids) == 1:
+            only_rec = next(iter(rec_ids))
+            mua_filtered = mua_filtered.loc[mua_filtered["recording_id"].astype(str) == only_rec]
+    mua_verified = bool(
+        mua_filtered is not None
+        and not mua_filtered.empty
+        and {"channel_id", "firing_rate_hz"} <= set(mua_filtered.columns)
+    )
+    if mua_verified:
+        rate_s = pd.to_numeric(mua_filtered["firing_rate_hz"], errors="coerce")
         max_rate_by_ch = (
-            mua_rates.assign(channel_id=mua_rates["channel_id"].astype(str))
-            .groupby("channel_id", observed=True)["firing_rate_hz"]
+            mua_filtered.assign(
+                channel_id=mua_filtered["channel_id"].astype(str),
+                _rate=rate_s,
+            )
+            .dropna(subset=["_rate"])
+            .groupby("channel_id", observed=True)["_rate"]
             .max()
         )
-        candidates["max_mua_hz"] = candidates["channel_id"].map(max_rate_by_ch).fillna(0.0)
-        candidates = candidates.loc[candidates["max_mua_hz"] <= float(max_mua_hz)].copy()
+        candidates["max_mua_hz"] = candidates["channel_id"].map(max_rate_by_ch)
+        candidates = candidates.loc[
+            candidates["max_mua_hz"].notna() & (candidates["max_mua_hz"] <= float(max_mua_hz))
+        ].copy()
+    elif require_mua:
+        return {
+            "eligible": False,
+            "reference_channel_ids": [],
+            "selection_source": "auto_quiet_bath",
+            "mua_verified": False,
+            "reason": (
+                "off_tissue_require_mua is enabled, but MUA unverified — "
+                "no MUA rate table supplied"
+            ),
+        }
 
     if "mad_sigma_count" in good.columns and not candidates.empty:
         cutoff = float(good["mad_sigma_count"].quantile(float(max_mad_quantile)))
@@ -330,17 +368,49 @@ def identify_off_tissue_reference_channels(
 
     selected_ids = sorted(candidates["channel_id"].astype(str).tolist())
     eligible = len(selected_ids) >= int(min_channels)
+    if eligible:
+        if mua_verified:
+            reason = (
+                f"Identified {len(selected_ids)} quiet off-tissue channels "
+                f"(MUA <= {max_mua_hz:g} Hz, MAD <= p{int(round(max_mad_quantile * 100))})"
+            )
+        else:
+            reason = (
+                f"Identified {len(selected_ids)} quiet candidate bath channels "
+                f"(MAD <= p{int(round(max_mad_quantile * 100))}; "
+                "MUA unverified — no MUA rate table supplied)"
+            )
+    else:
+        suffix = "" if mua_verified else "; MUA unverified — no MUA rate table supplied"
+        reason = (
+            f"Found only {len(selected_ids)} quiet bath channels "
+            f"(minimum {min_channels} required{suffix})"
+        )
     return {
         "eligible": eligible,
         "reference_channel_ids": selected_ids,
         "selection_source": "auto_quiet_bath",
-        "reason": (
-            f"Identified {len(selected_ids)} quiet off-tissue channels (MUA <= {max_mua_hz:g} Hz, "
-            f"MAD <= p{int(round(max_mad_quantile * 100))})"
-            if eligible
-            else f"Found only {len(selected_ids)} quiet bath channels (minimum {min_channels} required)"
-        ),
+        "mua_verified": mua_verified,
+        "reason": reason,
     }
+
+
+def _compute_annulus_ring_indices(
+    locations_um: np.ndarray,
+    annulus_radius_um: tuple[float, float],
+) -> list[np.ndarray]:
+    """Precompute local-annulus neighbor column indices once for all channels."""
+    locs = np.asarray(locations_um, dtype=float)
+    r_in, r_out = float(annulus_radius_um[0]), float(annulus_radius_um[1])
+    if not (0 <= r_in < r_out):
+        raise ValueError(f"Invalid annulus_radius_um={annulus_radius_um}; expected 0 <= inner < outer")
+    dx = locs[:, 0][:, None] - locs[:, 0][None, :]
+    dy = locs[:, 1][:, None] - locs[:, 1][None, :]
+    dist = np.hypot(dx, dy)
+    return [
+        np.flatnonzero((dist[ch] >= r_in) & (dist[ch] <= r_out))
+        for ch in range(len(locs))
+    ]
 
 
 def apply_lfp_reference_matrix(
@@ -351,6 +421,7 @@ def apply_lfp_reference_matrix(
     ref_column_indices: np.ndarray | list[int] | None = None,
     locations_um: np.ndarray | None = None,
     annulus_radius_um: tuple[float, float] = (50.0, 250.0),
+    ring_indices: list[np.ndarray] | None = None,
 ) -> np.ndarray:
     """Pure NumPy reference operator supporting `global`, `off_tissue`, `local_annulus`, and `none`."""
     work = np.asarray(traces, dtype=np.float32).copy()
@@ -374,18 +445,16 @@ def apply_lfp_reference_matrix(
         return work - ref.astype(np.float32)
 
     if scope in {"local_annulus", "local"}:
-        if locations_um is None or len(locations_um) != work.shape[1]:
-            raise ValueError("local_annulus reference requires 2D channel locations_um matching channel count")
-        locs = np.asarray(locations_um, dtype=float)
-        r_in, r_out = float(annulus_radius_um[0]), float(annulus_radius_um[1])
-        if not (0 <= r_in < r_out):
-            raise ValueError(f"Invalid annulus_radius_um={annulus_radius_um}; expected 0 <= inner < outer")
-        dx = locs[:, 0][:, None] - locs[:, 0][None, :]
-        dy = locs[:, 1][:, None] - locs[:, 1][None, :]
-        dist = np.hypot(dx, dy)
+        if ring_indices is not None:
+            if len(ring_indices) != work.shape[1]:
+                raise ValueError("ring_indices length must match channel count")
+            rings = ring_indices
+        else:
+            if locations_um is None or len(locations_um) != work.shape[1]:
+                raise ValueError("local_annulus reference requires 2D channel locations_um matching channel count")
+            rings = _compute_annulus_ring_indices(locations_um, annulus_radius_um)
         out = work.copy()
-        for ch in range(work.shape[1]):
-            ring = np.flatnonzero((dist[ch] >= r_in) & (dist[ch] <= r_out))
+        for ch, ring in enumerate(rings):
             if len(ring) > 0:
                 out[:, ch] = work[:, ch] - agg(work[:, ring], axis=1).astype(np.float32)
         return out
@@ -409,10 +478,16 @@ def audit_global_cmr_synchrony_cancellation(traces: np.ndarray) -> dict[str, Any
     }
 
 
-from spikeinterface.preprocessing.basepreprocessor import (
-    BasePreprocessor,
-    BasePreprocessorSegment,
-)
+try:
+    from spikeinterface.preprocessing.basepreprocessor import (
+        BasePreprocessor,
+        BasePreprocessorSegment,
+    )
+    _HAS_SPIKEINTERFACE = True
+except ImportError:
+    BasePreprocessor = object  # type: ignore[misc,assignment]
+    BasePreprocessorSegment = object  # type: ignore[misc,assignment]
+    _HAS_SPIKEINTERFACE = False
 
 
 class CustomLfpReferenceSegment(BasePreprocessorSegment):
@@ -427,6 +502,7 @@ class CustomLfpReferenceSegment(BasePreprocessorSegment):
         ref_cols: list[int],
         locations_um: np.ndarray | None,
         annulus_radius_um: tuple[float, float],
+        ring_indices: list[np.ndarray] | None = None,
     ) -> None:
         super().__init__(parent_recording_segment)
         self._reference_scope = str(reference_scope)
@@ -434,6 +510,7 @@ class CustomLfpReferenceSegment(BasePreprocessorSegment):
         self._ref_cols = ref_cols
         self._locations_um = locations_um
         self._annulus_radius_um = annulus_radius_um
+        self._ring_indices = ring_indices
 
     def get_traces(self, start_frame, end_frame, channel_indices):
         start = 0 if start_frame is None else int(start_frame)
@@ -446,6 +523,7 @@ class CustomLfpReferenceSegment(BasePreprocessorSegment):
             ref_column_indices=self._ref_cols,
             locations_um=self._locations_um,
             annulus_radius_um=self._annulus_radius_um,
+            ring_indices=self._ring_indices,
         )
         if channel_indices is None or (
             isinstance(channel_indices, slice) and channel_indices == slice(None)
@@ -467,6 +545,10 @@ class CustomLfpReferenceRecording(BasePreprocessor):
         ref_column_indices: list[int] | None = None,
         annulus_radius_um: tuple[float, float] | list[float] = (50.0, 250.0),
     ) -> None:
+        if not _HAS_SPIKEINTERFACE:
+            raise ImportError(
+                "spikeinterface is required to construct CustomLfpReferenceRecording"
+            )
         try:
             super().__init__(recording, dtype="float32")
         except TypeError:
@@ -479,6 +561,11 @@ class CustomLfpReferenceRecording(BasePreprocessor):
         )
         ref_cols = [int(i) for i in (ref_column_indices or [])]
         annulus_pair = (float(annulus_radius_um[0]), float(annulus_radius_um[1]))
+        ring_indices = (
+            _compute_annulus_ring_indices(parent_locs, annulus_pair)
+            if parent_locs is not None
+            else None
+        )
         for parent_segment in recording._recording_segments:
             self.add_recording_segment(
                 CustomLfpReferenceSegment(
@@ -488,6 +575,7 @@ class CustomLfpReferenceRecording(BasePreprocessor):
                     ref_cols=ref_cols,
                     locations_um=parent_locs,
                     annulus_radius_um=annulus_pair,
+                    ring_indices=ring_indices,
                 )
             )
         self._kwargs = {
@@ -524,24 +612,31 @@ def build_lfp_recording(
     config: dict[str, Any],
     channel_qc: pd.DataFrame | None = None,
     mua_rates: pd.DataFrame | None = None,
+    pulses: pd.DataFrame | None = None,
+    recording_id: str | None = None,
+    bad_intervals: pd.DataFrame | None = None,
 ):
-    """Build a lazy referenced, LFP-band, decimated recording for spectral work.
+    """Build a lazy bandpass-filtered, referenced, decimated LFP recording.
 
-    Bad intervals are NOT silenced here: spectral estimators exclude masked time
-    by window selection instead, so no zero-padding artifact enters the PSD.
+    Pre-filter narrow stimulus pulse blanking (when ``pulses`` are supplied),
+    cosine-tapered bad-interval blanking (when ``bad_intervals`` are supplied),
+    and LFP band-pass filtering run BEFORE cross-channel referencing so static
+    per-electrode CMOS DC offsets cannot collapse cross-channel median
+    referencing onto a single electrode, and rail/pulse transients do not ring
+    into neighboring clean windows through the long impulse response of the
+    0.5 Hz IIR high-pass filter. Spectral estimators still exclude masked time
+    by window selection.
     Supports ``reference_scope`` in ``{'global', 'off_tissue', 'local_annulus', 'none'}``.
     """
     import spikeinterface.preprocessing as spre
 
-    from .io import load_recording
+    from .io import load_recording, split_recording_paths
 
     recording = load_recording(
         h5_path,
         reader=str(config.get("reader", "auto")),
         reader_kwargs=config.get("reader_kwargs"),
     )
-    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
-        recording = spre.unsigned_to_signed(recording)
 
     if channel_qc is not None:
         good_ids = channel_qc.loc[channel_qc["is_good"], "channel_id"].astype(str).tolist()
@@ -550,6 +645,81 @@ def build_lfp_recording(
         if not selected:
             raise ValueError("No QC-passing channels match the recording channel IDs")
         recording = recording.select_channels(selected)
+
+    parts = split_recording_paths(h5_path)
+    rec_id = str(recording_id or parts[0].stem)
+    # Apply stimulus blanking in native raw ADC count domain BEFORE unsigned_to_signed
+    # so rail recovery thresholds (e.g. [0, 1023]) match raw unsigned uint16 traces.
+    if pulses is not None and not pulses.empty:
+        from .stim_blanking import wrap_stimulus_blanking_recording
+
+        recording = wrap_stimulus_blanking_recording(recording, pulses, rec_id, config)
+
+    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
+        recording = spre.unsigned_to_signed(recording)
+
+    if (
+        bad_intervals is not None
+        and not bad_intervals.empty
+        and bool(config.get("silence_artifacts", True))
+    ):
+        from .preprocessing import (
+            resolve_channel_blanking_periods,
+            wrap_tapered_blanking_recording,
+        )
+
+        rec_bad_present = (
+            "recording_id" not in bad_intervals.columns
+            or (bad_intervals["recording_id"].astype(str) == rec_id).any()
+        )
+        if rec_bad_present:
+            retained_ids = [str(ch) for ch in recording.channel_ids]
+            shared_periods, local_periods = resolve_channel_blanking_periods(
+                bad_intervals,
+                rec_id,
+                retained_ids,
+                float(recording.sampling_frequency),
+                int(recording.get_num_frames()),
+                local_mask_scope=str(config.get("local_mask_scope", "per_channel")),
+            )
+            if len(shared_periods) or local_periods:
+                # Subtract static per-channel DC offset before cosine tapering to zero
+                # so blanking a rail/artifact span never creates a DC step into the 0.5 Hz HPF.
+                recording = spre.center(
+                    recording,
+                    mode="median",
+                    dtype="float32",
+                    seed=int(config.get("centering_seed", 20260715)),
+                )
+                recording = wrap_tapered_blanking_recording(
+                    recording,
+                    shared_periods=shared_periods,
+                    local_periods_by_col=local_periods,
+                    taper_ms=float(config.get("silence_taper_ms", 20.0)),
+                )
+
+    freq_min = float(config["freq_min_hz"])
+    freq_max = float(config["freq_max_hz"])
+    target_fs = float(config["target_fs_hz"])
+    if freq_max >= target_fs / 2:
+        raise ValueError(
+            f"lfp.freq_max_hz ({freq_max}) must stay below the resampled Nyquist ({target_fs / 2})"
+        )
+    if freq_max >= recording.sampling_frequency / 2:
+        raise ValueError("lfp.freq_max_hz must be below the acquisition Nyquist")
+    # Band-pass BEFORE cross-channel referencing so static CMOS per-electrode DC
+    # offsets are removed before median/mean subtraction across channels.
+    # SpikeInterface's 5 ms default margin is orders of magnitude shorter than
+    # the settling time of a sub-hertz high pass, so each independently filtered
+    # window would start with an edge transient that inflates delta power (and
+    # would show up as periodic seams in the chunked spectrogram).
+    recording = spre.bandpass_filter(
+        recording,
+        freq_min=freq_min,
+        freq_max=freq_max,
+        dtype="float32",
+        margin_ms=float(config.get("filter_margin_ms", 2000.0)),
+    )
 
     operator = config.get("reference")
     scope = str(config.get("reference_scope", "global")).strip().lower()
@@ -562,6 +732,7 @@ def build_lfp_recording(
                 min_channels=int(config.get("off_tissue_min_channels", 8)),
                 max_mua_hz=float(config.get("off_tissue_max_mua_hz", 0.05)),
                 max_mad_quantile=float(config.get("off_tissue_max_mad_quantile", 0.40)),
+                require_mua=bool(config.get("off_tissue_require_mua", False)),
             )
             if not verdict["eligible"]:
                 if bool(config.get("off_tissue_fallback_to_global", False)):
@@ -596,26 +767,6 @@ def build_lfp_recording(
                 reference=scope,
             )
 
-    freq_min = float(config["freq_min_hz"])
-    freq_max = float(config["freq_max_hz"])
-    target_fs = float(config["target_fs_hz"])
-    if freq_max >= target_fs / 2:
-        raise ValueError(
-            f"lfp.freq_max_hz ({freq_max}) must stay below the resampled Nyquist ({target_fs / 2})"
-        )
-    if freq_max >= recording.sampling_frequency / 2:
-        raise ValueError("lfp.freq_max_hz must be below the acquisition Nyquist")
-    # SpikeInterface's 5 ms default margin is orders of magnitude shorter than
-    # the settling time of a sub-hertz high pass, so each independently filtered
-    # window would start with an edge transient that inflates delta power (and
-    # would show up as periodic seams in the chunked spectrogram).
-    recording = spre.bandpass_filter(
-        recording,
-        freq_min=freq_min,
-        freq_max=freq_max,
-        dtype="float32",
-        margin_ms=float(config.get("filter_margin_ms", 2000.0)),
-    )
     if target_fs < float(recording.sampling_frequency):
         recording = spre.resample(recording, resample_rate=int(round(target_fs)))
     return recording
@@ -641,33 +792,191 @@ def _get_traces(recording, start_frame: int, end_frame: int) -> np.ndarray:
 def compute_condition_psd(recording, events, config, bad_intervals=None, recording_id=None, *, output_class):
     """Channel power uses each electrode's clean time. The array PSD uses common clean time."""
     recording_id = recording_id or "recording"
-    args = dict(recording_id=recording_id, output_class=output_class)
-    union = bad_for_recording(bad_intervals, recording_id)
-    channels, spectrum, summary = _condition_psd_shared(recording, events, config, union, **args)
+    has_local = False
     if bad_intervals is not None and "channel_id" in bad_intervals:
         local = bad_intervals.dropna(subset=["channel_id"])
         if "recording_id" in local:
             local = local.loc[local.recording_id.astype(str) == recording_id]
-        if not local.empty:
-            # Group equal exposure windows to keep Welch vectorized on healthy channels.
-            groups = {}
-            shared = bad_for_recording(bad_intervals, recording_id, ())
-            affected = set(local.channel_id.astype(str))
-            for channel in recording.channel_ids:
-                mask = (bad_for_recording(bad_intervals, recording_id, (str(channel),))
-                        if str(channel) in affected else shared)
-                key = tuple(mask.itertuples(index=False, name=None))
-                groups.setdefault(key, []).append(channel)
-            parts = []
-            for spans, ids in groups.items():
-                mask = pd.DataFrame(spans, columns=["start_s", "stop_s"])
-                part, _, _ = _condition_psd_shared(recording.select_channels(ids), events,
-                                                   config, mask, **args)
-                parts.append(part)
-            channels = pd.concat(parts, ignore_index=True)
-    summary["channel_power_exposure"] = "shared plus affected electrode masks"
-    summary["array_spectrum_exposure"] = "common clean time across analyzed electrodes"
-    summary["n_conditions_with_channel_power"] = int(channels.event_id.nunique())
+        has_local = not local.empty
+
+    if not has_local:
+        union = bad_for_recording(bad_intervals, recording_id)
+        channels, spectrum, summary = _condition_psd_shared(
+            recording, events, config, union, recording_id=recording_id, output_class=output_class
+        )
+        summary["channel_power_exposure"] = "shared plus affected electrode masks"
+        summary["array_spectrum_exposure"] = "common clean time across analyzed electrodes"
+        summary["n_conditions_with_channel_power"] = int(channels.event_id.nunique())
+        return channels, spectrum, summary
+
+    # Single-pass monotonic forward scan across all channels so local masks do not
+    # trigger O(K) redundant decodes/filtering of the 20 kHz H5 stream.
+    fs = float(recording.sampling_frequency)
+    freq_min = float(config["freq_min_hz"])
+    freq_max = float(config["freq_max_hz"])
+    bands = {name: tuple(edges) for name, edges in config["bands"].items()}
+    segment_s = float(config.get("welch_segment_s", 4.0))
+    overlap = float(config.get("welch_overlap", 0.5))
+    chunk_s = float(config.get("psd_chunk_s", 60.0))
+    min_window_s = max(segment_s, float(config.get("min_window_s", segment_s)))
+    min_frames = max(16, int(round(segment_s * fs)))
+    n_frames = int(recording.get_num_frames())
+    channel_ids = [str(item) for item in recording.channel_ids]
+
+    union = bad_for_recording(bad_intervals, recording_id)
+    shared = bad_for_recording(bad_intervals, recording_id, ())
+    affected = set(local.channel_id.astype(str))
+
+    # Group channels with identical bad-interval masks -> (mask_df, col_indices)
+    mask_groups: list[tuple[pd.DataFrame, list[int]]] = []
+    group_map: dict[tuple[tuple[float, float], ...], list[int]] = {}
+    for col_idx, ch_id in enumerate(channel_ids):
+        mask = (
+            bad_for_recording(bad_intervals, recording_id, (ch_id,))
+            if ch_id in affected
+            else shared
+        )
+        key = tuple(mask.itertuples(index=False, name=None))
+        group_map.setdefault(key, []).append(col_idx)
+    for spans, cols in group_map.items():
+        mask_groups.append((pd.DataFrame(spans, columns=["start_s", "stop_s"]), cols))
+
+    channel_rows: list[dict[str, Any]] = []
+    psd_rows: list[dict[str, Any]] = []
+
+    for event in events.itertuples(index=False):
+        ev_start = float(event.start_s)
+        ev_stop = float(event.stop_s)
+
+        # Collect frame windows for array-wide union spectrum (id = -1) and each channel group (id = 0..K-1)
+        window_targets: dict[tuple[int, int], list[int]] = {}
+
+        def _register_windows(mask_df: pd.DataFrame, target_id: int) -> None:
+            for w_start, w_stop in valid_analysis_windows(ev_start, ev_stop, mask_df, chunk_s, min_window_s):
+                f0 = max(0, int(round(w_start * fs)))
+                f1 = min(n_frames, int(round(w_stop * fs)))
+                if f1 - f0 >= min_frames:
+                    window_targets.setdefault((f0, f1), []).append(target_id)
+
+        _register_windows(union, -1)
+        for g_idx, (mask_df, _) in enumerate(mask_groups):
+            _register_windows(mask_df, g_idx)
+
+        if not window_targets:
+            continue
+
+        sorted_windows = sorted(window_targets.keys())
+        accum_psd: dict[int, np.ndarray] = {}
+        accum_weight: dict[int, float] = {}
+        freqs_ref: np.ndarray | None = None
+
+        # Monotonic sliding buffer: every frame of `recording` is read at most once.
+        buf_start = 0
+        buf_end = 0
+        buf_traces: np.ndarray | None = None
+
+        for f0, f1 in sorted_windows:
+            if buf_traces is None or f0 >= buf_end:
+                buf_traces = _get_traces(recording, f0, f1)
+                buf_start = f0
+                buf_end = f1
+            else:
+                if f0 > buf_start:
+                    buf_traces = buf_traces[f0 - buf_start :]
+                    buf_start = f0
+                if f1 > buf_end:
+                    tail = _get_traces(recording, buf_end, f1)
+                    buf_traces = np.concatenate([buf_traces, tail], axis=0)
+                    buf_end = f1
+
+            win_traces = buf_traces[: f1 - buf_start]
+            frames = float(f1 - f0)
+            for target_id in window_targets[(f0, f1)]:
+                if target_id == -1:
+                    freqs, psd = welch_psd(win_traces, fs, segment_s, overlap)
+                else:
+                    cols = mask_groups[target_id][1]
+                    freqs, psd = welch_psd(win_traces[:, cols], fs, segment_s, overlap)
+                freqs_ref = freqs
+                if target_id not in accum_psd:
+                    accum_psd[target_id] = psd * frames
+                    accum_weight[target_id] = frames
+                else:
+                    accum_psd[target_id] = accum_psd[target_id] + psd * frames
+                    accum_weight[target_id] += frames
+
+        if freqs_ref is None:
+            continue
+
+        if -1 in accum_psd and accum_weight.get(-1, 0.0) > 0:
+            union_psd = accum_psd[-1] / accum_weight[-1]
+            union_valid_s = accum_weight[-1] / fs
+            median_psd = np.median(union_psd, axis=1)
+            band_mask = (freqs_ref >= freq_min) & (freqs_ref < freq_max)
+            for frequency, power in zip(freqs_ref[band_mask], median_psd[band_mask], strict=True):
+                psd_rows.append(
+                    {
+                        "recording_id": recording_id,
+                        "event_id": event.event_id,
+                        "condition": event.condition,
+                        "frequency_hz": float(frequency),
+                        "median_psd": float(power),
+                        "valid_duration_s": union_valid_s,
+                        "output_class": output_class,
+                    }
+                )
+
+        for g_idx, (_, cols) in enumerate(mask_groups):
+            if g_idx not in accum_psd or accum_weight.get(g_idx, 0.0) <= 0:
+                continue
+            g_psd = accum_psd[g_idx] / accum_weight[g_idx]
+            g_valid_s = accum_weight[g_idx] / fs
+            band_powers = band_power_from_psd(freqs_ref, g_psd, bands)
+            total = total_band_power(freqs_ref, g_psd, freq_min, freq_max)
+            relative = relative_band_power(band_powers, total)
+            for local_pos, col_idx in enumerate(cols):
+                row = {
+                    "recording_id": recording_id,
+                    "event_id": event.event_id,
+                    "condition": event.condition,
+                    "channel_id": channel_ids[col_idx],
+                    "valid_duration_s": g_valid_s,
+                    "total_band_power": float(total[local_pos]),
+                    "output_class": output_class,
+                }
+                for name in bands:
+                    row[f"{name}_power"] = float(band_powers[name][local_pos])
+                    row[f"{name}_relative"] = float(relative[name][local_pos])
+                channel_rows.append(row)
+
+    channel_columns = ["recording_id", "event_id", "condition", "channel_id",
+                       "valid_duration_s", "total_band_power", "output_class"]
+    for name in bands:
+        channel_columns += [f"{name}_power", f"{name}_relative"]
+    channels = pd.DataFrame(channel_rows, columns=channel_columns)
+    spectrum = pd.DataFrame(
+        psd_rows,
+        columns=["recording_id", "event_id", "condition", "frequency_hz", "median_psd",
+                 "valid_duration_s", "output_class"],
+    )
+    summary = {
+        "recording_id": recording_id,
+        "sampling_rate_hz": fs,
+        "freq_min_hz": freq_min,
+        "freq_max_hz": freq_max,
+        "welch_segment_s": segment_s,
+        "welch_overlap": overlap,
+        "bands_hz": {name: list(edges) for name, edges in bands.items()},
+        "n_channels": len(channel_ids),
+        "n_conditions_with_psd": int(spectrum["event_id"].nunique()) if not spectrum.empty else 0,
+        "reference": config.get("reference"),
+        "mask_aware": True,
+        "units": "input voltage units squared per Hz (physical uV^2/Hz when the extractor reports gain)",
+        "output_class": output_class,
+        "channel_power_exposure": "shared plus affected electrode masks",
+        "array_spectrum_exposure": "common clean time across analyzed electrodes",
+        "n_conditions_with_channel_power": int(channels["event_id"].nunique()) if not channels.empty else 0,
+    }
     return channels, spectrum, summary
 
 
@@ -819,11 +1128,17 @@ def compute_band_timecourse(
     recording_id = recording_id or "recording"
     recording_bad = bad_for_recording(bad_intervals, recording_id)
     n_frames = recording.get_num_frames()
+    recording_duration_s = n_frames / fs if fs > 0 else 0.0
+    min_welch_frames = max(16, int(round(segment_s * fs)))
     rows: list[dict[str, Any]] = []
 
     for event in events.itertuples(index=False):
-        edges = np.arange(float(event.start_s), float(event.stop_s), bin_s)
-        edges = np.append(edges, float(event.stop_s)) if edges.size == 0 or edges[-1] < float(event.stop_s) else edges
+        ev_start = max(0.0, float(event.start_s))
+        ev_stop = min(recording_duration_s, float(event.stop_s))
+        if ev_stop <= ev_start:
+            continue
+        edges = np.arange(ev_start, ev_stop, bin_s)
+        edges = np.append(edges, ev_stop) if edges.size == 0 or edges[-1] < ev_stop else edges
         for index in range(len(edges) - 1):
             bin_start = float(edges[index])
             bin_stop = float(edges[index + 1])
@@ -840,17 +1155,24 @@ def compute_band_timecourse(
                 "output_class": output_class,
             }
             longest = max(valid, key=lambda item: item[1] - item[0], default=None)
-            estimable = longest is not None and (longest[1] - longest[0]) >= segment_s
+            start_frame = 0
+            stop_frame = 0
+            if longest is not None:
+                start_frame = max(0, min(n_frames, int(round(longest[0] * fs))))
+                stop_frame = max(start_frame, min(n_frames, int(round(longest[1] * fs))))
+            actual_frames = stop_frame - start_frame
+            estimable = (
+                longest is not None
+                and (longest[1] - longest[0]) >= segment_s
+                and actual_frames >= min_welch_frames
+            )
             # valid_duration_s counts ALL clean time in the bin, but Welch runs
-            # only on the longest clean sub-interval; analyzed_duration_s
-            # reports that interval's length so coverage metadata matches the
-            # estimator input instead of overstating it.
+            # only on the longest clean sub-interval clipped to recording frames;
+            # analyzed_duration_s reports the exact analyzed frame span.
             record["analyzed_duration_s"] = (
-                float(longest[1] - longest[0]) if estimable else np.nan
+                float(actual_frames / fs) if estimable else np.nan
             )
             if estimable:
-                start_frame = max(0, int(round(longest[0] * fs)))
-                stop_frame = min(n_frames, int(round(longest[1] * fs)))
                 traces = _get_traces(recording, start_frame, stop_frame)
                 freqs, psd = welch_psd(traces, fs, segment_s, overlap)
                 median_psd = np.median(psd, axis=1)

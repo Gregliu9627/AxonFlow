@@ -142,15 +142,14 @@ threshold = median(counts) + burst_threshold_mad × max(1.4826 × MAD(counts), 1
 `max_hardware_hpf_hz` 默认 5.0 Hz，比 MaxOne 的 ~1 Hz LFP 档留了余量，同时把 300 Hz AP 档挡在门外。`enforce_eligibility: true`（默认）时，CLI 在不合格的记录上只写 `lfp_eligibility.json` 和一份 `computed: false` 的 run manifest，然后打印拒绝原因并退出，不产出任何频带表：
 
 ```bash
-PYTHONPATH=SKILL_DIR/scripts/pipeline/src \
-python -m maxone_mea.cli lfp \
+axonflow lfp \
   --recording RECORDING.h5 \
   --recording-id RECORDING_ID \
   --events DERIVATIVES/metadata/events.csv \
   --channel-qc DERIVATIVES/recordings/RECORDING_ID/qc/channel_qc.parquet \
   --bad-intervals DERIVATIVES/recordings/RECORDING_ID/artifacts/bad_intervals.parquet \
   --output-dir DERIVATIVES/recordings/RECORDING_ID/lfp \
-  --config SKILL_DIR/scripts/pipeline/configs/maxwell_pharmacology.yaml
+  --config maxwell_pharmacology.yaml
 ```
 
 ## 21.3 掩膜感知的 PSD 与频带功率
@@ -170,9 +169,9 @@ python -m maxone_mea.cli lfp \
 
 为什么不能补零：把掩膜段填成 0 会在掩膜边界制造一个阶跃，而阶跃的功率谱按 1/f² 分布，正好把你要读的低频段整体抬高；更糟的是那些零还会进入 Welch 的常数去趋势，把每段的均值也拉偏。补零看起来省事，代价是往结论所在的频段里注入人为能量。
 
-频带积分用梯形法，频带是半开区间 `[low, high)`。当某个频带内不足两个频点时，`band_power_from_psd` 返回 NaN 而不是用单点凑一个数——这在短窗或高抽取率下真的会发生。频带时程的处理同理：每个时间箱只用其中**最长的一段**干净区间，若那段短于一个 Welch 段，该箱的所有频带功率给 NaN，同时 `valid_duration_s` 列告诉你为什么。画时程图时必须把这一列一起看，否则一串 NaN 会被误读成"活动消失"。
+频带积分采用半开区间 `[low, high)` 上的矩形积分 `df * sum(psd)`（只要频带内至少落入 1 个频率采样点即有效，避免了高抽取率下相邻频带边界被重复或遗漏计入）。频带时程的处理同理：每个时间箱只用其中**最长的一段**干净区间，若那段短于一个 Welch 段，该箱的所有频带功率给 NaN，同时 `valid_duration_s` 列告诉你为什么。画时程图时必须把这一列一起看，否则一串 NaN 会被误读成"活动消失"。
 
-spectrogram 稍有不同，值得注意：它在通道中位数信号上连续计算，之后把分析窗（±半个 `nperseg`）与任何坏区间重叠的整列置成 NaN，并在 `time_is_masked` 里标记。也就是说 PSD 是"先选窗再算"，spectrogram 是"先算再遮"，而遮的判据是窗口重叠，所以边界列不是"部分污染后保留"，而是整列丢弃。
+spectrogram 稍有不同，值得注意：它先对选定子集的各通道分别计算 STFT 功率谱，再在**功率域**跨通道取中位数（防止反相振荡在时域平均时相互抵消），之后把分析窗（±半个 `nperseg`）与任何坏区间重叠的整列置成 NaN，并在 `time_is_masked` 里标记。也就是说 PSD 是"先选窗再算"，spectrogram 是"先逐通道算功率再遮蔽"，而遮蔽判据是窗口重叠，所以边界列不是"部分污染后保留"，而是整列丢弃。
 
 必须由你决定的是参考方案。默认 `reference: median`、`reference_scope: global` 会移除共模的运动与灌流信号，但它同时也会移除真正的全局同步 LFP 成分——这是一个取舍，不是一个正确答案，需要按你的生物学问题来定并写进方法学。频带边界同样必须显式声明，并且一路跟着结果走。
 
@@ -208,7 +207,7 @@ spectrogram 稍有不同，值得注意：它在通道中位数信号上连续�
 
 **`spike-field`** 计算每个人工审核过的单元对各频带相位的锁定：PPC（Vinck 2010，对放电数无偏）、平均合成向量长度、偏好相位、Rayleigh 筛查、相位直方图，以及把场相位相对放电序列循环移位得到的零分布。有两条规则写死在实现里：
 
-- **场相位不取单元自己的电极。** 尖峰会漏进记录它的那个电极的低频信号，在每个频带都"制造"出锁相。每个单元配对的是距其主电极 `min_field_distance_um` 到 `max_field_distance_um` 之间最近的合格通道；范围内没有通道的单元如实报告为不可估计。
+- **场相位不取单元自己的电极。** 尖峰会漏进记录它的那个电极的低频信号，在每个频带都"制造"出锁相。每个单元配对的是距其主电极 `min_field_distance_um`（默认 `100.0` µm）到 `max_field_distance_um`（默认 `300.0` µm）之间最近的合格通道；范围内没有通道的单元如实报告为不可估计。
 - **跨条件比较用 `ppc_equal_n`。** 给药会改变放电率；PPC 的方差和合成向量长度的偏差都随放电数变化，所以每个单元按它在各事件中的最小放电数重采样后再比较。
 
 解读时还要记住：相位约定是 0° = 带通后参考过的 LFP 的波峰、180° = 波谷，参考方式和极性决定了什么叫"波峰"；非正弦的慢波自带谐波，会被算成 PAC，下结论前先看相位剖面和 PSD；Rayleigh 检验把放电当作相互独立，爆发放电违反这一点，所以它只是筛查，替代数据的 p 才是检验；通道和单元都不是生物学重复，按通道/按单元的表是描述性的。
@@ -277,9 +276,9 @@ SUA 那一侧的原则是"什么都不重新拟合"。模板从 `unit_template_w
 
 ## 22.5 为什么不做皮层层级归属
 
-`MEA_SNI_ketamine_drug_screening_model.md` 第 7 节把这条边界写得很清楚：脑片放到 MEA 上后可能受到滤网压迫、局部拉伸、旋转、平移、非线性变形和组织边缘折叠，因此很难稳定地把某一个电极跨脑片对应到 L2/3、L5 或 L6。以下几类分析不宜作为核心结果：精确的 layer-to-layer propagation、固定的层间信息流方向、跨脑片比较某个电极对应的皮层层级、以及任何依赖精确解剖层坐标的分类模型。即便拿到了脑片图像，压迫造成的非刚性形变也可能让解剖误差超过疾病效应。
+离体脑片空间几何的物理边界十分清晰：脑片放到 MEA 上后可能受到滤网压迫、局部拉伸、旋转、平移、非线性变形和组织边缘折叠，因此很难稳定地把某一个电极跨脑片对应到 L2/3、L5 或 L6。以下几类分析不宜作为核心结果：精确的 layer-to-layer propagation、固定的层间信息流方向、跨脑片比较某个电极对应的皮层层级、以及任何依赖精确解剖层坐标的分类模型。即便拿到了脑片图像，压迫造成的非刚性形变也可能让解剖误差超过疾病效应。
 
-可以保留的是那些对整体旋转与平移不敏感的空间指标，同一节列了三类：
+可以保留的是那些对整体旋转与平移不敏感的空间指标，主要包括三类：
 
 | 类别 | 指标 | 为什么可比 |
 | --- | --- | --- |
@@ -289,4 +288,4 @@ SUA 那一侧的原则是"什么都不重新拟合"。模板从 `unit_template_w
 
 管线里唯一的空间划分是 `spatial_split.py`，它的定位正好说明了什么是可辩护的空间操作。`ElectrodeBoundary` 用你指定的一个首行电极和一个末行电极定义一条直线边界（默认阵列 220 列 × 120 行、间距 17.5 µm），用途是把同一块芯片上并排的两张脑片分开——这是**人为声明的实验事实**，不是从数据里推断的解剖结构。`annotate_channel_sides` 给出 `array_row`/`array_column`、`boundary_x_um`、`signed_x_distance_um` 和 `slice_side`；`annotate_unit_sides` 再独立地按单元自身坐标判一次边，并与其 main channel 的判边结果比对，写出 `side_assignment_agrees` 列。边界附近两种判法不一致的单元应当排除，或者单独报告——这一列存在的意义就是让"边界附近怎么办"变成一个可审计的决定，而不是一个隐藏假设。注意 `annotate_unit_sides` 在任何单元的 main channel 不在通道映射里时会直接报错，防止静默产生缺失的边归属。
 
-如果你后续确实需要层级验证，第 7.3 节给的是组合策略：用 MEA 定义整体网络表型，用 whole-cell patch clamp 验证特定层的细胞，记录后固定染色（NeuN、CUX1、CTIP2、TBR1 等）辅助定位，记录前后拍摄脑片图像并尝试非刚性配准。即使全部做完，那份结果更适合叫 anatomically informed regional analysis，而不是 precise layer-resolved analysis。这个措辞差别不是谦虚，它准确描述了证据能支撑到哪一步。
+如果你后续确实需要层级验证，推荐采用组合验证策略：用 MEA 定义整体网络表型，用 whole-cell patch clamp 验证特定层的细胞，记录后固定染色（NeuN、CUX1、CTIP2、TBR1 等）辅助定位，记录前后拍摄脑片图像并尝试非刚性配准。即使全部做完，那份结果更适合叫 anatomically informed regional analysis，而不是 precise layer-resolved analysis。这个措辞差别不是谦虚，它准确描述了证据能支撑到哪一步。

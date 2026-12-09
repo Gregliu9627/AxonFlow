@@ -12,8 +12,8 @@ from dataclasses import replace
 from pathlib import Path
 import sys
 
-PIPELINE_SRC = Path(__file__).resolve().parents[1] / "src"
-if str(PIPELINE_SRC) not in sys.path:
+PIPELINE_SRC = Path(__file__).resolve().parents[2]
+if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
     sys.path.insert(0, str(PIPELINE_SRC))
 
 from maxone_mea.config import load_config  # noqa: E402

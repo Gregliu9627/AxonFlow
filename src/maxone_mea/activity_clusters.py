@@ -230,8 +230,10 @@ def _gap_safe_train_features(
     median_isi = float(np.median(isi)) if len(isi) else np.nan
     duration = total_interval_duration(intervals)
     spikes_in_bursts = int(sum(burst_sizes))
-    short_density = (short_pairs + 0.5) / (0.018 * max(duration, 1e-12))
-    long_density = (long_pairs + 0.5) / (0.060 * max(duration, 1e-12))
+    # Scale Laplace pseudocounts proportionally to window widths (0.018 s vs 0.060 s)
+    # so zero-count sparse units yield a neutral 1:1 baseline ratio (log2 = 0.0).
+    short_density = (short_pairs + 0.15) / (0.018 * max(duration, 1e-12))
+    long_density = (long_pairs + 0.50) / (0.060 * max(duration, 1e-12))
     return {
         "n_isi_activity": int(len(isi)),
         "n_isi_pairs_cv2": int(len(cv2)),

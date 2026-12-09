@@ -5,7 +5,6 @@ from typing import Any, Iterable
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 from .contracts import read_table, validate_analysis_contracts
 
@@ -105,11 +104,15 @@ def summarize_experiment(
         unit = unit.drop(columns="event_condition")
     else:
         unit = unit.rename(columns={"event_condition": "condition"})
+    def _observable_active_fraction(rates: pd.Series) -> float:
+        vals = pd.to_numeric(rates, errors="coerce").dropna()
+        return float((vals > 0.0).mean()) if len(vals) > 0 else float("nan")
+
     recording_aggregations: dict[str, tuple] = {
         "n_units": ("unit_id", "nunique"),
         "mean_unit_rate_hz": ("firing_rate_hz", "mean"),
         "median_unit_rate_hz": ("firing_rate_hz", "median"),
-        "active_unit_fraction": ("n_spikes", lambda values: float(np.mean(np.asarray(values) > 0))),
+        "active_unit_fraction": ("firing_rate_hz", _observable_active_fraction),
     }
     if "valid_duration_s" in unit:
         recording_aggregations["valid_duration_s"] = ("valid_duration_s", "median")
@@ -118,7 +121,10 @@ def summarize_experiment(
     ).agg(**recording_aggregations).reset_index()
 
     if network_summary is not None and not network_summary.empty:
-        network = network_summary.drop(columns=["condition"], errors="ignore")
+        drop_net = ["condition"]
+        if "valid_duration_s" in recording_level.columns:
+            drop_net.append("valid_duration_s")
+        network = network_summary.drop(columns=drop_net, errors="ignore")
         recording_level = recording_level.merge(
             network, on=["recording_id", "event_id"], how="left", validate="one_to_one"
         )
@@ -134,7 +140,7 @@ def summarize_experiment(
         mua_recording = mua.groupby(["recording_id", "event_id"], observed=True).agg(
             mean_channel_mua_rate_hz=("firing_rate_hz", "mean"),
             median_channel_mua_rate_hz=("firing_rate_hz", "median"),
-            active_channel_fraction=("n_spikes", lambda values: float(np.mean(np.asarray(values) > 0))),
+            active_channel_fraction=("firing_rate_hz", _observable_active_fraction),
             n_mua_channels=("channel_id", "nunique"),
         ).reset_index()
         recording_level = recording_level.merge(
@@ -149,9 +155,26 @@ def summarize_experiment(
         "recording_id", "event_id", "condition", "analysis_label",
         "experimental_unit_id", "subject_id", "group",
     }
+    technical_non_endpoint_columns = {
+        "valid_duration_s",
+        "declared_duration_s",
+        "in_recording_duration_s",
+        "excluded_duration_s",
+        "start_s",
+        "stop_s",
+        "n_units",
+        "n_nodes",
+        "n_nodes_universe",
+        "n_all_pairs",
+        "n_estimable_pairs",
+        "n_mua_channels",
+        "descriptive_threshold",
+    }
     metric_columns = [
         column for column in recording_level.columns
-        if column not in id_columns and pd.api.types.is_numeric_dtype(recording_level[column])
+        if column not in id_columns
+        and column not in technical_non_endpoint_columns
+        and pd.api.types.is_numeric_dtype(recording_level[column])
     ]
     experimental_unit_level = recording_level.groupby(
         ["experimental_unit_id", "subject_id", "group", "analysis_label"], observed=True
@@ -167,8 +190,16 @@ def summarize_experiment(
         resolved_inference_unit = (
             "subject_id" if multiple_units_per_subject else "experimental_unit_id"
         )
-    elif inference_unit_column in {"subject_id", "experimental_unit_id"}:
-        resolved_inference_unit = inference_unit_column
+    elif inference_unit_column == "subject_id":
+        resolved_inference_unit = "subject_id"
+    elif inference_unit_column == "experimental_unit_id":
+        if multiple_units_per_subject:
+            raise ValueError(
+                "Pseudoreplication violation: multiple experimental_unit_id slices share a "
+                "subject_id; refusing slice-level inference. Use inference_unit_column='auto' "
+                "or 'subject_id'."
+            )
+        resolved_inference_unit = "experimental_unit_id"
     else:
         raise ValueError(
             "inference_unit_column must be 'auto', 'subject_id', or "
@@ -266,7 +297,9 @@ def summarize_experiment(
             p_value = np.nan
             tested = n >= minimum_n_for_test and n_nonzero > 0
             if tested:
-                p_value = float(stats.wilcoxon(paired[comparison], paired[reference]).pvalue)
+                from .downstream.inference import _wilcoxon_two_sided_exact_ties
+
+                p_value = _wilcoxon_two_sided_exact_ties(differences.to_numpy(float))
             contrast_rows.append(
                 {
                     "contrast": name,

@@ -14,13 +14,15 @@ from maxone_mea.contracts import read_table
 
 from maxone_mea.config import load_config
 from maxone_mea.io import read_mapping
-from maxone_mea.paths import ProjectLayout
+from maxone_mea.paths import AUTOMATIC_METRICS_NAME, ProjectLayout
 from maxone_mea.network import detect_network_bursts, summarize_network
+from maxone_mea.provenance import write_run_manifest
 from maxone_mea.spatial_split import (
     ElectrodeBoundary,
     annotate_channel_sides,
     annotate_unit_sides,
 )
+from maxone_mea.waveform_review import manual_curation_ignored, resolve_quality_metrics
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,6 +46,14 @@ def parse_args() -> argparse.Namespace:
             "'error' aborts (default, previous behavior); 'exclude' drops the "
             "disagreeing units from both sides, writes them to "
             "boundary_disagreement_units and records the count in the manifest."
+        ),
+    )
+    parser.add_argument(
+        "--ignore-manual-curation",
+        action="store_true",
+        help=(
+            "Bypass the mandatory manual SUA review and use automatic quality tiers "
+            "(also enabled by MEA_IGNORE_MANUAL_CURATION; recorded in run_manifest.json)."
         ),
     )
     return parser.parse_args()
@@ -179,7 +189,9 @@ def main() -> int:
     events = read_table(args.events)
 
     channel_map = annotate_channel_sides(read_mapping(args.recording), boundary)
-    qc = pd.read_parquet(LAYOUT.qc / "channel_qc.parquet")
+    eff_qc_path = LAYOUT.artifacts / "channel_qc_effective.parquet"
+    qc_path = eff_qc_path if eff_qc_path.is_file() else (LAYOUT.qc / "channel_qc.parquet")
+    qc = pd.read_parquet(qc_path)
     qc["channel_id"] = qc["channel_id"].astype(str)
     qc = qc.drop(columns=["electrode_id", "x_um", "y_um"], errors="ignore").merge(
         channel_map,
@@ -195,6 +207,17 @@ def main() -> int:
         how="left",
         validate="one_to_one",
     )
+
+    quality_path, curation_audit = resolve_quality_metrics(
+        LAYOUT.sua / AUTOMATIC_METRICS_NAME,
+        ignore_manual_curation=bool(args.ignore_manual_curation or manual_curation_ignored()),
+    )
+    quality = pd.read_parquet(quality_path)
+    quality["unit_id"] = quality["unit_id"].astype(str)
+    curated_tier_mask = quality["quality_tier"].isin(["SUA_strict", "SUA_lenient"])
+    if "quality_tier_enhanced" in quality.columns:
+        curated_tier_mask |= quality["quality_tier_enhanced"].isin(["SUA_strict", "SUA_lenient"])
+    curated_unit_ids = set(quality.loc[curated_tier_mask, "unit_id"].astype(str))
 
     waveforms = pd.read_parquet(LAYOUT.sua / "putative_waveform_classes.parquet")
     unit_map = annotate_unit_sides(waveforms, channel_map, boundary)
@@ -223,51 +246,68 @@ def main() -> int:
     _write_table(channel_map, args.output_dir / "channel_slice_map.parquet", csv=True)
     _write_table(unit_map, args.output_dir / "unit_slice_map.parquet", csv=True)
 
-    vendor_rates = pd.read_parquet(
-        LAYOUT.vendor_mua / "vendor_mua_condition_rates.parquet"
+    vendor_rates_path = LAYOUT.vendor_mua / "vendor_mua_condition_rates.parquet"
+    vendor_spikes_path = LAYOUT.vendor_mua / "vendor_mua_spikes.parquet"
+    vendor_bins_path = LAYOUT.vendor_mua / "vendor_population_rate_1s.parquet"
+    has_vendor_mua = (
+        vendor_rates_path.is_file()
+        and vendor_spikes_path.is_file()
+        and vendor_bins_path.is_file()
     )
-    vendor_spikes = pd.read_parquet(LAYOUT.vendor_mua / "vendor_mua_spikes.parquet")
-    vendor_bins = pd.read_parquet(
-        LAYOUT.vendor_mua / "vendor_population_rate_1s.parquet"
-    )
-    unit_features = pd.read_parquet(
-        LAYOUT.features / "unit_condition_features.parquet"
-    )
-    sorted_spikes = pd.read_parquet(LAYOUT.features / "sorted_unit_spikes.parquet")
-    quality = pd.read_parquet(LAYOUT.sua / "unit_quality_metrics.parquet")
-    all_edges = pd.read_parquet(LAYOUT.network / "sttc_edges.parquet")
-    bad_intervals = pd.read_parquet(LAYOUT.artifacts / "bad_intervals.parquet")
+    vendor_rates = pd.read_parquet(vendor_rates_path) if has_vendor_mua else pd.DataFrame()
+    vendor_spikes = pd.read_parquet(vendor_spikes_path) if has_vendor_mua else pd.DataFrame()
+    vendor_bins = pd.read_parquet(vendor_bins_path) if has_vendor_mua else pd.DataFrame()
 
-    vendor_rates["channel_id"] = vendor_rates["channel_id"].astype(str)
-    vendor_spikes["channel_id"] = vendor_spikes["channel_id"].astype(str)
+    unit_features_path = LAYOUT.features / "unit_condition_features.parquet"
+    sorted_spikes_path = LAYOUT.features / "sorted_unit_spikes.parquet"
+    edges_path = LAYOUT.network / "sttc_edges.parquet"
+    bad_path = LAYOUT.artifacts / "bad_intervals.parquet"
+    has_network = edges_path.is_file()
+
+    unit_features = pd.read_parquet(unit_features_path)
+    sorted_spikes = pd.read_parquet(sorted_spikes_path)
+    all_edges = pd.read_parquet(edges_path) if has_network else pd.DataFrame()
+    bad_intervals = (
+        pd.read_parquet(bad_path)
+        if bad_path.is_file()
+        else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    )
+
+    if has_vendor_mua:
+        vendor_rates["channel_id"] = vendor_rates["channel_id"].astype(str)
+        vendor_spikes["channel_id"] = vendor_spikes["channel_id"].astype(str)
     unit_features["unit_id"] = unit_features["unit_id"].astype(str)
     sorted_spikes["unit_id"] = sorted_spikes["unit_id"].astype(str)
-    quality["unit_id"] = quality["unit_id"].astype(str)
-    all_edges["source"] = all_edges["source"].astype(str)
-    all_edges["target"] = all_edges["target"].astype(str)
+    if has_network and not all_edges.empty:
+        all_edges["source"] = all_edges["source"].astype(str)
+        all_edges["target"] = all_edges["target"].astype(str)
 
     channel_side = channel_map.set_index("channel_id")["slice_side"]
     unit_side = unit_map.set_index("unit_id")["slice_side"]
-    unassigned_vendor_spikes = vendor_spikes.loc[
-        ~vendor_spikes["channel_id"].isin(channel_side.index)
-    ].copy()
-    _write_table(
-        unassigned_vendor_spikes,
-        args.output_dir / "unassigned_vendor_spikes.parquet",
+    unassigned_vendor_spikes = (
+        vendor_spikes.loc[~vendor_spikes["channel_id"].isin(channel_side.index)].copy()
+        if has_vendor_mua
+        else pd.DataFrame()
     )
-    if excluded_unit_ids:
-        # Edges touching an excluded boundary-straddling unit belong to
-        # neither side and must not trip the unassigned-node check below.
-        all_edges = all_edges.loc[
-            ~(
-                all_edges["source"].isin(excluded_unit_ids)
-                | all_edges["target"].isin(excluded_unit_ids)
-            )
-        ].copy()
-    all_edges["source_slice_side"] = all_edges["source"].map(unit_side)
-    all_edges["target_slice_side"] = all_edges["target"].map(unit_side)
-    if all_edges[["source_slice_side", "target_slice_side"]].isna().any().any():
-        raise ValueError("Some network nodes could not be assigned to a slice")
+    if has_vendor_mua:
+        _write_table(
+            unassigned_vendor_spikes,
+            args.output_dir / "unassigned_vendor_spikes.parquet",
+        )
+    if has_network and not all_edges.empty:
+        if excluded_unit_ids:
+            # Edges touching an excluded boundary-straddling unit belong to
+            # neither side and must not trip the unassigned-node check below.
+            all_edges = all_edges.loc[
+                ~(
+                    all_edges["source"].isin(excluded_unit_ids)
+                    | all_edges["target"].isin(excluded_unit_ids)
+                )
+            ].copy()
+        all_edges["source_slice_side"] = all_edges["source"].map(unit_side)
+        all_edges["target_slice_side"] = all_edges["target"].map(unit_side)
+        if all_edges[["source_slice_side", "target_slice_side"]].isna().any().any():
+            raise ValueError("Some network nodes could not be assigned to a slice")
 
     condition_summaries: list[pd.DataFrame] = []
     contrast_rows: list[dict[str, object]] = []
@@ -277,19 +317,9 @@ def main() -> int:
         side_dir.mkdir(parents=True, exist_ok=True)
         side_channels = set(channel_map.loc[channel_map["slice_side"] == side, "channel_id"])
         side_units_all = set(unit_map.loc[unit_map["slice_side"] == side, "unit_id"])
-        side_units_curated = set(
-            unit_map.loc[
-                (unit_map["slice_side"] == side)
-                & unit_map["quality_tier"].isin(["SUA_strict", "SUA_lenient"]),
-                "unit_id",
-            ]
-        )
+        side_units_curated = side_units_all & curated_unit_ids
 
         side_qc = qc.loc[qc["slice_side"] == side].copy()
-        side_vendor_rates = vendor_rates.loc[vendor_rates["channel_id"].isin(side_channels)].copy()
-        side_vendor_spikes = vendor_spikes.loc[
-            vendor_spikes["channel_id"].isin(side_channels)
-        ].copy()
         side_unit_features = unit_features.loc[
             unit_features["unit_id"].isin(side_units_curated)
         ].copy()
@@ -300,76 +330,93 @@ def main() -> int:
         side_waveforms = unit_map.loc[unit_map["slice_side"] == side].copy()
 
         _write_table(side_qc, side_dir / "channel_qc.parquet", csv=True)
-        _write_table(side_vendor_rates, side_dir / "vendor_mua_condition_rates.parquet")
-        _write_table(side_vendor_spikes, side_dir / "vendor_mua_spikes.parquet")
         _write_table(side_unit_features, side_dir / "unit_condition_features.parquet")
         _write_table(side_sorted_spikes, side_dir / "sorted_unit_spikes.parquet")
         _write_table(side_quality, side_dir / "unit_quality_metrics.parquet")
         _write_table(side_waveforms, side_dir / "putative_waveform_classes.parquet")
 
-        bin_counts = (
-            side_vendor_spikes.loc[
-                side_vendor_spikes.get("population_time_is_good", side_vendor_spikes["time_is_good"])
-                & side_vendor_spikes["channel_is_good"]
-            ]
-            .assign(start_s=lambda frame: np.floor(frame["time_s"]))
-            .groupby("start_s", observed=True)
-            .size()
-        )
-        side_bins = vendor_bins.copy()
-        side_bins["n_spikes"] = side_bins["start_s"].map(bin_counts).fillna(0).astype(int)
-        side_bins["population_rate_hz"] = np.where(
-            side_bins["valid_duration_s"] > 0,
-            side_bins["n_spikes"] / side_bins["valid_duration_s"],
-            np.nan,
-        )
-        _write_table(side_bins, side_dir / "vendor_population_rate_1s.parquet")
+        if has_vendor_mua:
+            side_vendor_rates = vendor_rates.loc[vendor_rates["channel_id"].isin(side_channels)].copy()
+            side_vendor_spikes = vendor_spikes.loc[
+                vendor_spikes["channel_id"].isin(side_channels)
+            ].copy()
+            _write_table(side_vendor_rates, side_dir / "vendor_mua_condition_rates.parquet")
+            _write_table(side_vendor_spikes, side_dir / "vendor_mua_spikes.parquet")
+            bin_counts = (
+                side_vendor_spikes.loc[
+                    side_vendor_spikes.get("population_time_is_good", side_vendor_spikes["time_is_good"])
+                    & side_vendor_spikes["channel_is_good"]
+                ]
+                .assign(start_s=lambda frame: np.floor(frame["time_s"]))
+                .groupby("start_s", observed=True)
+                .size()
+            )
+            side_bins = vendor_bins.copy()
+            side_bins["n_spikes"] = side_bins["start_s"].map(bin_counts).fillna(0).astype(int)
+            side_bins["population_rate_hz"] = np.where(
+                side_bins["valid_duration_s"] > 0,
+                side_bins["n_spikes"] / side_bins["valid_duration_s"],
+                np.nan,
+            )
+            _write_table(side_bins, side_dir / "vendor_population_rate_1s.parquet")
+        else:
+            side_vendor_rates = pd.DataFrame()
+            side_vendor_spikes = pd.DataFrame()
 
-        side_edges = all_edges.loc[
-            (all_edges["source_slice_side"] == side)
-            & (all_edges["target_slice_side"] == side)
-        ].drop(columns=["source_slice_side", "target_slice_side"])
-        # n_nodes_universe is the edge computation's own eligible-node universe
-        # and must survive the split unchanged; the curated-SUA cohort size is
-        # a different count and gets its own column.
-        side_edges["n_curated_side_units"] = len(side_units_curated)
-        side_bursts = detect_network_bursts(
-            side_sorted_spikes,
-            events,
-            config["network"],
-            node_column="unit_id",
-            bad_intervals=bad_intervals,
-        )
-        network_summary, node_metrics = summarize_network(
-            side_edges,
-            side_bursts,
-            descriptive_threshold=float(config["network"]["descriptive_edge_threshold"]),
-            events=events,
-            bad_intervals=bad_intervals,
-        )
-        _write_table(side_edges, side_dir / "sttc_edges.parquet")
-        _write_table(side_bursts, side_dir / "network_bursts.parquet")
-        _write_table(network_summary, side_dir / "network_condition_summary.parquet", csv=True)
-        _write_table(node_metrics, side_dir / "network_node_metrics.parquet")
-
-        mua_summary = _phase_rate_summary(
-            side_vendor_rates, "channel_id", events, "mua"
-        ).drop(columns="valid_duration_s")
         sua_summary = _phase_rate_summary(
             side_unit_features, "unit_id", events, "sua"
         )
-        combined = mua_summary.merge(
-            sua_summary,
-            on=["recording_id", "event_id", "condition", "phase"],
-            how="outer",
-            validate="one_to_one",
-        ).merge(
-            network_summary,
-            on=["recording_id", "event_id", "condition"],
-            how="left",
-            validate="one_to_one",
-            suffixes=("", "_network"),
-        )
+        if has_vendor_mua and not side_vendor_rates.empty:
+            mua_summary = _phase_rate_summary(
+                side_vendor_rates, "channel_id", events, "mua"
+            ).drop(columns="valid_duration_s")
+            combined = mua_summary.merge(
+                sua_summary,
+                on=["recording_id", "event_id", "condition", "phase"],
+                how="outer",
+                validate="one_to_one",
+            )
+        else:
+            combined = sua_summary.copy()
+
+        if has_network:
+            if not all_edges.empty:
+                side_edges = all_edges.loc[
+                    (all_edges["source_slice_side"] == side)
+                    & (all_edges["target_slice_side"] == side)
+                ].drop(columns=["source_slice_side", "target_slice_side"])
+            else:
+                side_edges = all_edges.copy()
+            # n_nodes_universe is the edge computation's own eligible-node universe
+            # and must survive the split unchanged; the curated-SUA cohort size is
+            # a different count and gets its own column.
+            side_edges["n_curated_side_units"] = len(side_units_curated)
+            side_bursts = detect_network_bursts(
+                side_sorted_spikes,
+                events,
+                config["network"],
+                node_column="unit_id",
+                bad_intervals=bad_intervals,
+            )
+            network_summary, node_metrics = summarize_network(
+                side_edges,
+                side_bursts,
+                descriptive_threshold=float(config["network"]["descriptive_edge_threshold"]),
+                events=events,
+                bad_intervals=bad_intervals,
+            )
+            _write_table(side_edges, side_dir / "sttc_edges.parquet")
+            _write_table(side_bursts, side_dir / "network_bursts.parquet")
+            _write_table(network_summary, side_dir / "network_condition_summary.parquet", csv=True)
+            _write_table(node_metrics, side_dir / "network_node_metrics.parquet")
+            combined = combined.merge(
+                network_summary,
+                on=["recording_id", "event_id", "condition"],
+                how="left",
+                validate="one_to_one",
+                suffixes=("", "_network"),
+            )
+
         combined.insert(0, "slice_side", side)
         combined.insert(
             0,
@@ -378,19 +425,23 @@ def main() -> int:
         )
         combined.insert(1, "slice_id", combined["experimental_unit_id"])
         condition_summaries.append(combined)
-        contrast_rows.extend(
-            _rate_contrasts(side_vendor_rates, events, "channel_id", "MUA", side)
-        )
-        contrast_rows.extend(
-            _rate_contrasts(side_unit_features, events, "unit_id", "SUA", side)
-        )
+        if has_vendor_mua and not side_vendor_rates.empty:
+            contrast_rows.extend(
+                _rate_contrasts(side_vendor_rates, events, "channel_id", "MUA", side)
+            )
+        if not side_unit_features.empty:
+            contrast_rows.extend(
+                _rate_contrasts(side_unit_features, events, "unit_id", "SUA", side)
+            )
         side_counts[side] = {
             "n_routed_channels": len(side_channels),
             "n_good_channels": int(side_qc["is_good"].sum()),
             "n_all_sorted_units": len(side_units_all),
             "n_curated_sua": len(side_units_curated),
             "n_vendor_spikes": len(side_vendor_spikes),
-            "n_good_channel_vendor_spikes": int(side_vendor_spikes["channel_is_good"].sum()),
+            "n_good_channel_vendor_spikes": (
+                int(side_vendor_spikes["channel_is_good"].sum()) if has_vendor_mua else 0
+            ),
             "n_curated_sorted_spikes": len(side_sorted_spikes),
         }
 
@@ -398,35 +449,47 @@ def main() -> int:
     _write_table(combined_summary, args.output_dir / "slice_condition_summary.parquet", csv=True)
     _write_table(pd.DataFrame(contrast_rows), args.output_dir / "slice_rate_contrasts.parquet", csv=True)
 
-    cross = all_edges.loc[
-        all_edges["source_slice_side"] != all_edges["target_slice_side"]
-    ].copy()
-    cross_summary = (
-        cross.groupby(["recording_id", "event_id", "condition"], observed=True)
-        .apply(
-            lambda group: pd.Series(
-                {
-                    "n_cross_slice_pairs": len(group),
-                    "n_estimable_pairs": int(group["value"].notna().sum()),
-                    "mean_sttc": float(group["value"].mean()),
-                    "median_sttc": float(group["value"].median()),
-                    "sttc_q95": float(group["value"].quantile(0.95)),
-                    "sttc_q99": float(group["value"].quantile(0.99)),
-                    "n_edges_at_0_05": int((group["value"] >= 0.05).sum()),
-                }
-            ),
-            include_groups=False,
+    if has_network and not all_edges.empty:
+        cross = all_edges.loc[
+            all_edges["source_slice_side"] != all_edges["target_slice_side"]
+        ].copy()
+        cross_summary = (
+            cross.groupby(["recording_id", "event_id", "condition"], observed=True)
+            .apply(
+                lambda group: pd.Series(
+                    {
+                        "n_cross_slice_pairs": len(group),
+                        "n_estimable_pairs": int(group["value"].notna().sum()),
+                        "mean_sttc": float(group["value"].mean()),
+                        "median_sttc": float(group["value"].median()),
+                        "sttc_q95": float(group["value"].quantile(0.95)),
+                        "sttc_q99": float(group["value"].quantile(0.99)),
+                        "n_edges_at_0_05": int((group["value"] >= 0.05).sum()),
+                    }
+                ),
+                include_groups=False,
+            )
+            .reset_index()
         )
-        .reset_index()
-    )
-    _write_table(cross_summary, args.output_dir / "cross_slice_sttc_summary.parquet", csv=True)
+        _write_table(cross_summary, args.output_dir / "cross_slice_sttc_summary.parquet", csv=True)
 
-    manifest = {
+    curated_in_map = unit_map.loc[unit_map["unit_id"].astype(str).isin(curated_unit_ids)]
+    min_curated_dist = (
+        float(curated_in_map["signed_x_distance_um"].abs().min())
+        if not curated_in_map.empty
+        else float("nan")
+    )
+    report_fields = {
         "recording": str(args.recording.resolve()),
         "recording_dir": str(LAYOUT.recording_root),
         "sorter": LAYOUT.sorter,
         "events": str(args.events.resolve()),
-        "config": str(args.config.resolve()),
+        "config_path": str(args.config.resolve()),
+        "channel_qc_path": str(qc_path),
+        "quality_metrics_path": str(quality_path),
+        "manual_curation": curation_audit,
+        "has_vendor_mua": has_vendor_mua,
+        "has_network": has_network,
         "boundary": boundary.as_dict(),
         "all_unit_side_assignment_agreement": all_units_agree,
         "on_side_disagreement": args.on_side_disagreement,
@@ -434,12 +497,7 @@ def main() -> int:
         "minimum_absolute_channel_distance_to_boundary_um": float(
             channel_map["signed_x_distance_um"].abs().min()
         ),
-        "minimum_absolute_curated_unit_distance_to_boundary_um": float(
-            unit_map.loc[
-                unit_map["quality_tier"].isin(["SUA_strict", "SUA_lenient"]),
-                "signed_x_distance_um",
-            ].abs().min()
-        ),
+        "minimum_absolute_curated_unit_distance_to_boundary_um": min_curated_dist,
         "side_counts": side_counts,
         "n_unassigned_vendor_spikes_without_routed_coordinates": len(
             unassigned_vendor_spikes
@@ -447,10 +505,31 @@ def main() -> int:
         "raw_h5_split": False,
         "raw_h5_note": "The immutable raw H5 remains shared; channel_slice_map selects each slice without duplicating raw data.",
     }
-    (args.output_dir / "run_manifest.json").write_text(
-        json.dumps(manifest, indent=2), encoding="utf-8"
+    manifest_inputs = [
+        args.recording,
+        args.events,
+        qc_path,
+        quality_path,
+        LAYOUT.sua / "putative_waveform_classes.parquet",
+        unit_features_path,
+        sorted_spikes_path,
+    ]
+    if bad_path.is_file():
+        manifest_inputs.append(bad_path)
+    if has_vendor_mua:
+        manifest_inputs.extend([vendor_rates_path, vendor_spikes_path, vendor_bins_path])
+    if has_network:
+        manifest_inputs.append(edges_path)
+    write_run_manifest(
+        args.output_dir / "run_manifest.json",
+        command="split-maxone-slices",
+        metadata_inputs={"events": args.events},
+        inputs=manifest_inputs,
+        config=config,
+        extra=report_fields,
+        report_fields=report_fields,
     )
-    print(json.dumps(manifest, indent=2))
+    print(json.dumps(report_fields, indent=2))
     return 0
 
 
