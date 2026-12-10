@@ -167,13 +167,100 @@ class CanonicalMEABundle:
             metrics = metrics.loc[mask].copy()
         return metrics.reset_index(drop=True)
 
+    @staticmethod
+    def _normalize_channel_id(value: Any) -> str:
+        if pd.isna(value):
+            return ""
+        if isinstance(value, (float, np.floating)):
+            fval = float(value)
+            if np.isfinite(fval) and fval.is_integer():
+                return str(int(fval))
+        text = str(value).strip()
+        if text.endswith(".0"):
+            stem = text[:-2]
+            if stem.lstrip("-").isdigit():
+                return stem
+        return text
+
+    def unit_channel_map(self, recording_id: str) -> dict[str, str]:
+        """Return `{unit_id: main_channel_id}` when waveform or quality metrics provide it."""
+        mapping: dict[str, str] = {}
+        wf = self.waveform_features(recording_id)
+        if wf is not None and not wf.empty and {"unit_id", "main_channel_id"}.issubset(wf.columns):
+            for uid, ch in zip(wf["unit_id"].astype(str), wf["main_channel_id"], strict=True):
+                norm = self._normalize_channel_id(ch)
+                if norm:
+                    mapping[uid] = norm
+            if mapping:
+                return mapping
+        qm_path = self._artifact_path(recording_id, "quality_metrics")
+        if qm_path is not None and qm_path.is_file():
+            qm = read_table(qm_path)
+            for ch_col in ("main_channel_id", "extremum_channel_id", "channel_id"):
+                if {"unit_id", ch_col}.issubset(qm.columns):
+                    for uid, ch in zip(qm["unit_id"].astype(str), qm[ch_col], strict=True):
+                        norm = self._normalize_channel_id(ch)
+                        if norm:
+                            mapping[uid] = norm
+                    if mapping:
+                        return mapping
+        return mapping
+
+    def _filter_trains_clean_only(
+        self,
+        recording_id: str,
+        trains: dict[str, np.ndarray],
+    ) -> dict[str, np.ndarray]:
+        from ..downstream.exposure import ExposureClock
+        from ..intervals import mask_times_to_intervals
+
+        cqc = self.channel_qc(recording_id)
+        good_ch = (
+            cqc.loc[cqc["is_good"].astype(bool), "channel_id"].astype(str).tolist()
+            if cqc is not None and not cqc.empty and {"channel_id", "is_good"}.issubset(cqc.columns)
+            else None
+        )
+        clock = ExposureClock(
+            recording_id,
+            self.recording_duration_s(recording_id),
+            bad_intervals=self.bad_intervals(recording_id),
+            pulses=self.pulses(recording_id),
+            retained_channel_ids=good_ch,
+        )
+        ch_map = self.unit_channel_map(recording_id)
+        shared_spans: list[tuple[float, float]] | None = None
+        ch_spans_cache: dict[str, list[tuple[float, float]]] = {}
+        filtered: dict[str, np.ndarray] = {}
+        for uid, arr in trains.items():
+            if len(arr) == 0:
+                filtered[uid] = arr
+                continue
+            ch_id = ch_map.get(str(uid))
+            if ch_id:
+                if ch_id not in ch_spans_cache:
+                    ch_spans_cache[ch_id] = clock.clean_spans_for_channel(
+                        0.0, clock.total_duration_s, ch_id
+                    )
+                spans = ch_spans_cache[ch_id]
+            else:
+                if shared_spans is None:
+                    shared_spans = clock.clean_spans(0.0, clock.total_duration_s)
+                spans = shared_spans
+            filtered[uid] = arr[mask_times_to_intervals(arr, spans)]
+        return filtered
+
     def unit_spike_trains(
         self,
         recording_id: str,
         *,
         quality_tiers: tuple[str, ...] = ("SUA_strict", "SUA_lenient"),
+        clean_only: bool = False,
     ) -> dict[str, np.ndarray]:
-        """Return clean/raw spike timestamps (seconds) for every curated unit, including 0-spike units."""
+        """Return spike timestamps (seconds) for every curated unit, including 0-spike units.
+
+        When ``clean_only=True``, spikes falling inside bad/stimulus-blanked intervals are
+        filtered out immediately so ad-hoc scripts cannot accidentally count artifact spikes.
+        """
         units = self.curated_units(recording_id, quality_tiers=quality_tiers)
         roster = units["unit_id"].astype(str).tolist()
         trains: dict[str, np.ndarray] = {uid: np.empty(0, dtype=float) for uid in roster}
@@ -185,8 +272,12 @@ class CanonicalMEABundle:
             sp = read_table(spikes_path)
             sp["unit_id"] = sp["unit_id"].astype(str)
             sp = sp.loc[sp["unit_id"].isin(set(roster))]
+            if clean_only and "time_is_good" in sp.columns:
+                sp = sp.loc[sp["time_is_good"].fillna(False).astype(bool)]
             for uid, grp in sp.groupby("unit_id", sort=False):
                 trains[str(uid)] = np.sort(grp["time_s"].to_numpy(float))
+            if clean_only and "time_is_good" not in sp.columns:
+                trains = self._filter_trains_clean_only(recording_id, trains)
             return trains
 
         sorting_path = self._artifact_path(recording_id, "sorting")
@@ -200,6 +291,8 @@ class CanonicalMEABundle:
                 if uid in avail:
                     frames = np.asarray(sorting.get_unit_spike_train(unit_id=avail[uid], segment_index=0), dtype=float)
                     trains[uid] = np.sort(frames / fs)
+            if clean_only:
+                trains = self._filter_trains_clean_only(recording_id, trains)
             return trains
 
         raise FileNotFoundError(
@@ -346,6 +439,10 @@ def unit_features_stale_reasons(
             required_bindings.append(("events", Path(layout.events)))
         if bad_path.is_file():
             required_bindings.append(("bad_intervals", bad_path))
+        for pulse_cand in (layout.pulses / "stim_pulses.parquet", layout.artifacts / "stim_pulses.parquet"):
+            if pulse_cand.is_file():
+                required_bindings.append(("stim_pulses", pulse_cand))
+                break
         if sorting_dir.is_dir():
             required_bindings.append(("sorting", sorting_dir))
         manifest_inputs_ok = True
@@ -480,11 +577,45 @@ def freeze_canonical_bundle(
     validation_ev_path = canon_ev if ev_src == canon_ev.resolve() else ev_src
 
     rec_ids = recordings_df["recording_id"].astype(str).tolist()
-    resolved_sorter = sorter or detect_sorter(root, rec_ids[0])
+    if sorter is None:
+        detected_sorters = {rec_id: detect_sorter(root, rec_id) for rec_id in rec_ids}
+        distinct_sorters = sorted(set(detected_sorters.values()))
+        if len(distinct_sorters) > 1:
+            raise ValueError(
+                "Inconsistent spike sorters detected across cohort recordings "
+                f"({detected_sorters}); all recordings in a Canonical MEA Bundle must "
+                "share one sorter or pass explicit --sorter."
+            )
+        resolved_sorter = distinct_sorters[0]
+    else:
+        resolved_sorter = sorter
 
     rec_entries: dict[str, dict[str, Any]] = {}
     for rec_id in rec_ids:
         layout = ProjectLayout(root, rec_id, resolved_sorter, validation_ev_path)
+        for stage_name, stage_dir in (
+            ("qc", layout.qc),
+            ("artifacts", layout.artifacts),
+            ("sua", layout.sua),
+            ("lfp", layout.lfp),
+            ("drift_audit", layout.drift_audit),
+        ):
+            m_path = run_manifest_path(stage_dir)
+            if m_path.is_file():
+                stale_in = stale_manifest_inputs(m_path)
+                stale_cfg = (
+                    stale_manifest_config(m_path, pipeline_config)
+                    if pipeline_config is not None
+                    else []
+                )
+                if stale_in or stale_cfg:
+                    details = [f"{p['path']}: {p['reason']}" for p in stale_in] + [
+                        p["reason"] for p in stale_cfg
+                    ]
+                    raise ValueError(
+                        f"Cannot freeze bundle for recording {rec_id!r}: upstream stage "
+                        f"{stage_name!r} has stale manifest provenance ({'; '.join(details[:5])})."
+                    )
         artifacts_map: dict[str, dict[str, Any]] = {}
 
         eff_qc_path = layout.artifacts / EFFECTIVE_CHANNEL_QC_NAME

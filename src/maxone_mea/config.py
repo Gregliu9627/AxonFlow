@@ -100,6 +100,6 @@ def load_config(
         config = _deep_merge(load_config(parent_path, _seen=_seen | {resolved}), config)
     if override_path is not None:
         ov_resolved = _resolve_config_file(override_path)
-        override = _load_yaml_mapping(ov_resolved)
+        override = load_config(ov_resolved, _seen=frozenset())
         config = _deep_merge(config, override)
     return config

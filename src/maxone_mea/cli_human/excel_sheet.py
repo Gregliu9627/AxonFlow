@@ -41,6 +41,8 @@ from ..provenance import full_sha256
 from ..stim_blanking import resolve_stimulus_pulses
 
 _MAX_XLSX_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB uncompressed zip member safety cap
+_MAX_XLSX_TOTAL_BYTES = 4 * _MAX_XLSX_MEMBER_BYTES  # 256 MiB total decompressed archive cap
+_DONOR_STEM_RE = re.compile(r"^(.+?)[_-](?:slice|s|well|rec|chip)\d+(?:[_-].*)?$", re.IGNORECASE)
 _TEXT_PROTECTED_COLS = {
     "recording_id",
     "subject_id",
@@ -294,7 +296,7 @@ def _assert_safe_xml_bytes(member_name: str, data: bytes) -> None:
     except ValueError:
         raise
     except expat.ExpatError:
-        for enc in ("utf-8", "utf-16", "utf-16-le", "utf-16-be"):
+        for enc in ("utf-8", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"):
             try:
                 txt = data.decode(enc, errors="ignore").lower()
                 if "<!doctype" in txt or "<!entity" in txt:
@@ -307,30 +309,102 @@ def _assert_safe_xml_bytes(member_name: str, data: bytes) -> None:
                 continue
 
 
-def _preflight_audit_xlsx_zip(path: Path) -> None:
-    """Enforce uncompressed size limits and reject XML DOCTYPE/ENTITY before openpyxl or stdlib parsing."""
-    total_uncompressed = 0
-    max_total_bytes = 4 * _MAX_XLSX_MEMBER_BYTES
-    with zipfile.ZipFile(path, "r") as zf:
-        for info in zf.infolist():
-            if info.file_size > _MAX_XLSX_MEMBER_BYTES:
+def _read_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_member_bytes: int = _MAX_XLSX_MEMBER_BYTES,
+    total_bytes_box: list[int] | None = None,
+    max_total_bytes: int = _MAX_XLSX_TOTAL_BYTES,
+) -> bytes:
+    """Stream-read a zip entry while enforcing ACTUAL decompressed byte caps against forged zip headers."""
+    if info.file_size > max_member_bytes:
+        raise ValueError(
+            f"Refusing to unpack oversized .xlsx XML member {info.filename!r} "
+            f"({info.file_size:,} bytes > limit {max_member_bytes:,} bytes)"
+        )
+    chunks: list[bytes] = []
+    member_read = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            n_chunk = len(chunk)
+            member_read += n_chunk
+            if member_read > max_member_bytes:
                 raise ValueError(
                     f"Refusing to unpack oversized .xlsx XML member {info.filename!r} "
-                    f"({info.file_size:,} bytes > limit {_MAX_XLSX_MEMBER_BYTES:,} bytes)"
+                    f"(actual decompressed size > limit {max_member_bytes:,} bytes)"
                 )
-            total_uncompressed += int(info.file_size)
-            if total_uncompressed > max_total_bytes:
-                raise ValueError(
-                    f"Refusing to unpack oversized .xlsx archive ({total_uncompressed:,} bytes > limit {max_total_bytes:,} bytes)"
-                )
-            low_name = info.filename.lower()
-            data = zf.read(info.filename)
-            head = data.lstrip()[:8]
-            is_xml_member = low_name.endswith((".xml", ".rels")) or head.startswith(
-                (b"<", b"\xef\xbb\xbf<", b"\xff\xfe<\x00", b"\xfe\xff\x00<")
+            if total_bytes_box is not None:
+                total_bytes_box[0] += n_chunk
+                if total_bytes_box[0] > max_total_bytes:
+                    raise ValueError(
+                        f"Refusing to unpack oversized .xlsx archive "
+                        f"(actual decompressed size > limit {max_total_bytes:,} bytes)"
+                    )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _assert_no_uncached_formulas_xml(member_name: str, data: bytes) -> None:
+    """Reject worksheet XML cells containing an Excel formula `<f>` without a cached `<v>` value."""
+    ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    try:
+        ws_root = ET.fromstring(data)
+    except ET.ParseError:
+        return
+    for c_el in ws_root.findall(".//main:sheetData/main:row/main:c", ns):
+        f_el = c_el.find("main:f", ns)
+        if f_el is not None:
+            c_type = c_el.attrib.get("t", "")
+            v_el = c_el.find("main:v", ns)
+            has_cached = (
+                (v_el is not None and v_el.text is not None and v_el.text != "")
+                or (c_type == "str" and v_el is not None)
+                or (c_type == "inlineStr" and any((t.text or "") != "" for t in c_el.findall(".//main:t", ns)))
             )
-            if is_xml_member:
-                _assert_safe_xml_bytes(info.filename, data)
+            if not has_cached:
+                ref = c_el.attrib.get("r", "")
+                raise ValueError(
+                    f"Worksheet {member_name!r} cell {ref!r} contains an uncached Excel formula without a stored "
+                    "result; open and save in Excel/LibreOffice to cache values or enter literal numbers/strings."
+                )
+
+
+def _preflight_audit_xlsx_zip(path: Path) -> None:
+    """Enforce true decompressed byte limits, reject XML DOCTYPE/ENTITY, and catch uncached formulas."""
+    total_box = [0]
+    xml_heads = (
+        b"<",
+        b"\xef\xbb\xbf<",
+        b"\xff\xfe<\x00",
+        b"\xfe\xff\x00<",
+        b"\xff\xfe\x00\x00",
+        b"\x00\x00\xfe\xff",
+        b"<\x00\x00\x00",
+        b"\x00\x00\x00<",
+    )
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                low_name = info.filename.lower()
+                data = _read_zip_entry_bounded(
+                    zf,
+                    info,
+                    max_member_bytes=_MAX_XLSX_MEMBER_BYTES,
+                    total_bytes_box=total_box,
+                    max_total_bytes=_MAX_XLSX_TOTAL_BYTES,
+                )
+                head = data.lstrip()[:8]
+                is_xml_member = low_name.endswith((".xml", ".rels")) or head.startswith(xml_heads)
+                if is_xml_member:
+                    _assert_safe_xml_bytes(info.filename, data)
+                    if low_name.startswith("xl/worksheets/") and low_name.endswith(".xml"):
+                        _assert_no_uncached_formulas_xml(info.filename, data)
+    except zipfile.BadZipFile as exc:
+        raise ValueError(f"Corrupt or tampered .xlsx zip archive {path.name!r}: {exc}") from exc
 
 
 def read_excel_workbook(path: Path | str) -> dict[str, pd.DataFrame]:
@@ -382,14 +456,17 @@ def read_excel_workbook(path: Path | str) -> dict[str, pd.DataFrame]:
     ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
     rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
     result: dict[str, pd.DataFrame] = {}
+    total_fallback_box = [0]
+
     def _read_zip_member(zf: zipfile.ZipFile, member: str) -> bytes:
         info = zf.getinfo(member)
-        if info.file_size > _MAX_XLSX_MEMBER_BYTES:
-            raise ValueError(
-                f"Refusing to unpack oversized .xlsx XML member {member!r} "
-                f"({info.file_size:,} bytes > limit {_MAX_XLSX_MEMBER_BYTES:,} bytes)"
-            )
-        data = zf.read(member)
+        data = _read_zip_entry_bounded(
+            zf,
+            info,
+            max_member_bytes=_MAX_XLSX_MEMBER_BYTES,
+            total_bytes_box=total_fallback_box,
+            max_total_bytes=_MAX_XLSX_TOTAL_BYTES,
+        )
         _assert_safe_xml_bytes(member, data)
         return data
 
@@ -458,6 +535,13 @@ def read_excel_workbook(path: Path | str) -> dict[str, pd.DataFrame]:
                             val = ""
                     else:
                         v_el = c_el.find("main:v", ns)
+                        if c_el.find("main:f", ns) is not None and (
+                            v_el is None or v_el.text is None or v_el.text == ""
+                        ):
+                            raise ValueError(
+                                f"Sheet {s_name!r} cell {c_el.attrib.get('r', '')!r} contains an uncached Excel formula "
+                                "without a stored result; save calculated values or enter literal numbers/strings."
+                            )
                         val = v_el.text if v_el is not None and v_el.text is not None else ""
                         s_attr = c_el.attrib.get("s")
                         if val != "" and s_attr is not None and s_attr.isdigit() and int(s_attr) in time_style_indices:
@@ -655,6 +739,21 @@ def init_experiment_project(
             f"(skipped {len(skipped_h5)} unreadable file(s): {skipped_h5[:5]})"
         )
 
+    # Auto-infer shared donor/animal subject_id when >=2 filenames share `<donor>_(slice|s|well|rec|chip)<N>`
+    prefix_counts: dict[str, int] = {}
+    inferred_prefixes: list[str | None] = []
+    for r in rec_rows:
+        m = _DONOR_STEM_RE.match(str(r["recording_id"]))
+        pref = m.group(1).strip("._-") if m else None
+        inferred_prefixes.append(pref if pref else None)
+        if pref:
+            prefix_counts[pref] = prefix_counts.get(pref, 0) + 1
+    shared_prefixes = {p for p, cnt in prefix_counts.items() if cnt >= 2}
+    if shared_prefixes:
+        for r, pref in zip(rec_rows, inferred_prefixes):
+            if pref in shared_prefixes:
+                r["subject_id"] = pref
+
     pulses_df = pd.DataFrame(
         columns=[
             "recording_id",
@@ -665,6 +764,7 @@ def init_experiment_project(
             "stop_time",
             "frequency_hz",
             "n_pulses",
+            "pulse_duration_ms",
             "blank_before_ms",
             "blank_after_ms",
         ]
@@ -699,12 +799,24 @@ def init_experiment_project(
     return project_meta
 
 
+_PLACEHOLDER_SUBJECT_RE = re.compile(r"^ANIMAL_\d{3,}$")
+
+
+def _detect_sequential_placeholder_subjects(recordings_df: pd.DataFrame) -> bool:
+    """Detect untouched default `ANIMAL_001..ANIMAL_N` placeholders in multi-recording cohorts."""
+    if recordings_df is None or len(recordings_df) < 2 or "subject_id" not in recordings_df.columns:
+        return False
+    sids = recordings_df["subject_id"].astype(str).str.strip().tolist()
+    return any(_PLACEHOLDER_SUBJECT_RE.match(s) for s in sids)
+
+
 def compile_experiment_sheet(
     sheet_path: str | Path,
     output_metadata_dir: str | Path,
     *,
     duration_tolerance_s: float = 2.0,
     allow_partial_coverage: bool = False,
+    strict_subject_ids: bool = False,
     auto_read_h5_pulses: bool = True,
     default_blank_before_ms: float = 0.2,
     default_blank_after_ms: float = 1.5,
@@ -793,6 +905,20 @@ def compile_experiment_sheet(
         rec_records.append(rec_entry)
 
     recordings_df = pd.DataFrame(rec_records)
+    placeholder_subjects = _detect_sequential_placeholder_subjects(recordings_df)
+    if placeholder_subjects:
+        if strict_subject_ids:
+            raise ValueError(
+                "Refusing to compile untouched default placeholder subject_id values (ANIMAL_001..N) "
+                "under strict_subject_ids=True (--strict-subject-ids); fill true animal/donor IDs in "
+                "Recordings.subject_id to prevent slice-level pseudoreplication."
+            )
+        warnings.warn(
+            "Recordings sheet still uses sequential default placeholder subject_id values (ANIMAL_001..N). "
+            "Verify true animal/donor IDs in experiment_sheet.xlsx if multiple slices share a donor.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     # Normalize Phases table with flexible time + 'END' auto-alignment
     event_records: list[dict[str, Any]] = []
@@ -884,17 +1010,19 @@ def compile_experiment_sheet(
                 st_txt = _clean_str(pr.get("start_time"))
                 b_pre_txt = _clean_str(pr.get("blank_before_ms"))
                 b_post_txt = _clean_str(pr.get("blank_after_ms"))
+                p_dur_txt = _clean_str(pr.get("pulse_duration_ms"))
                 if pt_txt:
-                    explicit_rows.append(
-                        {
-                            "recording_id": rec_id,
-                            "train_id": _clean_str(pr.get("train_id"), default="sheet_ttl"),
-                            "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
-                            "pulse_time_s": parse_flexible_time_spec(pt_txt, duration_s=h5_dur, allow_end=False),
-                            "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
-                            "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
-                        }
-                    )
+                    exp_row: dict[str, Any] = {
+                        "recording_id": rec_id,
+                        "train_id": _clean_str(pr.get("train_id"), default="sheet_ttl"),
+                        "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
+                        "pulse_time_s": parse_flexible_time_spec(pt_txt, duration_s=h5_dur, allow_end=False),
+                        "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
+                        "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
+                    }
+                    if p_dur_txt:
+                        exp_row["pulse_duration_ms"] = float(p_dur_txt)
+                    explicit_rows.append(exp_row)
                 elif st_txt:
                     s_val = parse_flexible_time_spec(st_txt, duration_s=h5_dur, allow_end=False)
                     stop_txt = _clean_str(pr.get("stop_time"))
@@ -905,19 +1033,20 @@ def compile_experiment_sheet(
                     )
                     freq_txt = _clean_str(pr.get("frequency_hz"))
                     npul_txt = _clean_str(pr.get("n_pulses"))
-                    train_rows.append(
-                        {
-                            "recording_id": rec_id,
-                            "train_id": _clean_str(pr.get("train_id"), default="train_01"),
-                            "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
-                            "start_s": s_val,
-                            "stop_s": e_val,
-                            "frequency_hz": float(freq_txt) if freq_txt else np.nan,
-                            "n_pulses": int(float(npul_txt)) if npul_txt else None,
-                            "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
-                            "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
-                        }
-                    )
+                    tr_row: dict[str, Any] = {
+                        "recording_id": rec_id,
+                        "train_id": _clean_str(pr.get("train_id"), default="train_01"),
+                        "stim_type": _clean_str(pr.get("stim_type"), default="electrical"),
+                        "start_s": s_val,
+                        "stop_s": e_val,
+                        "frequency_hz": float(freq_txt) if freq_txt else np.nan,
+                        "n_pulses": int(float(npul_txt)) if npul_txt else None,
+                        "blank_before_ms": float(b_pre_txt) if b_pre_txt else float(default_blank_before_ms),
+                        "blank_after_ms": float(b_post_txt) if b_post_txt else float(default_blank_after_ms),
+                    }
+                    if p_dur_txt:
+                        tr_row["pulse_duration_ms"] = float(p_dur_txt)
+                    train_rows.append(tr_row)
 
         resolved_p = resolve_stimulus_pulses(
             recording_id=rec_id,
@@ -975,6 +1104,8 @@ def compile_experiment_sheet(
         "n_recordings": len(recordings_df),
         "n_events": len(events_df),
         "n_pulses": n_total_pulses,
+        "allow_partial_coverage": bool(allow_partial_coverage),
+        "placeholder_subject_ids_detected": bool(placeholder_subjects),
     }
     _atomic_write_text(out_dir / "protocol_table_manifest.json", json.dumps(manifest, indent=2) + "\n")
     return manifest

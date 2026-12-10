@@ -9,7 +9,12 @@ import pandas as pd
 
 from .features import assign_quality_tiers
 from .intervals import bad_for_recording, mask_times_to_intervals, subtract_bad_intervals, total_interval_duration
-from .preprocessing import apply_ap_signal_processing, build_ap_recording
+from .preprocessing import (
+    apply_ap_signal_processing,
+    build_ap_recording,
+    resolve_channel_blanking_periods,
+    wrap_tapered_blanking_recording,
+)
 from .sorting import load_prepared_binary, load_saved_sorting
 
 
@@ -95,6 +100,29 @@ def analyze_sorting(
             "centered_masked_then_sorter_native",
         }:
             recording = apply_ap_signal_processing(recording, preprocessing_config)
+            if (
+                bool(preprocessing_config.get("silence_artifacts", True))
+                and bad_intervals is not None
+                and not bad_intervals.empty
+            ):
+                shared_p, local_p = resolve_channel_blanking_periods(
+                    bad_intervals,
+                    resolved_rec_id,
+                    [str(ch) for ch in recording.channel_ids],
+                    float(recording.sampling_frequency),
+                    int(recording.get_num_frames()),
+                    local_mask_scope=str(
+                        preprocessing_config.get("local_mask_scope", "per_channel")
+                    ),
+                )
+                if len(shared_p) or local_p:
+                    recording = wrap_tapered_blanking_recording(
+                        recording,
+                        shared_periods=shared_p,
+                        local_periods_by_col=local_p,
+                        taper_ms=0.0,
+                        bridge_mode="zero",
+                    )
     else:
         # The prepared-binary path already carries the artifact mask (silenced
         # at prepare time).  The H5 fallback must apply the same bad-interval
@@ -750,11 +778,21 @@ def append_valid_time_quality_metrics(
         masked_counts.append(n_masked)
         if n_masked and "isi_violations_ratio" in result:
             # A sorter can emit spikes inside a blanked interval near its edge.
-            # Recount ISIs independently in each observable interval using SI defaults.
-            segments = [times[(times >= left) & (times < right)] for left, right in valid_intervals]
+            # Recount ALL spike pairs (i < j) within isi_threshold_s independently
+            # in each observable interval, matching Hill et al. (2011) fpRate.
+            isi_threshold_s = float(config.get("isi_violations_threshold_ms", 1.5)) / 1000.0
+            segments = [np.sort(times[(times >= left) & (times < right)]) for left, right in valid_intervals]
             count = int(clean.sum())
-            violations = sum(np.count_nonzero(np.diff(segment) < .0015) for segment in segments)
-            ratio = violations * valid_duration_s / (2 * count**2 * .0015) if count else np.nan
+            violations = 0
+            for segment in segments:
+                if segment.size >= 2:
+                    right_idx = np.searchsorted(segment, segment + isi_threshold_s, side="left")
+                    violations += int(np.sum(right_idx - np.arange(segment.size) - 1))
+            ratio = (
+                violations * valid_duration_s / (2.0 * count**2 * isi_threshold_s)
+                if count and isi_threshold_s > 0
+                else np.nan
+            )
             result.at[index, "isi_violations_ratio_valid_time"] = ratio
     result["n_spikes_in_bad_intervals"] = masked_counts
     if valid_duration_s > 0:
@@ -1101,6 +1139,7 @@ def identify_duplicate_unit_candidates(
         "n_coincident_spikes",
         "n_coincident_spikes_in_overlap",
         "duplicate_candidate",
+        "split_drift_candidate",
         "recommended_keep_unit_id",
         "recommended_exclude_unit_id",
         "final_excluded_unit_id",
@@ -1112,6 +1151,7 @@ def identify_duplicate_unit_candidates(
             "duplicate_candidate_exclude": pd.Series([False] * len(unit_ids), dtype=bool),
             "duplicate_candidate_partner_count": pd.Series([0] * len(unit_ids), dtype="int64"),
             "duplicate_unevaluated_partner_count": pd.Series([0] * len(unit_ids), dtype="int64"),
+            "split_drift_partner_count": pd.Series([0] * len(unit_ids), dtype="int64"),
             "duplicate_resolution_order": pd.Series(
                 [pd.NA] * len(unit_ids), dtype="Int64"
             ),
@@ -1132,6 +1172,10 @@ def identify_duplicate_unit_candidates(
         )
     similarity_threshold = float(config.get("template_similarity_min", 0.95))
     coincidence_threshold = float(config.get("coincidence_fraction_min", 0.50))
+    high_coinc_sim_min = float(config.get("high_coincidence_similarity_min", 0.80))
+    high_coinc_frac_min = float(config.get("high_coincidence_fraction_min", 0.80))
+    split_drift_distance_um = float(config.get("split_drift_distance_um", 35.0))
+    split_drift_sim_min = float(config.get("split_drift_similarity_min", 0.90))
     # Reference-pipeline-style exposure gates.  Defaults are deliberately
     # conservative: one minute of shared observation and 50 spikes each is the
     # least on which a coincidence fraction means anything.
@@ -1182,20 +1226,24 @@ def identify_duplicate_unit_candidates(
             "SUA_lenient": 1.0,
             "multi_unit_or_noise": 0.0,
         }.get(str(row.get("quality_tier", "")), 0.0)
+        snr_valid = _finite(row.get("snr_valid_noise", np.nan), np.nan)
+        snr_score = snr_valid if np.isfinite(snr_valid) else _finite(row.get("snr", -np.inf), -np.inf)
         return (
             tier_score,
-            _finite(row.get("snr", -np.inf), -np.inf),
+            snr_score,
             _finite(row.get("num_spikes", 0.0), 0.0),
         )
 
     rows: list[dict[str, Any]] = []
     partner_counts = {unit_id: 0 for unit_id in unit_ids}
     unevaluated_counts = {unit_id: 0 for unit_id in unit_ids}
+    split_drift_counts = {unit_id: 0 for unit_id in unit_ids}
     duplicate_pairs_set: list[tuple[str, str]] = []
 
-    # The evaluation universe: template-similar OR spatially adjacent.  Both
-    # masks are kept so each row can report which criterion pulled it in.
+    # The evaluation universe: template-similar (or moderate-similarity candidate
+    # for high-coincidence axonal splits) OR spatially adjacent.
     similar_mask = np.triu(similarity >= similarity_threshold, k=1)
+    high_coinc_sim_mask = np.triu(similarity >= high_coinc_sim_min, k=1)
     positions, geometry_source = _resolve_unit_positions_um(analyzer, unit_positions_um)
     adjacent_mask = np.zeros_like(similar_mask, dtype=bool)
     distances_um: np.ndarray | None = None
@@ -1204,7 +1252,7 @@ def identify_duplicate_unit_candidates(
         # NaN distances (unknown position) compare False, i.e. "not adjacent".
         with np.errstate(invalid="ignore"):
             adjacent_mask = np.triu(distances_um <= neighbor_radius_um, k=1)
-    candidate_indices = np.argwhere(similar_mask | adjacent_mask)
+    candidate_indices = np.argwhere(similar_mask | high_coinc_sim_mask | adjacent_mask)
 
     # Spike trains are now fetched for many more pairs than under the old
     # similarity-only prefilter, and a unit shows up in every one of its
@@ -1280,15 +1328,29 @@ def identify_duplicate_unit_candidates(
                 overlap_a, overlap_b, tolerance_frames
             )
             overlap_smaller_fraction = max(ov_frac_a, ov_frac_b)
-            # Template similarity stays a REQUIRED condition: spatial adjacency
-            # widened the evaluation universe, it did not soften the call.
+            # Primary duplicate gate: high template similarity (>=0.95) with >=50%
+            # spike coincidence. Secondary axonal/drifted split gate: strong spike
+            # coincidence (>=80%) paired with solid waveform similarity (>=0.80),
+            # even when soma/axon footprint distance exceeds neighbor_radius_um.
+            max_coinc = max(smaller_train_fraction, overlap_smaller_fraction)
+            sim_val = float(similarity[index_a, index_b])
             duplicate = bool(
-                is_similar
-                and max(smaller_train_fraction, overlap_smaller_fraction) >= coincidence_threshold
+                (is_similar and max_coinc >= coincidence_threshold)
+                or (sim_val >= high_coinc_sim_min and max_coinc >= high_coinc_frac_min)
             )
         else:
             unevaluated_counts[unit_a] += 1
             unevaluated_counts[unit_b] += 1
+        dist_val = float(distances_um[index_a, index_b]) if distances_um is not None else np.nan
+        split_drift_cand = bool(
+            shared_exposure_s < min_overlap_s
+            and float(similarity[index_a, index_b]) >= split_drift_sim_min
+            and np.isfinite(dist_val)
+            and dist_val <= split_drift_distance_um
+        )
+        if split_drift_cand:
+            split_drift_counts[unit_a] += 1
+            split_drift_counts[unit_b] += 1
         keep = exclude = pd.NA
         if duplicate:
             partner_counts[unit_a] += 1
@@ -1323,6 +1385,7 @@ def identify_duplicate_unit_candidates(
                 "n_coincident_spikes": n_matches,
                 "n_coincident_spikes_in_overlap": overlap_matches,
                 "duplicate_candidate": duplicate,
+                "split_drift_candidate": split_drift_cand,
                 "recommended_keep_unit_id": keep,
                 "recommended_exclude_unit_id": exclude,
                 "final_excluded_unit_id": pd.NA,
@@ -1393,6 +1456,9 @@ def identify_duplicate_unit_candidates(
             # statement from the zero-partner "screened and clean".
             "duplicate_unevaluated_partner_count": [
                 unevaluated_counts[unit_id] for unit_id in unit_ids
+            ],
+            "split_drift_partner_count": [
+                split_drift_counts[unit_id] for unit_id in unit_ids
             ],
             "duplicate_resolution_order": pd.array(
                 [exclusion_order.get(unit_id) for unit_id in unit_ids],

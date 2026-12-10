@@ -19,12 +19,14 @@ def apply_ap_signal_processing(recording, config: dict[str, Any]):
     if freq_max >= recording.sampling_frequency / 2:
         raise ValueError("AP upper cutoff must be below Nyquist")
     filter_mode = str(config.get("filter_direction", "forward-backward"))
+    filter_margin_ms = float(config.get("filter_margin_ms", 30.0))
     recording = spre.bandpass_filter(
         recording,
         freq_min=freq_min,
         freq_max=freq_max,
         dtype="float32",
         direction=filter_mode,
+        margin_ms=filter_margin_ms,
     )
     operator = config.get("common_reference")
     if operator:
@@ -189,6 +191,83 @@ def _apply_1d_tapered_periods(
     return touched
 
 
+def _build_local_bridge_baseline(
+    work: np.ndarray,
+    chunk_start: int,
+    periods: np.ndarray,
+    taper_frames: int,
+    *,
+    anchor_fetcher=None,
+    total_samples: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-channel smooth linear anchor bridges across masked periods.
+
+    Returns ``(baseline, weight)`` where ``weight`` is 0 inside ``[s, e)``,
+    half-cosine tapered over ``taper_frames`` outside each boundary, and 1
+    elsewhere. Blending ``work = weight * work + (1 - weight) * baseline``
+    eliminates DC / slow-LFP step impulses on native unfiltered traces.
+    """
+    n_samples = work.shape[0]
+    chunk_end = chunk_start + n_samples
+    n_total = chunk_end if total_samples is None else int(total_samples)
+    weights = np.ones(n_samples, dtype=np.float64)
+    touched = _apply_1d_tapered_periods(
+        weights, chunk_start, chunk_end, periods, taper_frames
+    )
+    if not touched:
+        return np.zeros_like(work, dtype=np.float32), weights
+    baseline = np.zeros_like(work, dtype=np.float32)
+    anc = max(1, min(int(taper_frames), 32))
+    first = int(np.searchsorted(periods[:, 1] + taper_frames, chunk_start, side="right"))
+    last = int(np.searchsorted(periods[:, 0] - taper_frames, chunk_end, side="left"))
+
+    def _fetch_anchor_median(a_start: int, a_end: int):
+        a_l = max(0, int(a_start))
+        a_r = min(n_total, int(a_end))
+        if a_r <= a_l:
+            return None
+        if a_l >= chunk_start and a_r <= chunk_end:
+            seg = work[a_l - chunk_start : a_r - chunk_start]
+            return np.median(seg, axis=0)
+        if anchor_fetcher is not None:
+            seg = np.asarray(anchor_fetcher(a_l, a_r), dtype=np.float32)
+            if seg.shape[0] > 0:
+                return np.median(seg, axis=0)
+        # In-chunk fallback when no external parent segment fetcher is supplied
+        in_l = max(chunk_start, a_l)
+        in_r = min(chunk_end, a_r)
+        if in_r > in_l:
+            return np.median(work[in_l - chunk_start : in_r - chunk_start], axis=0)
+        return None
+
+    for idx in range(first, last):
+        s, e = int(periods[idx, 0]), int(periods[idx, 1])
+        win_l = max(chunk_start, s - taper_frames)
+        win_r = min(chunk_end, e + taper_frames)
+        if win_r <= win_l:
+            continue
+        # Left clean anchor immediately before the left taper ramp (chunk-invariant!)
+        v_left = _fetch_anchor_median(s - taper_frames - anc, s - taper_frames)
+        # Right clean anchor immediately after the right taper ramp (chunk-invariant!)
+        v_right = _fetch_anchor_median(e + taper_frames, e + taper_frames + anc)
+        if v_left is None and v_right is None:
+            v_left = np.zeros(work.shape[1:], dtype=np.float32)
+            v_right = v_left
+        elif v_left is None:
+            v_left = v_right
+        elif v_right is None:
+            v_right = v_left
+        frames = np.arange(win_l, win_r, dtype=np.float64)
+        span = max(float(e - s), 1.0)
+        alpha = np.clip((frames - float(s)) / span, 0.0, 1.0).astype(np.float32)
+        if work.ndim == 2:
+            bridge = (1.0 - alpha[:, None]) * v_left[None, :] + alpha[:, None] * v_right[None, :]
+        else:
+            bridge = (1.0 - alpha) * float(v_left) + alpha * float(v_right)
+        baseline[win_l - chunk_start : win_r - chunk_start] = bridge.astype(np.float32)
+    return baseline, weights
+
+
 def apply_cosine_tapered_blanking(
     traces: np.ndarray,
     chunk_start_frame: int,
@@ -196,43 +275,83 @@ def apply_cosine_tapered_blanking(
     local_periods_by_col: dict[int, np.ndarray] | None = None,
     *,
     taper_frames: int = 0,
+    bridge_mode: str = "zero",
+    anchor_fetcher=None,
+    total_samples: int | None = None,
 ) -> np.ndarray:
-    """Zero masked intervals with smooth outer cosine ramps and channel-local isolation.
+    """Zero or locally bridge masked intervals with smooth outer cosine ramps.
 
-    The interior ``[start, stop)`` of every masked period is guaranteed to be
-    identically ``0``, while ``taper_frames`` outside each boundary smoothly
-    attenuate step discontinuities before band-pass / high-pass filtering.
+    In ``bridge_mode='zero'`` (default), the interior ``[start, stop)`` of
+    every masked period is identically ``0``, while ``taper_frames`` outside
+    each boundary smoothly attenuate step discontinuities before band-pass
+    filtering. In ``bridge_mode='local_bridge'`` (used when ``taper_frames > 0``
+    on raw/unfiltered traces for native sorters like Kilosort4), masked periods
+    linearly bridge local clean left/right anchor medians so slow DC/LFP
+    offsets do not create high-pass step impulses.
     """
     n_samples, n_channels = traces.shape
     if n_samples == 0:
         return traces
+    if bridge_mode not in {"zero", "local_bridge"}:
+        raise ValueError(f"Unsupported bridge_mode: {bridge_mode!r}")
     chunk_end = chunk_start_frame + n_samples
     orig_dtype = traces.dtype
     is_int = np.issubdtype(orig_dtype, np.integer)
+    eff_taper = int(max(0, taper_frames))
+    use_bridge = bridge_mode == "local_bridge" and eff_taper > 0
 
     shared_w = np.ones(n_samples, dtype=np.float64)
     shared_touched = _apply_1d_tapered_periods(
-        shared_w, chunk_start_frame, chunk_end, shared_periods, int(max(0, taper_frames))
+        shared_w, chunk_start_frame, chunk_end, shared_periods, eff_taper
     )
 
-    local_touched_cols: list[tuple[int, np.ndarray]] = []
+    local_touched_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
     if local_periods_by_col:
         for col, periods in local_periods_by_col.items():
             if 0 <= col < n_channels and len(periods):
                 col_w = np.ones(n_samples, dtype=np.float64)
                 if _apply_1d_tapered_periods(
-                    col_w, chunk_start_frame, chunk_end, periods, int(max(0, taper_frames))
+                    col_w, chunk_start_frame, chunk_end, periods, eff_taper
                 ):
-                    local_touched_cols.append((col, col_w))
+                    local_touched_cols.append((col, col_w, periods))
 
     if not shared_touched and not local_touched_cols:
         return traces
 
     work = traces.astype(np.float32, copy=True)
     if shared_touched:
-        work *= shared_w[:, None].astype(np.float32)
-    for col, col_w in local_touched_cols:
-        work[:, col] *= col_w.astype(np.float32)
+        if use_bridge:
+            shared_base, shared_w_b = _build_local_bridge_baseline(
+                work,
+                chunk_start_frame,
+                shared_periods,
+                eff_taper,
+                anchor_fetcher=anchor_fetcher,
+                total_samples=total_samples,
+            )
+            w32 = shared_w_b[:, None].astype(np.float32)
+            work = w32 * work + (1.0 - w32) * shared_base
+        else:
+            work *= shared_w[:, None].astype(np.float32)
+    for col, col_w, periods in local_touched_cols:
+        if use_bridge:
+            col_fetcher = (
+                (lambda a, b, _c=col: anchor_fetcher(a, b)[:, _c])
+                if anchor_fetcher is not None
+                else None
+            )
+            col_base, col_w_b = _build_local_bridge_baseline(
+                work[:, col],
+                chunk_start_frame,
+                periods,
+                eff_taper,
+                anchor_fetcher=col_fetcher,
+                total_samples=total_samples,
+            )
+            w32 = col_w_b.astype(np.float32)
+            work[:, col] = w32 * work[:, col] + (1.0 - w32) * col_base
+        else:
+            work[:, col] *= col_w.astype(np.float32)
 
     if is_int:
         info = np.iinfo(orig_dtype)
@@ -262,17 +381,34 @@ class TaperedBlankingSegment(BasePreprocessorSegment):
         local_periods_by_col: dict[int, np.ndarray],
         taper_frames: int,
         num_channels: int,
+        bridge_mode: str = "zero",
     ) -> None:
         super().__init__(parent_recording_segment)
         self._shared_periods = shared_periods
         self._local_periods_by_col = local_periods_by_col
         self._taper_frames = int(taper_frames)
         self._num_channels = int(num_channels)
+        self._bridge_mode = str(bridge_mode)
+
+    def _has_overlap(self, start: int, end: int, mapped_local: dict[int, np.ndarray]) -> bool:
+        tf = self._taper_frames
+        if len(self._shared_periods):
+            first = int(np.searchsorted(self._shared_periods[:, 1] + tf, start, side="right"))
+            last = int(np.searchsorted(self._shared_periods[:, 0] - tf, end, side="left"))
+            if first < last:
+                return True
+        for periods in mapped_local.values():
+            if len(periods):
+                first = int(np.searchsorted(periods[:, 1] + tf, start, side="right"))
+                last = int(np.searchsorted(periods[:, 0] - tf, end, side="left"))
+                if first < last:
+                    return True
+        return False
 
     def get_traces(self, start_frame, end_frame, channel_indices):
+        n_total = int(self.get_num_samples())
         start = 0 if start_frame is None else int(start_frame)
-        end = self.get_num_samples() if end_frame is None else int(end_frame)
-        raw = self.parent_recording_segment.get_traces(start, end, channel_indices)
+        end = n_total if end_frame is None else int(end_frame)
         if channel_indices is None or (
             isinstance(channel_indices, slice) and channel_indices == slice(None)
         ):
@@ -284,12 +420,25 @@ class TaperedBlankingSegment(BasePreprocessorSegment):
                 for new_pos, orig_col in enumerate(idx_arr)
                 if int(orig_col) in self._local_periods_by_col
             }
+        raw = self.parent_recording_segment.get_traces(start, end, channel_indices)
+        fetcher = None
+        if (
+            self._bridge_mode == "local_bridge"
+            and self._taper_frames > 0
+            and self._has_overlap(start, end, mapped_local)
+        ):
+            def fetcher(a: int, b: int) -> np.ndarray:
+                return self.parent_recording_segment.get_traces(a, b, channel_indices)
+
         return apply_cosine_tapered_blanking(
             raw,
             chunk_start_frame=start,
             shared_periods=self._shared_periods,
             local_periods_by_col=mapped_local,
             taper_frames=self._taper_frames,
+            bridge_mode=self._bridge_mode,
+            anchor_fetcher=fetcher,
+            total_samples=n_total,
         )
 
 
@@ -304,11 +453,14 @@ class TaperedBlankingRecording(BasePreprocessor):
         shared_periods: list[list[int]] | np.ndarray = (),
         local_periods_by_col: dict[str | int, list[list[int]] | np.ndarray] | None = None,
         taper_ms: float = 0.0,
+        bridge_mode: str = "zero",
     ) -> None:
         if not _HAS_SPIKEINTERFACE:
             raise ImportError(
                 "spikeinterface is required to construct TaperedBlankingRecording"
             )
+        if bridge_mode not in {"zero", "local_bridge"}:
+            raise ValueError(f"Unsupported bridge_mode: {bridge_mode!r}")
         super().__init__(recording)
         fs = float(recording.sampling_frequency)
         taper_frames = max(0, int(round(float(taper_ms) * fs / 1000.0)))
@@ -330,6 +482,7 @@ class TaperedBlankingRecording(BasePreprocessor):
                     local_periods_by_col=local_map,
                     taper_frames=taper_frames,
                     num_channels=n_ch,
+                    bridge_mode=bridge_mode,
                 )
             )
         self._kwargs = {
@@ -337,6 +490,7 @@ class TaperedBlankingRecording(BasePreprocessor):
             "shared_periods": shared_arr.tolist(),
             "local_periods_by_col": {str(int(k)): v.tolist() for k, v in local_map.items()},
             "taper_ms": float(taper_ms),
+            "bridge_mode": str(bridge_mode),
         }
 
 
@@ -346,6 +500,7 @@ def wrap_tapered_blanking_recording(
     local_periods_by_col: dict[int, np.ndarray] | None = None,
     *,
     taper_ms: float = 0.0,
+    bridge_mode: str = "zero",
 ):
     """Attach a lazy chunk-safe SpikeInterface preprocessor for cosine-tapered blanking."""
     return TaperedBlankingRecording(
@@ -353,6 +508,7 @@ def wrap_tapered_blanking_recording(
         shared_periods=shared_periods,
         local_periods_by_col=local_periods_by_col,
         taper_ms=taper_ms,
+        bridge_mode=bridge_mode,
     )
 
 
@@ -455,11 +611,17 @@ def build_ap_recording(
             local_mask_scope=local_scope,
         )
         if len(shared_periods) or local_periods:
+            pre_bridge_mode = (
+                str(config.get("native_silence_bridge_mode", "local_bridge"))
+                if (not apply_signal_processing and taper_ms > 0.0)
+                else "zero"
+            )
             recording = wrap_tapered_blanking_recording(
                 recording,
                 shared_periods=shared_periods,
                 local_periods_by_col=local_periods,
                 taper_ms=taper_ms,
+                bridge_mode=pre_bridge_mode,
             )
 
     if apply_signal_processing:

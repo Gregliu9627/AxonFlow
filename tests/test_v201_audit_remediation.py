@@ -107,7 +107,7 @@ def _write_sortable_maxone_h5(
 #    Export Review HTML, and Re-Curation Spike Refresh in `mea resume`
 # --------------------------------------------------------------------------- #
 def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refresh(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.5"
+    assert maxone_mea.__version__ == "2.0.6"
     runner = CliRunner()
 
     raw_dir = tmp_path / "raw_h5"
@@ -222,6 +222,11 @@ def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refres
     assert "spikes/mountainsort5/sorting" in dry_proc.stdout
     assert "group/mountainsort5/waveform_review" in dry_proc.stdout
     assert "spikes/kilosort4" not in dry_proc.stdout
+
+    import spikeinterface.sorters as ss
+
+    if "mountainsort5" not in ss.installed_sorters():
+        pytest.skip("Optional sorter 'mountainsort5' is not installed (install axonflow[sorting])")
 
     # Run REAL `mea upstream --sorter mountainsort5` (executes parallel `prepare` + `mountainsort5` + `postprocess` + `export-waveform-review`)!
     res_up = runner.invoke(app, ["upstream", str(proj), "--sorter", "mountainsort5"])
@@ -582,8 +587,8 @@ def test_built_wheel_executes_project_commands_outside_source_tree(tmp_path: Pat
         capture_output=True,
         text=True,
     )
-    wheels = list(wheel_dir.glob("axonflow-2.0.5-*.whl"))
-    assert len(wheels) == 1, f"Expected axonflow 2.0.5 wheel, got {list(wheel_dir.iterdir())}"
+    wheels = list(wheel_dir.glob("axonflow-2.0.6-*.whl"))
+    assert len(wheels) == 1, f"Expected axonflow 2.0.6 wheel, got {list(wheel_dir.iterdir())}"
 
     # Extract wheel into an isolated site-packages folder completely outside the source repository!
     isolated_site = tmp_path / "isolated_site"

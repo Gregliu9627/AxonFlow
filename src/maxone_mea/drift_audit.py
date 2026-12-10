@@ -55,16 +55,17 @@ def _detect_negative_peaks_per_channel(
     fs: float,
     thresholds: np.ndarray,
     refractory_ms: float = 1.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return per-channel counts and pooled peak magnitudes/half-widths below -thresholds."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[list[float]]]:
+    """Return per-channel counts, pooled magnitudes/half-widths, and per-channel amplitudes."""
     n_samples, n_channels = traces.shape
     counts = np.zeros(n_channels, dtype=np.int64)
     refractory_frames = max(1, int(round(refractory_ms * fs / 1000.0)))
     amplitudes: list[float] = []
     half_widths_ms: list[float] = []
+    ch_amplitudes: list[list[float]] = [[] for _ in range(n_channels)]
 
     if n_samples < 5:
-        return counts, np.empty(0, dtype=float), np.empty(0, dtype=float)
+        return counts, np.empty(0, dtype=float), np.empty(0, dtype=float), ch_amplitudes
 
     for ch in range(n_channels):
         thr = float(thresholds[ch])
@@ -92,6 +93,7 @@ def _detect_negative_peaks_per_channel(
         for pk in kept[::step]:
             amp = float(-x[pk])
             amplitudes.append(amp)
+            ch_amplitudes[ch].append(amp)
             half_level = -0.5 * amp
             # Sub-sample linear interpolation of negative half-width
             left = pk
@@ -114,7 +116,7 @@ def _detect_negative_peaks_per_channel(
             if 0.05 <= hw_ms <= 2.5:
                 half_widths_ms.append(hw_ms)
 
-    return counts, np.asarray(amplitudes, dtype=float), np.asarray(half_widths_ms, dtype=float)
+    return counts, np.asarray(amplitudes, dtype=float), np.asarray(half_widths_ms, dtype=float), ch_amplitudes
 
 
 def _detect_peaks_in_parts(
@@ -123,16 +125,15 @@ def _detect_peaks_in_parts(
     thresholds: np.ndarray,
     refractory_ms: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Run negative-peak detection independently per contiguous sub-span (no splice seams)."""
+    """Run single-pass negative-peak detection independently per contiguous sub-span."""
     n_channels = int(parts[0].shape[1]) if parts else len(thresholds)
     total_counts = np.zeros(n_channels, dtype=np.int64)
     all_amps: list[np.ndarray] = []
     all_widths: list[np.ndarray] = []
     ch_amp_lists: list[list[float]] = [[] for _ in range(n_channels)]
 
-    refractory_frames = max(1, int(round(refractory_ms * fs / 1000.0)))
     for proc in parts:
-        c_part, a_part, w_part = _detect_negative_peaks_per_channel(
+        c_part, a_part, w_part, ch_part = _detect_negative_peaks_per_channel(
             proc, fs, thresholds, refractory_ms=refractory_ms
         )
         total_counts += c_part
@@ -140,28 +141,9 @@ def _detect_peaks_in_parts(
             all_amps.append(a_part)
         if len(w_part):
             all_widths.append(w_part)
-        if proc.shape[0] >= 5:
-            for ch in range(n_channels):
-                thr = float(thresholds[ch])
-                if not np.isfinite(thr) or thr <= 0 or c_part[ch] == 0:
-                    continue
-                x = proc[:, ch]
-                below = np.flatnonzero(
-                    (x[1:-1] <= -thr) & (x[1:-1] <= x[:-2]) & (x[1:-1] < x[2:])
-                ) + 1
-                if len(below) == 0:
-                    continue
-                kept: list[int] = []
-                last = -refractory_frames - 1
-                for idx in below:
-                    if idx - last >= refractory_frames:
-                        kept.append(int(idx))
-                        last = int(idx)
-                    elif x[idx] < x[kept[-1]]:
-                        kept[-1] = int(idx)
-                        last = int(idx)
-                step = max(1, len(kept) // 64)
-                ch_amp_lists[ch].extend(float(-x[pk]) for pk in kept[::step])
+        for ch in range(n_channels):
+            if ch_part[ch]:
+                ch_amp_lists[ch].extend(ch_part[ch])
 
     pooled_amps = np.concatenate(all_amps) if all_amps else np.empty(0, dtype=float)
     pooled_widths = np.concatenate(all_widths) if all_widths else np.empty(0, dtype=float)
@@ -175,6 +157,8 @@ def _detect_peaks_in_parts(
 def classify_drift_verdict(
     window_table: pd.DataFrame,
     config: dict[str, Any] | None = None,
+    *,
+    events: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Classify the dominant drift/rundown mechanism from windowed audit trajectories."""
     cfg = dict(config or {})
@@ -356,11 +340,52 @@ def classify_drift_verdict(
         primary = "STABLE"
         msg = "Background MAD, spike amplitudes, spatial centroid, and multi-threshold MUA are longitudinally stable."
 
+    pharm_no_washout = False
+    if events is not None and not events.empty:
+        ph_vals = (
+            events["phase"].astype(str).str.strip().str.lower().tolist()
+            if "phase" in events.columns
+            else events.get("condition", pd.Series(dtype=str)).astype(str).str.strip().str.lower().tolist()
+        )
+        role_vals = (
+            events["role"].astype(str).str.strip().str.lower().tolist()
+            if "role" in events.columns
+            else [""] * len(ph_vals)
+        )
+        import re
+
+        _washout_re = re.compile(r"(?:^|[^a-z])(?:washout|wash_out|wash-out|recovery|recov)(?:$|[^a-z])")
+        _baseline_re = re.compile(r"(?:^|[^a-z])(?:baseline|pre|control|acsf)(?:$|[^a-z])")
+        _chal_re = re.compile(r"(?:^|[^a-z])(?:high_k|highk|kcl|4-ap|4ap|challenge|viability)(?:$|[^a-z])")
+        has_washout = any(
+            (
+                r in {"washout", "recovery"}
+                or (not r and bool(_washout_re.search(p)))
+                or (r not in {"baseline", "treatment", "drug", "dose", "blocker", "intervention"} and bool(_washout_re.search(p)))
+            )
+            for p, r in zip(ph_vals, role_vals, strict=True)
+        )
+        has_treatment = any(
+            (
+                r in {"treatment", "drug", "dose", "blocker", "intervention", "pretreatment_blocker"}
+                or (
+                    r not in {"baseline", "washout", "recovery", "challenge_depolarizing", "viability"}
+                    and bool(p)
+                    and not _baseline_re.search(p)
+                    and not _washout_re.search(p)
+                    and not _chal_re.search(p)
+                )
+            )
+            for p, r in zip(ph_vals, role_vals, strict=True)
+        )
+        pharm_no_washout = bool(has_treatment and not has_washout)
+
     return {
         "primary_status": primary,
         "flags": flags,
         "n_estimable_windows": int(len(valid_all)),
         "n_challenge_windows_excluded": int(n_chal_excluded),
+        "pharmacology_confound_no_washout": pharm_no_washout,
         "late_to_early_fixed_4sigma_ratio": rate4_ratio,
         "late_to_early_fixed_5sigma_ratio": rate5_ratio,
         "late_to_early_fixed_6sigma_ratio": rate6_ratio,
@@ -537,14 +562,52 @@ def audit_recording_drift(
         parts: list[np.ndarray] = []
         collected_frames = 0
         target_frames = max(64, int(round(sample_cap_s * fs)))
-        for sp_s, sp_e in clean_spans:
-            if collected_frames >= target_frames:
-                break
-            f0 = max(0, int(round(sp_s * fs)))
-            f1 = min(n_frames, int(round(sp_e * fs)))
-            take = min(f1 - f0, target_frames - collected_frames)
+        span_frames = [
+            (
+                max(0, int(round(sp_s * fs))),
+                min(n_frames, int(round(sp_e * fs))),
+            )
+            for sp_s, sp_e in clean_spans
+        ]
+        span_frames = [(f0, f1) for f0, f1 in span_frames if f1 - f0 >= 32]
+        total_avail = sum(f1 - f0 for f0, f1 in span_frames)
+        if total_avail <= target_frames:
+            sub_ranges = span_frames
+        else:
+            # Sample evenly strided sub-chunks across clean_spans so bursty or
+            # non-stationary windows are not biased solely toward their leading edge.
+            n_sub = max(1, min(4, int(round(sample_cap_s / 3.0)) or 1))
+            per_sub = max(64, target_frames // n_sub)
+            sub_ranges = []
+            # Map n_sub evenly spaced virtual offsets across [0, total_avail - per_sub]
+            max_off = max(0, total_avail - per_sub)
+            offsets = (
+                np.linspace(0, max_off, n_sub, dtype=int)
+                if n_sub > 1 and max_off > 0
+                else np.array([0], dtype=int)
+            )
+            for off in offsets:
+                rem_off = int(off)
+                need = min(per_sub, target_frames - sum(b - a for a, b in sub_ranges))
+                if need < 32:
+                    break
+                for f0, f1 in span_frames:
+                    seg_len = f1 - f0
+                    if rem_off >= seg_len:
+                        rem_off -= seg_len
+                        continue
+                    s0 = f0 + rem_off
+                    take = min(f1 - s0, need)
+                    if take >= 32:
+                        sub_ranges.append((s0, s0 + take))
+                        need -= take
+                    rem_off = 0
+                    if need < 32:
+                        break
+        for f0, f1 in sub_ranges:
+            take = f1 - f0
             if take >= 32:
-                raw_chunk = recording.get_traces(start_frame=f0, end_frame=f0 + take, return_in_uV=False)
+                raw_chunk = recording.get_traces(start_frame=f0, end_frame=f1, return_in_uV=False)
                 proc = _bandpass_cmr_traces(
                     raw_chunk,
                     fs=fs,
@@ -676,10 +739,11 @@ def audit_recording_drift(
 
         rec_row["spike_half_width_ms_p50"] = float(np.median(widths4)) if len(widths4) >= 3 else np.nan
 
-        total_c4 = float(np.sum(c4))
-        if has_geometry and total_c4 > 0:
-            x_com = float(np.sum(c4 * coords_x) / total_c4)
-            y_com = float(np.sum(c4 * coords_y) / total_c4)
+        min_xy_spikes = int(cfg.get("min_xy_com_spikes", 20))
+        total_c5 = float(np.sum(c5))
+        if has_geometry and total_c5 >= min_xy_spikes:
+            x_com = float(np.sum(c5 * coords_x) / total_c5)
+            y_com = float(np.sum(c5 * coords_y) / total_c5)
             if ref_xy is None:
                 ref_xy = (x_com, y_com)
             shift = float(np.hypot(x_com - ref_xy[0], y_com - ref_xy[1]))
@@ -693,7 +757,12 @@ def audit_recording_drift(
         window_records.append(rec_row)
 
     window_df = pd.DataFrame(window_records)
-    verdict = classify_drift_verdict(window_df, cfg)
+    rec_events_for_verdict = (
+        events.loc[events["recording_id"].astype(str) == rec_id]
+        if (events is not None and not events.empty and "recording_id" in events.columns)
+        else events
+    )
+    verdict = classify_drift_verdict(window_df, cfg, events=rec_events_for_verdict)
     summary = {
         "recording_id": rec_id,
         "duration_s": duration_s,

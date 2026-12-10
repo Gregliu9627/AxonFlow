@@ -13,10 +13,6 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.covariance import LedoitWolf
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedGroupKFold
-from sklearn.preprocessing import RobustScaler
 
 from ..group import _bh_adjust
 
@@ -58,6 +54,7 @@ _NON_ENDPOINT_NUMERIC_COLS = frozenset(
         "epoch_bin_index",
         "time_bin_index",
         "vehicle_match_n_obs",
+        "firing_rate_hz_mean",
     }
 )
 _NON_ENDPOINT_SUFFIXES = (
@@ -313,6 +310,14 @@ class SubjectInferenceEngine:
                 .agg(agg_spec)
                 .reset_index()
             )
+            if "firing_rate_hz" in unit_level.columns and "firing_rate_hz_mean" not in rec_level.columns:
+                fr_mean = (
+                    unit_level.groupby(["recording_id", "analysis_label"], observed=True)["firing_rate_hz"]
+                    .mean()
+                    .rename("firing_rate_hz_mean")
+                    .reset_index()
+                )
+                rec_level = rec_level.merge(fr_mean, on=["recording_id", "analysis_label"], how="left")
             counts = (
                 df.groupby(["recording_id", "analysis_label"], observed=True)[ent_col]
                 .nunique()
@@ -501,6 +506,9 @@ class SubjectInferenceEngine:
                     elif n_nonzero == 0:
                         p_val = 1.0
                         status = "tested_wilcoxon_all_zero_ties"
+                    elif n_nonzero < eff_min_n:
+                        p_val = np.nan
+                        status = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
                     else:
                         p_val = _wilcoxon_two_sided_exact_ties(deltas)
                         status = "tested_wilcoxon_paired"
@@ -620,12 +628,17 @@ class SubjectInferenceEngine:
                 elif n_nonzero == 0:
                     p_val = 1.0
                     status = "tested_wilcoxon_paired_did_all_zero_ties"
+                elif n_nonzero < eff_min_n:
+                    p_val = np.nan
+                    status = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
                 else:
                     p_val = _wilcoxon_two_sided_exact_ties(did_vals)
                     status = "tested_wilcoxon_paired_did"
                 hl_did = _hodges_lehmann(did_vals) if n_pairs else np.nan
                 did_med_shift = float(np.median(did_vals)) if n_pairs else np.nan
                 did_mean_shift = float(np.mean(did_vals)) if n_pairs else np.nan
+                dz_sd = float(np.std(did_vals, ddof=1)) if n_pairs >= 2 else np.nan
+                paired_dz = float(np.mean(did_vals) / dz_sd) if (np.isfinite(dz_sd) and dz_sd > 0) else np.nan
             elif is_partially_paired:
                 d_veh_p_s = pd.to_numeric(post_veh.loc[paired_block_ids, col], errors="coerce") - pd.to_numeric(
                     pre_veh.loc[paired_block_ids, col], errors="coerce"
@@ -660,11 +673,12 @@ class SubjectInferenceEngine:
                 n_uv, n_ut = len(d_veh_u), len(d_trt_u)
                 if n_p > 0 and (n_uv == 0 or n_ut == 0):
                     # One unpaired side is empty: test strictly on the paired block without
-                    # violating two-sample independence.
-                    d_veh, d_trt = d_veh_p, d_trt_p
+                    # violating two-sample independence, while reporting full arm counts & medians.
+                    d_veh = np.concatenate([d_veh_p, d_veh_u])
+                    d_trt = np.concatenate([d_trt_p, d_trt_u])
                     did_vals = d_trt_p - d_veh_p
                     n_pairs = n_p
-                    n_veh, n_trt = n_p, n_p
+                    n_veh, n_trt = len(d_veh), len(d_trt)
                     n_nonzero = int(np.count_nonzero(np.abs(did_vals) > 1e-12))
                     if n_p < eff_min_n:
                         p_val = np.nan
@@ -672,12 +686,17 @@ class SubjectInferenceEngine:
                     elif n_nonzero == 0:
                         p_val = 1.0
                         status = "tested_wilcoxon_paired_did_all_zero_ties"
+                    elif n_nonzero < eff_min_n:
+                        p_val = np.nan
+                        status = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
                     else:
                         p_val = _wilcoxon_two_sided_exact_ties(did_vals)
                         status = "tested_wilcoxon_paired_did_unpaired_excluded"
                     hl_did = _hodges_lehmann(did_vals)
                     did_med_shift = float(np.median(did_vals))
                     did_mean_shift = float(np.mean(did_vals))
+                    dz_sd = float(np.std(did_vals, ddof=1)) if n_pairs >= 2 else np.nan
+                    paired_dz = float(np.mean(did_vals) / dz_sd) if (np.isfinite(dz_sd) and dz_sd > 0) else np.nan
                 elif n_p == 0:
                     d_veh, d_trt = d_veh_u, d_trt_u
                     n_veh, n_trt, n_pairs = n_uv, n_ut, 0
@@ -693,6 +712,7 @@ class SubjectInferenceEngine:
                     hl_did = float(np.median(d_trt[:, None] - d_veh[None, :])) if (n_veh and n_trt) else np.nan
                     did_med_shift = float(np.median(d_trt) - np.median(d_veh)) if (n_veh and n_trt) else np.nan
                     did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh)) if (n_veh and n_trt) else np.nan
+                    paired_dz = np.nan
                 else:
                     # Both paired block (P) and disjoint unpaired arms (U_V, U_T) present:
                     # run a block-stratified rank permutation test respecting subject blocks.
@@ -710,6 +730,9 @@ class SubjectInferenceEngine:
                     hl_did = float(np.median(d_trt[:, None] - d_veh[None, :]))
                     did_med_shift = float(np.median(d_trt) - np.median(d_veh))
                     did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh))
+                    did_p = d_trt_p - d_veh_p
+                    dz_sd = float(np.std(did_p, ddof=1)) if n_p >= 2 else np.nan
+                    paired_dz = float(np.mean(did_p) / dz_sd) if (np.isfinite(dz_sd) and dz_sd > 0) else np.nan
             else:
                 d_veh = (
                     (
@@ -746,6 +769,7 @@ class SubjectInferenceEngine:
                 hl_did = float(np.median(d_trt[:, None] - d_veh[None, :])) if (n_veh and n_trt) else np.nan
                 did_med_shift = float(np.median(d_trt) - np.median(d_veh)) if (n_veh and n_trt) else np.nan
                 did_mean_shift = float(np.mean(d_trt) - np.mean(d_veh)) if (n_veh and n_trt) else np.nan
+                paired_dz = np.nan
 
             rows.append(
                 {
@@ -763,6 +787,7 @@ class SubjectInferenceEngine:
                     "hodges_lehmann_did": hl_did,
                     "did_mean_shift": did_mean_shift,
                     "hedges_g_did": _hedges_g(d_trt, d_veh) if (n_veh >= 2 and n_trt >= 2) else np.nan,
+                    "paired_cohen_dz_did": paired_dz,
                     "p_value": p_val,
                     "test_status": status,
                 }
@@ -811,6 +836,28 @@ class SubjectInferenceEngine:
         if missing:
             raise ValueError(f"feature_columns missing from inference_table: {missing}")
 
+        resolved_act_col = activity_floor_column
+        if resolved_act_col is not None and resolved_act_col not in inference_table.columns:
+            if resolved_act_col == "firing_rate_hz":
+                for cand in (
+                    "firing_rate_hz_mean",
+                    "mean_unit_rate_hz",
+                    "sua_firing_rate_hz_mean",
+                    "firing_rate_hz_median",
+                ):
+                    if cand in inference_table.columns:
+                        resolved_act_col = cand
+                        break
+            else:
+                raise ValueError(
+                    f"Explicit activity_floor_column {resolved_act_col!r} is missing from "
+                    f"inference_table (available: {sorted(inference_table.columns)})"
+                )
+        if synchrony_column is not None and synchrony_column not in inference_table.columns:
+            raise ValueError(
+                f"Explicit synchrony_column {synchrony_column!r} is missing from inference_table"
+            )
+
         # 1. Strictly isolate baseline rows of healthy_group and disease_group,
         # collapsing to 1 baseline row per biological subject so split-animal cohorts
         # (1 mouse contributing slices to multiple drug arms) never multi-weight mice
@@ -823,7 +870,7 @@ class SubjectInferenceEngine:
         if base_df.duplicated(["inference_unit_id", "group"]).any():
             extra_num = [
                 c
-                for c in (activity_floor_column, synchrony_column)
+                for c in (resolved_act_col, synchrony_column)
                 if c and c in base_df.columns and c not in feats
             ]
             agg_cols = list(dict.fromkeys([*feats, *extra_num]))
@@ -844,6 +891,11 @@ class SubjectInferenceEngine:
                 f"Disease-axis training requires >=3 baseline subjects in both {healthy_group!r} ({n_healthy}) "
                 f"and {disease_group!r} ({n_disease})."
             )
+
+        from sklearn.covariance import LedoitWolf
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.model_selection import StratifiedGroupKFold
+        from sklearn.preprocessing import RobustScaler
 
         X_train = base_df[feats].to_numpy(float)
         y_train = (base_df["group"].astype(str) == str(disease_group)).astype(int).to_numpy()
@@ -928,8 +980,8 @@ class SubjectInferenceEngine:
             loo_healthy_dists[h_i] = float(np.sqrt(max(0.0, float(diff_h @ prec_h @ diff_h))))
 
         healthy_act_med = None
-        if activity_floor_column and activity_floor_column in healthy_base_df.columns:
-            act_vals = pd.to_numeric(healthy_base_df[activity_floor_column], errors="coerce").dropna().to_numpy(float)
+        if resolved_act_col and resolved_act_col in healthy_base_df.columns:
+            act_vals = pd.to_numeric(healthy_base_df[resolved_act_col], errors="coerce").dropna().to_numpy(float)
             if len(act_vals) > 0:
                 med_act = float(np.median(act_vals))
                 if med_act > 0:
@@ -1079,13 +1131,15 @@ class SubjectInferenceEngine:
         for idx in range(len(paired_keys)):
             reasons_i: list[str] = []
             pen_i = 0.0
-            if healthy_act_med is not None and healthy_act_med > 0 and activity_floor_column in post_aligned.columns:
-                post_act = float(post_aligned.loc[idx, activity_floor_column])
+            if healthy_act_med is not None and healthy_act_med > 0 and resolved_act_col and resolved_act_col in post_aligned.columns:
+                post_act = float(post_aligned.loc[idx, resolved_act_col])
                 floor_val = silence_floor_fraction_of_healthy * healthy_act_med
-                if np.isfinite(post_act) and post_act < floor_val:
+                if not np.isfinite(post_act):
+                    reasons_i.append("unobservable_activity_floor")
+                elif post_act < floor_val:
                     # Log-octave silencing severity captures multiplicative collapse (e.g. 5 Hz -> 0.03 Hz)
                     octaves_below_floor = np.log2((floor_val + 0.02) / (max(0.0, post_act) + 0.02))
-                    pen_i += float(np.clip(0.5 + 0.35 * octaves_below_floor, 0.0, 2.5))
+                    pen_i += float(np.clip(0.75 + 0.45 * octaves_below_floor, 0.0, 2.5))
                     reasons_i.append("severe_activity_silencing")
             if healthy_sync_med is not None and healthy_sync_mad is not None and synchrony_column in post_aligned.columns:
                 post_sync = float(post_aligned.loc[idx, synchrony_column])
@@ -1152,8 +1206,9 @@ class SubjectInferenceEngine:
             "reference_rescue_median_raw_score": ket_med,
             "oof_scaling_scope": "fold_local_train_subjects_only",
             "intervention_rows_in_disease_axis_fit": 0,
+            "activity_floor_column_resolved": resolved_act_col,
             "activity_floor_evaluated": bool(
-                healthy_act_med is not None and activity_floor_column in post_aligned.columns
+                healthy_act_med is not None and resolved_act_col and resolved_act_col in post_aligned.columns
             ),
             "synchrony_evaluated": bool(
                 healthy_sync_med is not None and synchrony_column in post_aligned.columns

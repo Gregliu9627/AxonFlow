@@ -21,6 +21,7 @@ IDENTIFIER_COLUMNS = {
     "experimental_unit_id",
     "subject_id",
     "group",
+    "treatment_arm",
     "inference_unit_id",
     "inference_unit_type",
 }
@@ -714,9 +715,14 @@ def build_phenotype_matrix(
         )
         catalog_rows.extend(catalog)
 
-    metadata = recordings[
-        ["recording_id", "experimental_unit_id", "subject_id", "group"]
-    ]
+    has_treatment_arm = (
+        "treatment_arm" in recordings.columns
+        and recordings["treatment_arm"].notna().any()
+    )
+    meta_cols = ["recording_id", "experimental_unit_id", "subject_id", "group"]
+    if has_treatment_arm:
+        meta_cols.append("treatment_arm")
+    metadata = recordings[meta_cols]
     recording_level = recording_level.merge(
         metadata, on="recording_id", how="left", validate="many_to_one"
     )
@@ -731,9 +737,12 @@ def build_phenotype_matrix(
         for column in feature_catalog["feature"]
         if column in recording_level
     ]
+    eu_group_cols = ["experimental_unit_id", "subject_id", "group", "analysis_label"]
+    if has_treatment_arm:
+        eu_group_cols.insert(3, "treatment_arm")
     experimental_unit_level = (
         recording_level.groupby(
-            ["experimental_unit_id", "subject_id", "group", "analysis_label"],
+            eu_group_cols,
             observed=True,
             dropna=False,
         )[feature_columns]
@@ -765,9 +774,12 @@ def build_phenotype_matrix(
             "'experimental_unit_id'"
         )
     if resolved == "subject_id":
+        inf_group_cols = ["subject_id", "group", "analysis_label"]
+        if has_treatment_arm:
+            inf_group_cols.insert(2, "treatment_arm")
         inference_unit_level = (
             experimental_unit_level.groupby(
-                ["subject_id", "group", "analysis_label"],
+                inf_group_cols,
                 observed=True,
                 dropna=False,
             )[feature_columns]
@@ -1619,6 +1631,7 @@ def _score_with_artifact(
                 "experimental_unit_id",
                 "subject_id",
                 "group",
+                "treatment_arm",
                 "analysis_label",
             )
             if column in phenotype
@@ -1846,6 +1859,7 @@ def fit_disease_signature(
     fold_number = np.full(len(baseline), -1, dtype=int)
     outer_coefficients: list[np.ndarray] = []
     outer_fold_features: list[list[str]] = []
+    subject_fold_models: dict[str, tuple[Any, list[str]]] = {}
     feature_positions = {feature: index for index, feature in enumerate(features)}
     splits = list(splitter.split(x, y, subjects))
     for fold, (train, test) in enumerate(splits):
@@ -1876,6 +1890,8 @@ def fit_disease_signature(
         probability[test] = model.predict_proba(x_fold.iloc[test])[:, 1]
         fold_number[test] = fold
         outer_fold_features.append(list(fold_features))
+        for subj_id in np.unique(subjects[test]):
+            subject_fold_models[str(subj_id)] = (model, list(fold_features))
         fold_coefficients = model.named_steps["classifier"].coef_[0].astype(float)
         # Align the fold's coefficients onto the final feature list; a feature
         # the fold's own eligibility filter excluded contributes a zero.
@@ -2110,6 +2126,36 @@ def fit_disease_signature(
         ]
     )
     scored, _ = _score_with_artifact(phenotype, artifact)
+    # Match training-cohort subjects (both baseline and post-treatment rows) to
+    # their held-out outer-CV fold models so disease_probability lives on the
+    # exact same out-of-fold calibration scale as the OOF anchors: when a drug
+    # has zero effect (X_post == X_pre), phenotypic_rescue_score is unbiased (0.0)
+    # instead of exhibiting optimistic in-sample shrinkage against OOF anchors.
+    scored["disease_probability_insample"] = scored["disease_probability"].to_numpy(float)
+    scored["disease_axis_logit_insample"] = scored["disease_axis_logit"].to_numpy(float)
+    scoring_sources = np.full(len(scored), "final_full_model", dtype=object)
+    if "subject_id" in scored.columns and subject_fold_models:
+        subj_series = scored["subject_id"].astype(str).to_numpy()
+        oof_probs = scored["disease_probability"].to_numpy(float).copy()
+        oof_logits = scored["disease_axis_logit"].to_numpy(float).copy()
+        for subj_id, (fold_model, fold_feats) in subject_fold_models.items():
+            row_positions = np.flatnonzero(subj_series == subj_id)
+            if row_positions.size == 0 or not set(fold_feats).issubset(phenotype.columns):
+                continue
+            sub_x = phenotype.iloc[row_positions][fold_feats].apply(pd.to_numeric, errors="coerce")
+            oof_probs[row_positions] = fold_model.predict_proba(sub_x)[:, 1]
+            if hasattr(fold_model, "decision_function"):
+                oof_logits[row_positions] = fold_model.decision_function(sub_x)
+            scoring_sources[row_positions] = "outer_cv_heldout_model"
+        scored["disease_probability"] = oof_probs
+        scored["disease_axis_logit"] = oof_logits
+        denom = oof_disease_median - oof_healthy_median
+        scored["phenotypic_rescue_score"] = (
+            np.nan
+            if rescue_anchors_degenerate or not (np.isfinite(denom) and denom > np.finfo(float).eps)
+            else (oof_disease_median - oof_probs) / denom
+        )
+    scored["probability_scoring_source"] = scoring_sources
     train_hb = scored.loc[
         (scored["group"].astype(str) == str(healthy_group))
         & (scored["analysis_label"].astype(str) == str(baseline_label))

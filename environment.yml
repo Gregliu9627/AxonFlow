@@ -15,7 +15,6 @@ dependencies:
   - matplotlib>=3.8
   - numba>=0.59
   - pyyaml>=6
-  - pydantic>=2.6
   # Explicit floor: a new typer resolved against an old click breaks at import.
   - click>=8.2
   - typer>=0.12

@@ -104,6 +104,8 @@ def resolve_project_context(path: Path, *, sorter_override: str | None = None) -
             "default_recipe": str(meta.get("default_recipe", "washin-washout")),
             "primary_sorter": resolved_sorter,
             "estimated_cache_gib": float(meta.get("total_estimated_cache_gib", 0.0)),
+            "allow_partial_coverage": bool(meta.get("allow_partial_coverage", False)),
+            "strict_subject_ids": bool(meta.get("strict_subject_ids", False)),
         }
 
     # Fallback: `target` is itself a `derivatives/` directory
@@ -115,6 +117,8 @@ def resolve_project_context(path: Path, *, sorter_override: str | None = None) -
         "default_recipe": "washin-washout",
         "primary_sorter": str(sorter_override or state_data.get("active_sorter") or "kilosort4"),
         "estimated_cache_gib": 0.0,
+        "allow_partial_coverage": False,
+        "strict_subject_ids": False,
     }
 
 
@@ -132,7 +136,12 @@ def _resolved_pulses_csv(meta_dir: Path) -> Path | None:
     return fallback if fallback.is_file() else None
 
 
-def _sheet_needs_recompile(sheet_path: Path, meta_dir: Path) -> tuple[bool, str]:
+def _sheet_needs_recompile(
+    sheet_path: Path,
+    meta_dir: Path,
+    *,
+    allow_partial_coverage: bool | None = None,
+) -> tuple[bool, str]:
     """Detect whether `experiment_sheet.xlsx` has never been compiled or changed since compilation."""
     if not sheet_path.exists():
         return False, "no_sheet"
@@ -145,6 +154,14 @@ def _sheet_needs_recompile(sheet_path: Path, meta_dir: Path) -> tuple[bool, str]
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return True, "unreadable protocol_table_manifest.json"
+    if (
+        allow_partial_coverage is not None
+        and bool(manifest.get("allow_partial_coverage", False)) != bool(allow_partial_coverage)
+    ):
+        return True, (
+            f"allow_partial_coverage changed ({bool(manifest.get('allow_partial_coverage', False))} -> "
+            f"{bool(allow_partial_coverage)})"
+        )
     recorded_sha = manifest.get("source_sheet_sha256")
     if sheet_path.is_file() and recorded_sha:
         current_sha = full_sha256(sheet_path)
@@ -332,6 +349,18 @@ def inspect_project_status(project_or_deriv: Path, *, sorter_override: str | Non
     completed_recipes = [p.name for p in current_recipes]
     stale_recipes = [{"recipe": p.name, "reason": reason} for p, reason in stale_recipe_entries]
 
+    proto_manifest_file = deriv / "metadata" / "protocol_table_manifest.json"
+    placeholder_subjects = False
+    if proto_manifest_file.is_file():
+        try:
+            placeholder_subjects = bool(
+                json.loads(proto_manifest_file.read_text(encoding="utf-8")).get(
+                    "placeholder_subject_ids_detected", False
+                )
+            )
+        except (OSError, json.JSONDecodeError):
+            placeholder_subjects = False
+
     return {
         "project_dir": str(ctx["project_dir"]),
         "derivatives_dir": str(deriv),
@@ -339,6 +368,7 @@ def inspect_project_status(project_or_deriv: Path, *, sorter_override: str | Non
         "bundle_locked": has_lock,
         "bundle_integrity_ok": lock_verified,
         "bundle_integrity_error": integrity_error,
+        "placeholder_subject_ids_detected": placeholder_subjects,
         "qc_report_html": str(deriv / "qc_report.html") if (deriv / "qc_report.html").is_file() else None,
         "summary_report_html": str(deriv / "summary_report.html") if (deriv / "summary_report.html").is_file() else None,
         "completed_recipes": completed_recipes,
@@ -404,6 +434,8 @@ def register_human_commands(app: typer.Typer) -> None:
         project: Annotated[Path, typer.Argument(help="Project folder (containing project.yaml) or derivatives root.")],
         config: Annotated[Path | None, typer.Option("--config", help="Override pipeline YAML.")] = None,
         skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Skip per-recording precheck stages that are already complete and fresh.")] = True,
+        allow_partial_coverage: Annotated[bool | None, typer.Option("--allow-partial-coverage/--no-allow-partial-coverage", help="Allow non-contiguous or partial-duration phase intervals in experiment_sheet.xlsx.")] = None,
+        strict_subject_ids: Annotated[bool | None, typer.Option("--strict-subject-ids/--no-strict-subject-ids", help="Refuse default sequential placeholder subject_id values (ANIMAL_001..N).")] = None,
     ) -> None:
         """Compile Excel sheet, run closed-loop QC + drift audit + MUA + eligible LFP, and render `qc_report.html`."""
         from ..bundled_workflows.run_mea_pipeline import _per_recording_stage_completed
@@ -412,11 +444,22 @@ def register_human_commands(app: typer.Typer) -> None:
         deriv: Path = ctx["derivatives_dir"]
         cfg_path: Path = resolve_config_path(config) if config else ctx["config_path"]
         loaded_cfg = load_config(cfg_path)
-        if config is not None:
+        eff_allow_partial = (
+            ctx["allow_partial_coverage"] if allow_partial_coverage is None else bool(allow_partial_coverage)
+        )
+        eff_strict_subjects = (
+            ctx["strict_subject_ids"] if strict_subject_ids is None else bool(strict_subject_ids)
+        )
+        if config is not None or allow_partial_coverage is not None or strict_subject_ids is not None:
             proj_yaml = ctx["project_dir"] / "project.yaml"
             if proj_yaml.is_file():
                 p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
-                p_meta["config_path"] = str(cfg_path)
+                if config is not None:
+                    p_meta["config_path"] = str(cfg_path)
+                if allow_partial_coverage is not None:
+                    p_meta["allow_partial_coverage"] = bool(allow_partial_coverage)
+                if strict_subject_ids is not None:
+                    p_meta["strict_subject_ids"] = bool(strict_subject_ids)
                 proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
         meta_dir = deriv / "metadata"
 
@@ -425,6 +468,8 @@ def register_human_commands(app: typer.Typer) -> None:
             compile_info = compile_experiment_sheet(
                 ctx["sheet_path"],
                 meta_dir,
+                allow_partial_coverage=eff_allow_partial,
+                strict_subject_ids=eff_strict_subjects,
                 default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
                 default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
             )
@@ -523,6 +568,8 @@ def register_human_commands(app: typer.Typer) -> None:
         config: Annotated[Path | None, typer.Option("--config", help="Override pipeline YAML.")] = None,
         skip_completed: Annotated[bool, typer.Option("--skip-completed/--no-skip-completed", help="Skip already-completed, fresh per-recording upstream stages (default: True).")] = True,
         clean_prepared_on_the_fly: Annotated[bool, typer.Option("--clean-prepared-on-the-fly", help="Delete each recording's prepared_ap/recording.dat right after postprocess finishes.")] = False,
+        allow_partial_coverage: Annotated[bool | None, typer.Option("--allow-partial-coverage/--no-allow-partial-coverage", help="Allow non-contiguous or partial-duration phase intervals in experiment_sheet.xlsx.")] = None,
+        strict_subject_ids: Annotated[bool | None, typer.Option("--strict-subject-ids/--no-strict-subject-ids", help="Refuse default sequential placeholder subject_id values (ANIMAL_001..N).")] = None,
         dry_run: Annotated[bool, typer.Option("--dry-run", help="Print stage commands without executing.")] = False,
     ) -> None:
         """Run AP preparation, whole-recording spike sorting, postprocessing, and export manual waveform review HTML."""
@@ -534,7 +581,26 @@ def register_human_commands(app: typer.Typer) -> None:
         meta_dir = deriv / "metadata"
         loaded_cfg = load_config(cfg_path)
         loaded_cfg.setdefault("sorting", {})["primary_sorter"] = used_sorter
-        needs_recompile, recompile_reason = _sheet_needs_recompile(ctx["sheet_path"], meta_dir)
+        eff_allow_partial = (
+            ctx["allow_partial_coverage"] if allow_partial_coverage is None else bool(allow_partial_coverage)
+        )
+        eff_strict_subjects = (
+            ctx["strict_subject_ids"] if strict_subject_ids is None else bool(strict_subject_ids)
+        )
+        if not dry_run and (allow_partial_coverage is not None or strict_subject_ids is not None):
+            proj_yaml = ctx["project_dir"] / "project.yaml"
+            if proj_yaml.is_file():
+                p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
+                if allow_partial_coverage is not None:
+                    p_meta["allow_partial_coverage"] = bool(allow_partial_coverage)
+                if strict_subject_ids is not None:
+                    p_meta["strict_subject_ids"] = bool(strict_subject_ids)
+                proj_yaml.write_text(
+                    yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8"
+                )
+        needs_recompile, recompile_reason = _sheet_needs_recompile(
+            ctx["sheet_path"], meta_dir, allow_partial_coverage=eff_allow_partial
+        )
         if needs_recompile:
             if dry_run and (meta_dir / "recordings.csv").is_file() and (meta_dir / "events.csv").is_file():
                 typer.echo(f"# NOTE: {ctx['sheet_path'].name} needs recompile ({recompile_reason}); will recompile on execute.")
@@ -543,6 +609,8 @@ def register_human_commands(app: typer.Typer) -> None:
                 compile_info = compile_experiment_sheet(
                     ctx["sheet_path"],
                     meta_dir,
+                    allow_partial_coverage=eff_allow_partial,
+                    strict_subject_ids=eff_strict_subjects,
                     default_blank_before_ms=float(prep_cfg.get("stim_blank_before_ms", 0.2)),
                     default_blank_after_ms=float(prep_cfg.get("stim_blank_after_ms", 1.5)),
                 )
@@ -550,6 +618,19 @@ def register_human_commands(app: typer.Typer) -> None:
                     f"Recompiled {ctx['sheet_path'].name} ({recompile_reason}): "
                     f"{compile_info['n_recordings']} recordings, {compile_info['n_events']} phase rows -> {meta_dir}"
                 )
+        elif eff_strict_subjects:
+            proto_manifest_file = meta_dir / "protocol_table_manifest.json"
+            if proto_manifest_file.is_file():
+                try:
+                    p_man = json.loads(proto_manifest_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    p_man = {}
+                if p_man.get("placeholder_subject_ids_detected"):
+                    raise typer.BadParameter(
+                        "Refusing to run upstream under --strict-subject-ids: "
+                        "metadata/recordings.csv still carries default placeholder subject_id values "
+                        "(ANIMAL_001..N). Fill true animal/donor IDs in experiment_sheet.xlsx and re-run `mea precheck`."
+                    )
 
         pulses_csv = _resolved_pulses_csv(meta_dir)
 
@@ -711,12 +792,21 @@ def register_human_commands(app: typer.Typer) -> None:
         if res.returncode in {0, 3}:
             if not dry_run:
                 proj_yaml = ctx["project_dir"] / "project.yaml"
-                if proj_yaml.is_file() and (valid_sorter is not None or config is not None):
+                if proj_yaml.is_file() and (
+                    valid_sorter is not None
+                    or config is not None
+                    or allow_partial_coverage is not None
+                    or strict_subject_ids is not None
+                ):
                     p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
                     if valid_sorter is not None:
                         p_meta["primary_sorter"] = used_sorter
                     if config is not None:
                         p_meta["config_path"] = str(cfg_path)
+                    if allow_partial_coverage is not None:
+                        p_meta["allow_partial_coverage"] = bool(allow_partial_coverage)
+                    if strict_subject_ids is not None:
+                        p_meta["strict_subject_ids"] = bool(strict_subject_ids)
                     proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
                 _update_project_state(
                     ctx["project_dir"],
@@ -749,6 +839,11 @@ def register_human_commands(app: typer.Typer) -> None:
         else:
             lock_str = "UNLOCKED"
         typer.echo(f"Bundle Lock : {lock_str}")
+        if st.get("placeholder_subject_ids_detected"):
+            typer.echo(
+                "Warning     : Default placeholder subject_id values (ANIMAL_001..N) detected; "
+                "verify true animal/donor IDs in experiment_sheet.xlsx to avoid slice pseudoreplication."
+            )
         if st["completed_recipes"]:
             typer.echo(f"Recipes Run : {', '.join(st['completed_recipes'])}")
         if st.get("stale_recipes"):
@@ -764,6 +859,8 @@ def register_human_commands(app: typer.Typer) -> None:
         review_csv: Annotated[Path | None, typer.Option("--review-csv", exists=True, readable=True, help="CSV exported from spike_waveform_review.html.")] = None,
         sorter: Annotated[str | None, typer.Option("--sorter", help="Override primary sorter.")] = None,
         config: Annotated[Path | None, typer.Option("--config", "-c", help="Override pipeline YAML.")] = None,
+        allow_partial_coverage: Annotated[bool | None, typer.Option("--allow-partial-coverage/--no-allow-partial-coverage", help="Allow non-contiguous or partial-duration phase intervals in experiment_sheet.xlsx.")] = None,
+        strict_subject_ids: Annotated[bool | None, typer.Option("--strict-subject-ids/--no-strict-subject-ids", help="Refuse default sequential placeholder subject_id values (ANIMAL_001..N).")] = None,
         ignore_manual_curation: Annotated[bool, typer.Option("--ignore-manual-curation", help="Deliberately bypass manual review (recorded in bundle_lock.json).")] = False,
     ) -> None:
         """Apply human waveform curation CSV, extract/refresh unit features, and freeze `bundle_lock.json`."""
@@ -774,23 +871,49 @@ def register_human_commands(app: typer.Typer) -> None:
         used_sorter: str = ctx["primary_sorter"]
         loaded_cfg = load_config(cfg_path)
         loaded_cfg.setdefault("sorting", {})["primary_sorter"] = used_sorter
-        if config is not None:
+        eff_allow_partial = (
+            ctx["allow_partial_coverage"] if allow_partial_coverage is None else bool(allow_partial_coverage)
+        )
+        eff_strict_subjects = (
+            ctx["strict_subject_ids"] if strict_subject_ids is None else bool(strict_subject_ids)
+        )
+        if config is not None or allow_partial_coverage is not None or strict_subject_ids is not None:
             proj_yaml = ctx["project_dir"] / "project.yaml"
             if proj_yaml.is_file():
                 p_meta = yaml.safe_load(proj_yaml.read_text(encoding="utf-8")) or {}
-                p_meta["config_path"] = str(cfg_path)
+                if config is not None:
+                    p_meta["config_path"] = str(cfg_path)
+                if allow_partial_coverage is not None:
+                    p_meta["allow_partial_coverage"] = bool(allow_partial_coverage)
+                if strict_subject_ids is not None:
+                    p_meta["strict_subject_ids"] = bool(strict_subject_ids)
                 proj_yaml.write_text(yaml.safe_dump(p_meta, sort_keys=False, allow_unicode=True), encoding="utf-8")
         env = _py_env()
         cli_base = [sys.executable, "-m", "maxone_mea.cli"]
         meta_dir = deriv / "metadata"
         if ctx["sheet_path"].is_file():
-            needs_rec, rec_reason = _sheet_needs_recompile(ctx["sheet_path"], meta_dir)
-            if needs_rec and "modified after last compile" in rec_reason:
+            needs_rec, rec_reason = _sheet_needs_recompile(
+                ctx["sheet_path"], meta_dir, allow_partial_coverage=eff_allow_partial
+            )
+            if needs_rec and ("modified after last compile" in rec_reason or "allow_partial_coverage changed" in rec_reason):
                 raise typer.BadParameter(
                     f"Refusing to lock canonical bundle: {rec_reason}. "
                     f"Re-run `mea precheck {ctx['project_dir']}` or `mea upstream {ctx['project_dir']}` "
                     "so compiled metadata/events.csv and upstream stages match the edited Excel sheet."
                 )
+        if eff_strict_subjects:
+            proto_manifest_file = meta_dir / "protocol_table_manifest.json"
+            if proto_manifest_file.is_file():
+                try:
+                    p_man = json.loads(proto_manifest_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    p_man = {}
+                if p_man.get("placeholder_subject_ids_detected"):
+                    raise typer.BadParameter(
+                        "Refusing to lock canonical bundle under --strict-subject-ids: "
+                        "metadata/recordings.csv still carries sequential default placeholder subject_id values "
+                        "(ANIMAL_001..N). Fill true animal/donor IDs in experiment_sheet.xlsx and re-run `mea precheck`."
+                    )
 
         if review_csv is not None:
             subprocess.run(

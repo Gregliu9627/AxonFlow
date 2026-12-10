@@ -601,6 +601,14 @@ def scan_artifacts(
                     triage_class="channel_drift_review",
                 ))
         if saturation_detection_enabled:
+            if float(adc_min) >= 0.0 and len(raw) > 0 and float(np.min(raw)) < -1.0:
+                raise ValueError(
+                    f"Recording {recording_id!r} contains negative trace samples "
+                    f"(min={float(np.min(raw)):.2f}) while unsigned ADC rails "
+                    f"adc_min_count={adc_min}, adc_max_count={adc_max} are configured. "
+                    "Pre-centered or bandpass-filtered float traces cannot be scanned against "
+                    "unsigned ADC rails; pass raw uncentered traces or configure matching rails."
+                )
             rails = (raw <= adc_min) | (raw >= adc_max)
             rail_frames += np.count_nonzero(rails, axis=0)
             saturation = np.mean(rails, axis=1)
@@ -618,7 +626,18 @@ def scan_artifacts(
         if flat_top_enabled and len(raw) > 0:
             raw_f = raw.astype(np.float32, copy=False)
             ch_med = all_medians if all_medians is not None else np.median(raw_f, axis=0)
-            high_excursion = np.abs(raw_f - ch_med[None, :]) >= (flat_top_amp_sigma * all_noise[None, :])
+            fast_win = max(3, int(round(0.050 * fs)))
+            if len(raw_f) >= fast_win:
+                from scipy.ndimage import uniform_filter1d
+
+                local_base = uniform_filter1d(raw_f, size=fast_win, axis=0, mode="nearest")
+                excursion = np.maximum(
+                    np.abs(raw_f - ch_med[None, :]),
+                    np.abs(raw_f - local_base),
+                )
+            else:
+                excursion = np.abs(raw_f - ch_med[None, :])
+            high_excursion = excursion >= (flat_top_amp_sigma * all_noise[None, :])
             diffs_back = np.full_like(raw_f, np.inf)
             prev_high = np.zeros(len(all_ids), dtype=bool)
             if prev_last_sample is not None:
@@ -746,6 +765,35 @@ def scan_artifacts(
         "hf_spike_occupancy",
         "triage_class",
     ]
+    if len(parts) > 1:
+        seam_margin_s = float(config.get("multi_h5_seam_margin_s", 0.030))
+        if seam_margin_s > 0.0:
+            seam_t = 0.0
+            for seg_path in parts[:-1]:
+                try:
+                    seg_rec = load_recording(
+                        seg_path,
+                        reader=str(config.get("reader", "auto")),
+                        reader_kwargs=config.get("reader_kwargs"),
+                    )
+                    seam_t += float(seg_rec.get_total_duration())
+                except Exception:
+                    break
+                if 0.0 < seam_t < scan_stop_s:
+                    candidate_rows.append(
+                        dict(
+                            recording_id=recording_id,
+                            channel_id=None,
+                            start_s=max(0.0, seam_t - seam_margin_s),
+                            stop_s=min(scan_stop_s, seam_t + seam_margin_s),
+                            reason="multi_h5_concat_seam",
+                            source="multi_h5_concat_seam",
+                            triage_class="multi_h5_seam",
+                        )
+                    )
+            hard_mask_reasons = hard_mask_reasons | {"multi_h5_concat_seam"}
+            config = {**config, "hard_mask_candidate_reasons": sorted(hard_mask_reasons)}
+
     candidates = pd.DataFrame(candidate_rows, columns=candidate_columns)
     merged, n_hard_candidate_bins = build_bad_intervals_from_candidates(
         candidates,

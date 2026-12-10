@@ -456,6 +456,52 @@ def load_unit_snippets(
     return snippets
 
 
+def load_unit_footprints(
+    analyzer_dir: str,
+    *,
+    max_channels: int = 16,
+    min_rel_amp: float = 0.08,
+) -> dict[str, list[list[float]]]:
+    """Extract normalized 2D spatial footprint tuples ``[x_um, y_um, rel_ptp]`` per unit."""
+    import spikeinterface as si
+
+    analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
+    tpl_ext = analyzer.get_extension("templates")
+    if tpl_ext is None:
+        return {}
+    try:
+        locs = np.asarray(analyzer.get_channel_locations(), dtype=float)
+    except Exception:
+        return {}
+    if locs.ndim != 2 or locs.shape[1] < 2:
+        return {}
+    templates = np.asarray(tpl_ext.get_data(), dtype=float)
+    footprints: dict[str, list[list[float]]] = {}
+    for unit_index, unit_id in enumerate(analyzer.unit_ids):
+        tpl = templates[unit_index]
+        if tpl.ndim != 2 or tpl.shape[1] != locs.shape[0]:
+            continue
+        ptp = np.ptp(np.nan_to_num(tpl, nan=0.0), axis=0)
+        max_ptp = float(np.max(ptp)) if ptp.size else 0.0
+        if not np.isfinite(max_ptp) or max_ptp <= 0.0:
+            continue
+        rel = ptp / max_ptp
+        order = np.argsort(rel)[::-1]
+        pts: list[list[float]] = []
+        for ch_idx in order:
+            amp = float(rel[ch_idx])
+            if amp < float(min_rel_amp) and len(pts) >= 1:
+                break
+            x, y = float(locs[ch_idx, 0]), float(locs[ch_idx, 1])
+            if np.isfinite(x) and np.isfinite(y):
+                pts.append([round(x, 1), round(y, 1), round(amp, 3)])
+            if len(pts) >= int(max_channels):
+                break
+        if pts:
+            footprints[str(unit_id)] = pts
+    return footprints
+
+
 # --------------------------------------------------------------------------- #
 # Review cohort
 # --------------------------------------------------------------------------- #
@@ -575,11 +621,16 @@ def triage_sort(units: pd.DataFrame) -> pd.DataFrame:
         if "waveform_valid" in table
         else pd.Series(True, index=table.index)
     )
-    snr = (
-        pd.to_numeric(table["snr"], errors="coerce").fillna(np.inf)
-        if "snr" in table
-        else pd.Series(np.inf, index=table.index)
-    )
+    if "snr_valid_noise" in table and "snr" in table:
+        snr = pd.to_numeric(table["snr_valid_noise"], errors="coerce").combine_first(
+            pd.to_numeric(table["snr"], errors="coerce")
+        ).fillna(np.inf)
+    elif "snr_valid_noise" in table:
+        snr = pd.to_numeric(table["snr_valid_noise"], errors="coerce").fillna(np.inf)
+    elif "snr" in table:
+        snr = pd.to_numeric(table["snr"], errors="coerce").fillna(np.inf)
+    else:
+        snr = pd.Series(np.inf, index=table.index)
     table = table.assign(
         _duplicate_first=(~duplicate).astype(int),
         _invalid_first=waveform_valid.astype(int),
@@ -664,9 +715,17 @@ def build_units_payload(
                 "dup_partners": str(getattr(row, "duplicate_partner_unit_ids", "") or ""),
                 "wfok": bool(getattr(row, "waveform_valid", True)),
                 "snr": _round_or_none(_first_finite("snr_valid_noise", "snr"), 2),
+                "snr_basis": (
+                    "valid-time"
+                    if _first_finite("snr_valid_noise") is not None
+                    else "full-duration"
+                ),
                 "rate": _round_or_none(_first_finite("firing_rate_valid_time", "firing_rate"), 3),
                 "pres": _round_or_none(_first_finite("presence_ratio_reference_span", "presence_ratio_valid_time", "presence_ratio"), 3),
                 "isi": _round_or_none(_first_finite("isi_violations_ratio_valid_time", "isi_violations_ratio"), 4),
+                "spread": _round_or_none(getattr(row, "spatial_spread_um", None), 1),
+                "fp_ch": _round_or_none(getattr(row, "footprint_channel_count_20pct", None), 0),
+                "fp": summary.get("footprint") if isinstance(summary.get("footprint"), list) else None,
                 "n": int(getattr(row, "num_spikes", 0) or 0),
                 "nw": int(summary["n_waveforms"]),
                 "ttp": _round_or_none(getattr(row, "trough_to_peak_ms_upsampled", None), 3),
@@ -1036,11 +1095,13 @@ svg { display: block; width: 100%; height: auto; }
       </select>
     </label>
     <input type="search" id="q" placeholder="搜索 编号/recording/unit/通道" size="22">
+    <button id="mark-dups">一键标记全部疑似重复单元</button>
     <button id="clear">清空标记</button>
     <button id="copy">复制编号</button>
     <button id="csv" class="primary">下载审核表 CSV</button>
     <span class="counts">已标记 <b id="nmark">0</b> / __N__ · 当前显示 <span id="nshow">0</span></span>
   </div>
+  <div id="dup-warn" style="display:none;margin-top:6px;padding:6px 10px;border-radius:4px;background:#fff1f2;border:1px solid #fda4af;color:#9f1239;font-size:12px;"></div>
   <textarea id="out" readonly placeholder="标记后这里会列出要剔除的编号"></textarea>
 </header>
 <div id="grid"></div>
@@ -1100,9 +1161,35 @@ function tierClass(tier) {
   return "t-other";
 }
 
+function footprintSvg(unit) {
+  if (!Array.isArray(unit.fp) || unit.fp.length === 0) return "";
+  const pts = unit.fp.filter(p => Array.isArray(p) && p.length >= 3);
+  if (!pts.length) return "";
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const p of pts) {
+    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+  }
+  const span = Math.max(maxX - minX, maxY - minY, 35);
+  const cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY);
+  const S = 56, P = 7;
+  const circles = pts.map(p => {
+    const x = P + ((p[0] - cx) / span + 0.5) * (S - 2 * P);
+    const y = P + (0.5 - (p[1] - cy) / span) * (S - 2 * P);
+    const amp = Math.max(0.08, Math.min(1.0, Number(p[2]) || 0.1));
+    const r = (1.5 + 3.8 * amp).toFixed(1);
+    const fill = amp >= 0.85 ? "#b4232a" : "#1f6feb";
+    return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + r + '" fill="' + fill + '" opacity="' + (0.25 + 0.75 * amp).toFixed(2) + '"/>';
+  }).join("");
+  return '<svg viewBox="0 0 ' + S + ' ' + S + '" style="width:56px;height:56px;flex:0 0 56px;border:1px solid #e2e6ea;border-radius:4px;background:#fafbfc" title="2D spatial footprint">' + circles + '</svg>';
+}
+
 function cardHtml(unit) {
   const scale = scaleFor(unit);
   const zero = PADY + (H - 2 * PADY) / 2;
+  const snrBasis = unit.snr_basis === "valid-time" ? " (valid-time)" : "";
+  const fpHtml = footprintSvg(unit);
+  const spreadTxt = unit.spread != null ? (" · spread " + num(unit.spread, 1) + " µm") : "";
   return '<article class="card' + (marked.has(unit.key) ? " marked" : "") + '" data-key="' +
     esc(unit.key) + '">' +
     '<div class="head"><span class="no">#' + unit.no + '</span>' +
@@ -1113,13 +1200,14 @@ function cardHtml(unit) {
       (unit.dup ? '<span class="pill p-dup"' + (unit.dup_partners ? ' title="duplicate of u' + esc(unit.dup_partners.replace(/,/g, ", u")) + '"' : '') + '>duplicate' + (unit.dup_partners ? ' (u' + esc(unit.dup_partners) + ')' : '') + '</span>' : '') +
       (unit.wfok ? '' : '<span class="pill p-wf">metric invalid</span>') +
       '<span class="mark"></span></div>' +
-    '<div class="metrics">SNR ' + num(unit.snr, 2) + ' · ' + num(unit.rate, 2) + ' Hz · presence ' +
-      num(unit.pres, 2) + ' · ISI ' + num(unit.isi, 3) + ' · ' + unit.n + ' spikes</div>' +
+    '<div class="metrics">SNR ' + num(unit.snr, 2) + snrBasis + ' · ' + num(unit.rate, 2) + ' Hz · presence ' +
+      num(unit.pres, 2) + ' · ISI ' + num(unit.isi, 3) + ' · ' + unit.n + ' spikes' + spreadTxt + '</div>' +
+    '<div style="display:flex;gap:6px;align-items:center">' +
     '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none">' +
       '<line x1="0" y1="' + zero + '" x2="' + W + '" y2="' + zero + '" stroke="#e2e6ea"/>' +
       '<path d="' + bandPath(unit, scale) + '" fill="#1f6feb" opacity=".16"/>' +
       '<path d="' + linePath(unit, unit.m, scale) + '" fill="none" stroke="#12325c" stroke-width="1.3"/>' +
-    '</svg>' +
+    '</svg>' + fpHtml + '</div>' +
     '<div class="foot"><span>' + unit.t[0].toFixed(2) + ' → ' +
       unit.t[unit.t.length - 1].toFixed(2) + ' ms</span>' +
       '<span>ttp ' + num(unit.ttp, 2) + ' ms · n=' + unit.nw + '</span></div>' +
@@ -1151,6 +1239,16 @@ function render() {
     : '<div class="empty">没有符合当前筛选条件的单元</div>';
   document.getElementById("nshow").textContent = shown.length;
   document.getElementById("nmark").textContent = marked.size;
+  const unmarkedDups = UNITS.filter(u => u.dup && !marked.has(u.key));
+  const dupWarn = document.getElementById("dup-warn");
+  if (dupWarn) {
+    if (unmarkedDups.length > 0) {
+      dupWarn.style.display = "block";
+      dupWarn.textContent = "⚠️ 仍有 " + unmarkedDups.length + " 个疑似重复单元（duplicate_candidate_exclude）尚未标记剔除，直接导出将导致下游重复计数；可点击上方「一键标记全部疑似重复单元」。";
+    } else {
+      dupWarn.style.display = "none";
+    }
+  }
   const numbers = UNITS.filter(u => marked.has(u.key)).map(u => u.no).sort((a, b) => a - b);
   document.getElementById("out").value = numbers.join(", ");
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify([...marked])); } catch (e) {}
@@ -1166,6 +1264,10 @@ grid.addEventListener("click", event => {
 ["view", "rec", "tier", "state"].forEach(id =>
   document.getElementById(id).addEventListener("change", render));
 document.getElementById("q").addEventListener("input", render);
+document.getElementById("mark-dups").addEventListener("click", () => {
+  UNITS.filter(u => u.dup).forEach(u => marked.add(u.key));
+  render();
+});
 document.getElementById("clear").addEventListener("click", () => {
   if (marked.size && confirm("清空全部 " + marked.size + " 个标记？")) { marked.clear(); render(); }
 });

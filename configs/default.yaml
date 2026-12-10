@@ -542,7 +542,7 @@ network:
   sttc_min_spikes: 20
   sttc_min_spikes_total: 20
   sttc_min_spikes_per_event: 20
-  max_pairs: 500000
+  max_pairs: 1000000
   descriptive_edge_threshold: 0.05
 
 # Human-in-the-loop spike waveform review (export-waveform-review /

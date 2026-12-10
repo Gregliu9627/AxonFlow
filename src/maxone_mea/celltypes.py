@@ -362,6 +362,34 @@ def waveform_eligible_mask(table: pd.DataFrame, config: dict) -> pd.Series:
     return mask
 
 
+def waveform_assignment_mask(table: pd.DataFrame, config: dict) -> pd.Series:
+    """Quality-tier mask for model prediction (includes duplicate candidates excluded from fit)."""
+    tiers = config.get("assignment_quality_tiers", ["SUA_strict", "SUA_lenient"])
+    return table["quality_tier"].isin(tiers)
+
+
+def _subsample_trough_position(values: np.ndarray, coords: np.ndarray | None = None) -> float:
+    """Parabolic sub-sample vertex refinement around discrete argmin for jitter-free alignment."""
+    idx = int(np.argmin(values))
+    if coords is None:
+        base = float(idx)
+        step_l = step_r = 1.0
+    else:
+        base = float(coords[idx])
+        step_l = float(coords[idx] - coords[idx - 1]) if idx > 0 else 0.0
+        step_r = float(coords[idx + 1] - coords[idx]) if idx + 1 < len(values) else 0.0
+    if 0 < idx < len(values) - 1:
+        y_l = float(values[idx - 1])
+        y_0 = float(values[idx])
+        y_r = float(values[idx + 1])
+        denom = y_l - 2.0 * y_0 + y_r
+        if np.isfinite(denom) and denom > 1e-12:
+            delta = float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5))
+            scale = step_r if delta >= 0 else step_l
+            return base + delta * scale
+    return base
+
+
 def waveform_fit_cohorts(table: pd.DataFrame, config: dict) -> dict[str, pd.Series]:
     assignment_tiers = config.get("assignment_quality_tiers", ["SUA_strict", "SUA_lenient"])
     cohorts = {
@@ -486,10 +514,10 @@ def extract_template_features(
         n_samp = matrix.shape[1]
         sample_idx = np.arange(n_samp, dtype=float)
         valid_indices = np.flatnonzero(valid)
-        troughs = np.array([int(np.argmin(matrix[i])) for i in valid_indices], dtype=int)
+        troughs = np.array([_subsample_trough_position(matrix[i]) for i in valid_indices], dtype=float)
         fit_troughs = troughs[fit[valid_indices]]
-        left_span = int(np.min(fit_troughs)) if len(fit_troughs) else 0
-        right_span = int(np.min((n_samp - 1) - fit_troughs)) if len(fit_troughs) else 0
+        left_span = int(np.floor(np.min(fit_troughs))) if len(fit_troughs) else 0
+        right_span = int(np.floor(np.min((n_samp - 1) - fit_troughs))) if len(fit_troughs) else 0
         if left_span + right_span >= 4:
             rel_grid = np.arange(-left_span, right_span + 1, dtype=float)
             aligned_valid = np.vstack(
@@ -670,7 +698,7 @@ def refit_pooled_waveform_pca(
         times = part["time_ms"].to_numpy(float)
         if len(values) < 5 or not np.isfinite(values).all() or not np.isfinite(times).all() or np.any(np.diff(times) <= 0):
             continue
-        trough_time = float(times[int(np.argmin(values))])
+        trough_time = _subsample_trough_position(values, times)
         aligned_parts.append((str(unit_key), times - trough_time, values))
     fit_parts = [part for part in aligned_parts if fit_unit_ids is None or part[0] in fit_unit_ids]
     if "waveform_valid" in combined.columns:
@@ -1101,7 +1129,8 @@ def cluster_waveform_features_detailed(
         quality_metrics[quality_columns], on="unit_id", how="left", validate="one_to_one"
     )
     table["unit_id"] = table["unit_id"].astype(str)
-    assignment_mask = waveform_eligible_mask(table, config)
+    fit_eligible_mask = waveform_eligible_mask(table, config)
+    assignment_mask = waveform_assignment_mask(table, config)
 
     feature_sets = _feature_sets(table, config)
     if not feature_sets:
@@ -1128,7 +1157,7 @@ def cluster_waveform_features_detailed(
     (
         stability_group_column,
         stability_columns_skipped,
-    ) = _resolve_stability_group_column(table.loc[assignment_mask], config)
+    ) = _resolve_stability_group_column(table.loc[fit_eligible_mask], config)
 
     cohorts = waveform_fit_cohorts(table, config)
     diagnostics: list[dict[str, Any]] = []
@@ -1149,7 +1178,7 @@ def cluster_waveform_features_detailed(
     for feature_set_name, feature_names in feature_sets.items():
         finite = np.isfinite(table[feature_names].to_numpy(float)).all(axis=1)
         for cohort_name, cohort_mask in cohorts.items():
-            fit_mask = cohort_mask & finite & assignment_mask
+            fit_mask = cohort_mask & finite & fit_eligible_mask
             fit_indices = table.index[fit_mask]
             if cohort_name == "strict":
                 minimum_for_two = 2 * _minimum_cluster_size(len(fit_indices), config)
@@ -1457,7 +1486,7 @@ def cluster_waveform_features_detailed(
     )
     best_features = feature_sets[primary_feature_set]
     finite_primary = np.isfinite(table[best_features].to_numpy(float)).all(axis=1)
-    alt_mask = cohorts[primary_fit_cohort] & finite_primary & assignment_mask
+    alt_mask = cohorts[primary_fit_cohort] & finite_primary & fit_eligible_mask
     alt_indices = table.index[alt_mask]
     alt_scaler = scaler_factory()
     alt_weights = waveform_feature_weights(primary_feature_set, best_features, config)
@@ -1488,7 +1517,7 @@ def cluster_waveform_features_detailed(
             if not f_cols or c_mask is None:
                 continue
             finite_m = np.isfinite(table[f_cols].to_numpy(float)).all(axis=1)
-            sub_mask = c_mask & finite_m & assignment_mask
+            sub_mask = c_mask & finite_m & fit_eligible_mask
             sub_idx = table.index[sub_mask]
             if len(sub_idx) < 2:
                 continue

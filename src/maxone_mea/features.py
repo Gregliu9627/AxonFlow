@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -84,6 +85,7 @@ def unit_condition_features(
     sorting_duration_s: float | None = None,
     bad_intervals: pd.DataFrame | None = None,
     pulses: pd.DataFrame | None = None,
+    unit_channels: Mapping[str, str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Compute per-unit, per-event firing and ISI features on artifact-free time.
 
@@ -113,40 +115,95 @@ def unit_condition_features(
     analysis_events["stop_s"] = analysis_events["declared_stop_s"].clip(
         lower=0.0, upper=sorting_duration_s
     )
-    recording_bad_macro = bad_for_recording(bad_intervals, recording_id)
     pulse_bad = pulse_blank_intervals(pulses, recording_id)
-    if not pulse_bad.empty:
-        bad_parts = [pulse_bad]
-        if not recording_bad_macro.empty:
-            bad_parts.append(recording_bad_macro.assign(recording_id=recording_id))
-        recording_bad = bad_for_recording(pd.concat(bad_parts, ignore_index=True), recording_id)
-        wide_pulses = pulse_bad.loc[(pulse_bad["stop_s"] - pulse_bad["start_s"]) > 0.025]
-        if not wide_pulses.empty:
-            macro_parts = [wide_pulses]
-            if not recording_bad_macro.empty:
-                macro_parts.append(recording_bad_macro.assign(recording_id=recording_id))
-            recording_bad_macro = bad_for_recording(pd.concat(macro_parts, ignore_index=True), recording_id)
-    else:
-        recording_bad = recording_bad_macro
+    merged_pulse_bad = (
+        bad_for_recording(pulse_bad, recording_id)
+        if not pulse_bad.empty
+        else pd.DataFrame(columns=["start_s", "stop_s"])
+    )
+    wide_pulses = (
+        merged_pulse_bad.loc[
+            (merged_pulse_bad["stop_s"] - merged_pulse_bad["start_s"]) > 0.025
+        ].assign(recording_id=recording_id)
+        if not merged_pulse_bad.empty
+        else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    )
+    merged_pulse_bad_tagged = (
+        merged_pulse_bad.assign(recording_id=recording_id)
+        if not merged_pulse_bad.empty
+        else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    )
+
+    _bad_pair_cache: dict[str | None, tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+    def _bad_tables_for_channel(ch_key: str | None) -> tuple[pd.DataFrame, pd.DataFrame]:
+        if ch_key in _bad_pair_cache:
+            return _bad_pair_cache[ch_key]
+        if ch_key is not None:
+            base_macro = bad_for_recording(bad_intervals, recording_id, channel_ids=(ch_key,))
+        else:
+            base_macro = bad_for_recording(bad_intervals, recording_id)
+        if not merged_pulse_bad_tagged.empty:
+            bad_parts = [merged_pulse_bad_tagged]
+            if not base_macro.empty:
+                bad_parts.append(base_macro.assign(recording_id=recording_id))
+            full_bad = bad_for_recording(pd.concat(bad_parts, ignore_index=True), recording_id)
+            if not wide_pulses.empty:
+                macro_parts = [wide_pulses]
+                if not base_macro.empty:
+                    macro_parts.append(base_macro.assign(recording_id=recording_id))
+                macro_bad = bad_for_recording(pd.concat(macro_parts, ignore_index=True), recording_id)
+            else:
+                macro_bad = base_macro
+        else:
+            full_bad = base_macro
+            macro_bad = base_macro
+        _bad_pair_cache[ch_key] = (full_bad, macro_bad)
+        return full_bad, macro_bad
+
+    _event_interval_cache: dict[tuple[str | None, int], tuple[list[tuple[float, float]], list[tuple[float, float]], float]] = {}
+    _full_clean_cache: dict[str | None, list[tuple[float, float]]] = {}
+    event_records = list(analysis_events.itertuples(index=False))
+
+    norm_unit_channels: dict[str, str] = {}
+    if unit_channels is not None:
+        for k, raw_ch in unit_channels.items():
+            if raw_ch is None or pd.isna(raw_ch):
+                continue
+            if isinstance(raw_ch, (float, np.floating)) and np.isfinite(float(raw_ch)) and float(raw_ch).is_integer():
+                ch_text = str(int(float(raw_ch)))
+            else:
+                ch_text = str(raw_ch).strip()
+                if ch_text.endswith(".0") and ch_text[:-2].lstrip("-").isdigit():
+                    ch_text = ch_text[:-2]
+            if ch_text and ch_text.lower() not in {"nan", "none"}:
+                norm_unit_channels[str(k)] = ch_text
+
     feature_rows: list[dict[str, Any]] = []
     spike_rows: list[dict[str, Any]] = []
     for unit_id in sorting.unit_ids:
+        uid_str = str(unit_id)
+        ch_key: str | None = norm_unit_channels.get(uid_str)
+        unit_bad, unit_bad_macro = _bad_tables_for_channel(ch_key)
         all_frames = sorting.get_unit_spike_train(unit_id=unit_id, segment_index=0)
         all_times = all_frames.astype(float) / fs
-        for event in analysis_events.itertuples(index=False):
+        for ev_idx, event in enumerate(event_records):
             declared_duration = max(0.0, float(event.declared_stop_s - event.declared_start_s))
             in_recording_duration = max(0.0, float(event.stop_s - event.start_s))
             # A degenerate clipped window (event entirely beyond the recording
             # end) yields no clean intervals, so duration == 0 and the rate is
             # NaN rather than a fake 0.0 "complete suppression".
-            clean_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad)
-            isi_intervals = subtract_bad_intervals(event.start_s, event.stop_s, recording_bad_macro)
+            cache_key = (ch_key, ev_idx)
+            if cache_key not in _event_interval_cache:
+                c_ivs = subtract_bad_intervals(event.start_s, event.stop_s, unit_bad)
+                i_ivs = subtract_bad_intervals(event.start_s, event.stop_s, unit_bad_macro)
+                _event_interval_cache[cache_key] = (c_ivs, i_ivs, total_interval_duration(c_ivs))
+            clean_intervals, isi_intervals, duration = _event_interval_cache[cache_key]
             clean_mask = mask_times_to_intervals(all_times, clean_intervals)
             times = all_times[clean_mask]
             times_by_interval = [
                 times[(times >= start_s) & (times < stop_s)] for start_s, stop_s in isi_intervals
             ]
-            duration = total_interval_duration(clean_intervals)
             features = _isi_features(
                 times_by_interval,
                 burst_isi_s=float(config["burst_isi_s"]),
@@ -155,7 +212,7 @@ def unit_condition_features(
             feature_rows.append(
                 {
                     "recording_id": recording_id,
-                    "unit_id": str(unit_id),
+                    "unit_id": uid_str,
                     "event_id": event.event_id,
                     "condition": event.condition,
                     "start_s": event.start_s,
@@ -173,11 +230,13 @@ def unit_condition_features(
                     **features,
                 }
             )
-        spike_is_good = mask_times_to_intervals(all_times, subtract_bad_intervals(0.0, sorting_duration_s, recording_bad))
+        if ch_key not in _full_clean_cache:
+            _full_clean_cache[ch_key] = subtract_bad_intervals(0.0, sorting_duration_s, unit_bad)
+        spike_is_good = mask_times_to_intervals(all_times, _full_clean_cache[ch_key])
         spike_rows.extend(
             {
                 "recording_id": recording_id,
-                "unit_id": str(unit_id),
+                "unit_id": uid_str,
                 "frame_no_relative": int(frame),
                 "time_s": float(time),
                 "sorting_duration_s": sorting_duration_s,

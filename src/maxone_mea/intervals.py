@@ -153,13 +153,29 @@ def pulse_blank_intervals(
         if "blank_after_ms" in rows.columns
         else np.full(len(times), default_after_ms / 1000.0, dtype=float)
     )
+    dur_s = (
+        pd.to_numeric(rows["pulse_duration_ms"], errors="coerce")
+        .fillna(0.0)
+        .clip(lower=0.0)
+        .to_numpy(float)
+        / 1000.0
+        if "pulse_duration_ms" in rows.columns
+        else np.zeros(len(times), dtype=float)
+    )
     valid = np.isfinite(times) & (after_s + before_s > 0)
     if not np.any(valid):
         return pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    starts = [times[valid] - before_s[valid]]
+    stops = [times[valid] + after_s[valid]]
+    has_dur = valid & np.isfinite(dur_s) & (dur_s > 0.0)
+    if np.any(has_dur):
+        off_t = times[has_dur] + dur_s[has_dur]
+        starts.append(off_t - before_s[has_dur])
+        stops.append(off_t + after_s[has_dur])
     return pd.DataFrame(
         {
             "recording_id": str(recording_id),
-            "start_s": times[valid] - before_s[valid],
-            "stop_s": times[valid] + after_s[valid],
+            "start_s": np.concatenate(starts),
+            "stop_s": np.concatenate(stops),
         }
     )

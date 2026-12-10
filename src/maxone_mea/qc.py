@@ -40,23 +40,71 @@ def choose_qc_chunks(
     return np.unique(np.round(starts, 6))
 
 
+def _bridge_masked_spans(traces_f: np.ndarray, keep_mask: np.ndarray) -> np.ndarray:
+    """Linearly bridge excluded pulse spans in-place on a float32 copy so HPF sees no splice jump."""
+    if bool(np.all(keep_mask)):
+        return traces_f
+    out = traces_f.astype(np.float32, copy=True)
+    n = len(out)
+    bad = ~keep_mask
+    # Find contiguous False runs in keep_mask
+    padded = np.concatenate(([False], bad, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    stops = np.flatnonzero(diff == -1)
+    for lo, hi in zip(starts, stops, strict=True):
+        has_left = lo > 0
+        has_right = hi < n
+        if has_left and has_right:
+            v_l = out[lo - 1]
+            v_r = out[hi]
+            alpha = (np.arange(1, hi - lo + 1, dtype=np.float32) / float(hi - lo + 1))[:, None]
+            out[lo:hi] = (1.0 - alpha) * v_l[None, :] + alpha * v_r[None, :]
+        elif has_left:
+            out[lo:hi] = out[lo - 1]
+        elif has_right:
+            out[lo:hi] = out[hi]
+    return out
+
+
 def _channel_metrics(
     traces: np.ndarray,
     adc_min: float | None,
     adc_max: float | None,
     fs: float | None = None,
+    keep_mask: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     # float32 is sufficient at 10-bit ADC resolution and avoids large temporary
     # arrays for 700-1000 channel recordings.
     traces_f = traces.astype(np.float32, copy=False)
-    median = np.median(traces_f, axis=0)
-    centered = traces_f - median
-    if fs is not None and float(fs) >= 1500.0 and len(centered) >= 64:
+    if keep_mask is not None and len(keep_mask) == len(traces) and not bool(np.all(keep_mask)):
+        km = np.asarray(keep_mask, dtype=bool)
+        clean_f = traces_f[km]
+        clean_raw = traces[km]
+        median = np.median(clean_f, axis=0)
+        bridged = _bridge_masked_spans(traces_f, km)
+        centered_full = bridged - median
+        centered = clean_f - median
+        pair_mask = km[:-1] & km[1:]
+        if np.any(pair_mask):
+            flat_fraction = np.mean((traces[1:] == traces[:-1])[pair_mask], axis=0)
+        else:
+            flat_fraction = np.zeros(traces.shape[1], dtype=float)
+    else:
+        km = None
+        clean_f = traces_f
+        clean_raw = traces
+        median = np.median(traces_f, axis=0)
+        centered_full = traces_f - median
+        centered = centered_full
+        flat_fraction = np.mean(np.diff(traces, axis=0) == 0, axis=0)
+    if fs is not None and float(fs) >= 1500.0 and len(centered_full) >= 64:
         from scipy.signal import butter, sosfiltfilt
 
         sos = butter(3, 300.0 / (float(fs) / 2.0), btype="highpass", output="sos")
-        padlen = min(len(centered) - 1, 3 * (2 * len(sos) + 1))
-        hp = sosfiltfilt(sos, centered, axis=0, padlen=padlen).astype(np.float32, copy=False)
+        padlen = min(len(centered_full) - 1, 3 * (2 * len(sos) + 1))
+        hp_full = sosfiltfilt(sos, centered_full, axis=0, padlen=padlen).astype(np.float32, copy=False)
+        hp = hp_full[km] if km is not None else hp_full
         hp_med = np.median(hp, axis=0, keepdims=True)
         mad_sigma = 1.4826 * np.median(np.abs(hp - hp_med), axis=0)
         rms_hpf = np.sqrt(np.mean((hp - hp_med) ** 2, axis=0))
@@ -66,13 +114,12 @@ def _channel_metrics(
     rms = np.sqrt(np.mean(centered**2, axis=0))
     # Full quantile sorting is memory-hungry. A deterministic temporal
     # subsample is adequate for first-pass distribution diagnostics.
-    quantile_source = traces_f[::10]
+    quantile_source = clean_f[::10] if len(clean_f) >= 10 else clean_f
     p01, p99 = np.quantile(quantile_source, [0.01, 0.99], axis=0)
-    flat_fraction = np.mean(np.diff(traces, axis=0) == 0, axis=0)
     if adc_min is None or adc_max is None:
         saturation_fraction = np.zeros(traces.shape[1], dtype=float)
     else:
-        saturation_fraction = np.mean((traces <= adc_min) | (traces >= adc_max), axis=0)
+        saturation_fraction = np.mean((clean_raw <= adc_min) | (clean_raw >= adc_max), axis=0)
     return {
         "median_count": median,
         "mad_sigma_count": mad_sigma,
@@ -157,9 +204,9 @@ def compute_sampled_qc(
             end_frame=stop_frame,
             return_in_uV=False,
         )
-        eval_traces = traces
+        keep_mask: np.ndarray | None = None
         if pulse_frame_spans:
-            keep_mask = np.ones(len(traces), dtype=bool)
+            km = np.ones(len(traces), dtype=bool)
             for pf0, pf1 in pulse_frame_spans:
                 if pf1 <= start_frame:
                     continue
@@ -168,12 +215,15 @@ def compute_sampled_qc(
                 lo = max(0, pf0 - start_frame)
                 hi = min(len(traces), pf1 - start_frame)
                 if hi > lo:
-                    keep_mask[lo:hi] = False
-            if int(np.count_nonzero(keep_mask)) >= 64:
-                eval_traces = traces[keep_mask]
-        metrics = _channel_metrics(eval_traces, adc_min=adc_min, adc_max=adc_max, fs=fs)
+                    km[lo:hi] = False
+            if int(np.count_nonzero(km)) >= 64:
+                keep_mask = km
+        metrics = _channel_metrics(
+            traces, adc_min=adc_min, adc_max=adc_max, fs=fs, keep_mask=keep_mask
+        )
         for name, values in metrics.items():
             metric_chunks.setdefault(name, []).append(values)
+        eval_traces = traces[keep_mask] if keep_mask is not None else traces
         common_median = np.median(eval_traces.astype(np.float64), axis=1)
         common_median -= np.median(common_median)
         chunk_rows.append(

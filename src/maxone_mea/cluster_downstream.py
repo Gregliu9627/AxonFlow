@@ -706,7 +706,19 @@ def aitchison_permanova(
             design_pairs["group"].astype(str).to_numpy(),
             "paired PERMANOVA",
         )
-    wide = composition.pivot_table(
+    # Drop zero-candidate / all-NaN rows BEFORE pivot_table(..., fill_value=0.0)
+    # so slices with 0 sorted units are never fabricated into uniform 0-filled
+    # compositions after pseudocount CLR closure.
+    comp_valid = composition.copy()
+    if "n_all_candidates" in comp_valid.columns:
+        comp_valid = comp_valid.loc[
+            pd.to_numeric(comp_valid["n_all_candidates"], errors="coerce").fillna(0) > 0
+        ]
+    if "fraction_all_candidates" in comp_valid.columns:
+        comp_valid = comp_valid.loc[
+            pd.to_numeric(comp_valid["fraction_all_candidates"], errors="coerce").notna()
+        ]
+    wide = comp_valid.pivot_table(
         index=["inference_unit_id", "group"],
         columns="phenotype",
         values="fraction_all_candidates",
@@ -731,11 +743,12 @@ def aitchison_permanova(
     )
     if paired and len(wide) > 0:
         _validate_paired_design(pair_ids, labels, "paired PERMANOVA")
-    if len(wide) < 4 or wide.shape[1] < 2 or len(np.unique(labels)) < 2:
+    effective_n = int(len(np.unique(pair_ids))) if paired else int(len(wide))
+    if effective_n < 4 or wide.shape[1] < 2 or len(np.unique(labels)) < 2:
         return {
             "pseudo_f": np.nan,
             "p_permutation": np.nan,
-            "n_inference_units": int(len(wide)),
+            "n_inference_units": effective_n,
             "n_composition_parts": int(wide.shape[1]),
             "includes_unassigned_part": UNASSIGNED in wide.columns,
         }
@@ -868,6 +881,7 @@ def pairwise_inference_contrasts(
             ]
             first_table = first_raw.dropna()
             second_table = second_raw.dropna()
+            p_logit_ttest = np.nan
             if paired:
                 # Validate cohort design on the pre-dropna inference_unit_id roster
                 # so true between-subject designs fail loudly, while complete-case
@@ -909,6 +923,16 @@ def pairwise_inference_contrasts(
                         p_primary = p_secondary
                     else:
                         p_primary = float(stats.ttest_rel(a, b).pvalue)
+                    if np.all((a >= 0.0) & (a <= 1.0)) and np.all((b >= 0.0) & (b <= 1.0)):
+                        la = np.log(np.clip(a, 0.005, 0.995) / (1.0 - np.clip(a, 0.005, 0.995)))
+                        lb = np.log(np.clip(b, 0.005, 0.995) / (1.0 - np.clip(b, 0.005, 0.995)))
+                        ldiffs = lb - la
+                        if np.allclose(la, lb):
+                            p_logit_ttest = 1.0
+                        elif np.isclose(float(np.std(ldiffs, ddof=1)), 0.0):
+                            p_logit_ttest = p_secondary
+                        else:
+                            p_logit_ttest = float(stats.ttest_rel(la, lb).pvalue)
                     test_status = "tested_paired"
                 else:
                     p_primary = np.nan
@@ -931,6 +955,15 @@ def pairwise_inference_contrasts(
                                 a, b, equal_var=False, nan_policy="omit"
                             ).pvalue
                         )
+                    if np.all((a >= 0.0) & (a <= 1.0)) and np.all((b >= 0.0) & (b <= 1.0)):
+                        la = np.log(np.clip(a, 0.005, 0.995) / (1.0 - np.clip(a, 0.005, 0.995)))
+                        lb = np.log(np.clip(b, 0.005, 0.995) / (1.0 - np.clip(b, 0.005, 0.995)))
+                        if np.isclose(float(np.std(la, ddof=1)), 0.0) and np.isclose(float(np.std(lb, ddof=1)), 0.0):
+                            p_logit_ttest = 1.0 if np.isclose(float(np.mean(la)), float(np.mean(lb))) else p_secondary
+                        else:
+                            p_logit_ttest = float(
+                                stats.ttest_ind(la, lb, equal_var=False, nan_policy="omit").pvalue
+                            )
                     test_status = "tested_independent"
                 else:
                     p_primary = np.nan
@@ -962,6 +995,7 @@ def pairwise_inference_contrasts(
                     "effect_paired_d": effect_paired_d,
                     "p_primary": p_primary,
                     "p_secondary": p_secondary,
+                    "p_logit_ttest": p_logit_ttest,
                     "test_status": test_status,
                     "analysis_level": "inference_unit",
                     "experimental_design": (

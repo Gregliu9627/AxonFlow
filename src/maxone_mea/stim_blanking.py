@@ -30,6 +30,7 @@ PULSE_COLUMNS = (
     "train_id",
     "stim_type",
     "pulse_time_s",
+    "pulse_duration_ms",
     "blank_before_ms",
     "blank_after_ms",
     "source",
@@ -85,8 +86,17 @@ def extract_maxwell_h5_pulses(
                     (v.decode("utf-8", errors="ignore") if isinstance(v, (bytes, np.bytes_)) else str(v)).strip().lower()
                     for v in data["message"]
                 ]
+                _STIM_ALLOW = ("stim", "pulse", "ttl", "opto", "laser", "led", "light", "trig")
+                _NOTE_BLOCK = ("note", "comment", "phase", "wash", "baseline", "drug", "annotation")
                 keep_type &= np.array(
-                    [not (m and any(tok in m for tok in ("note", "comment", "phase", "wash", "baseline", "drug", "start", "stop")) and "stim" not in m and "pulse" not in m and "ttl" not in m) for m in msgs],
+                    [
+                        not (
+                            m
+                            and any(tok in m for tok in _NOTE_BLOCK)
+                            and not any(tok in m for tok in _STIM_ALLOW)
+                        )
+                        for m in msgs
+                    ],
                     dtype=bool,
                 )
             if "eventtype" in names:
@@ -132,6 +142,7 @@ def extract_maxwell_h5_pulses(
             "train_id": "h5_events",
             "stim_type": str(default_stim_type),
             "pulse_time_s": times_s,
+            "pulse_duration_ms": np.zeros(len(times_s), dtype=float),
             "blank_before_ms": float(default_blank_before_ms),
             "blank_after_ms": float(default_blank_after_ms),
             "source": "maxwell_h5_events",
@@ -180,6 +191,12 @@ def expand_pulse_train_specs(
             if spec.get("blank_after_ms") is not None and pd.notna(spec.get("blank_after_ms"))
             else (0.5 if stim_type == "optogenetic" else default_blank_after_ms)
         )
+        dur_raw = spec.get("pulse_duration_ms")
+        pulse_dur_ms = (
+            float(dur_raw)
+            if dur_raw is not None and pd.notna(dur_raw) and np.isfinite(float(dur_raw)) and float(dur_raw) > 0
+            else 0.0
+        )
         n_pulses_raw = spec.get("n_pulses")
         freq_raw = spec.get("frequency_hz")
         stop_raw = spec.get("stop_s")
@@ -217,12 +234,66 @@ def expand_pulse_train_specs(
                     "train_id": train_id,
                     "stim_type": stim_type,
                     "pulse_time_s": float(t_s),
+                    "pulse_duration_ms": float(pulse_dur_ms),
                     "blank_before_ms": before_ms,
                     "blank_after_ms": after_ms,
                     "source": "train_spec",
                 }
             )
     return pd.DataFrame(rows, columns=PULSE_COLUMNS)
+
+
+def _remap_wall_clock_times_to_stored(
+    times_s: np.ndarray,
+    h5_path: str | Path,
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Remap wall-clock pulse times onto stored-sample seconds when H5 segments dropped frames."""
+    parts = split_recording_paths(h5_path)
+    if not parts or not all(p.is_file() and p.suffix.lower() in {".h5", ".hdf5"} for p in parts):
+        return times_s, False
+    seg_infos = [inspect_maxwell_h5(p, hash_mode="none", well=well, rec=rec) for p in parts]
+    any_drops = any(
+        (si.raw_frame_stop_exclusive - si.raw_frame_start) != si.n_frames for si in seg_infos
+    )
+    if not any_drops:
+        return times_s, False
+    out = np.asarray(times_s, dtype=float).copy()
+    wall_offset_s = 0.0
+    stored_offset_s = 0.0
+    remapped = False
+    for seg_path, seg_info in zip(parts, seg_infos):
+        wall_dur_s = float(seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) / float(
+            seg_info.sampling_rate_hz
+        )
+        in_seg = (times_s >= wall_offset_s) & (times_s < wall_offset_s + wall_dur_s)
+        if np.any(in_seg):
+            has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
+            if has_drops and seg_info.frame_numbers_monotonic:
+                with h5py.File(seg_path, "r") as handle:
+                    datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+                    fn_path = f"{datastore}/groups/routed/frame_nos"
+                    if fn_path in handle and len(handle[fn_path]) == int(seg_info.n_frames):
+                        frame_nos = np.asarray(handle[fn_path][:], dtype=np.int64)
+                        target_frames = seg_info.raw_frame_start + np.rint(
+                            (times_s[in_seg] - wall_offset_s) * float(seg_info.sampling_rate_hz)
+                        ).astype(np.int64)
+                        sample_idx = np.clip(
+                            np.searchsorted(frame_nos, target_frames, side="left"),
+                            0,
+                            len(frame_nos) - 1,
+                        )
+                        out[in_seg] = stored_offset_s + sample_idx.astype(float) / float(
+                            seg_info.sampling_rate_hz
+                        )
+                        remapped = True
+            else:
+                out[in_seg] = stored_offset_s + (times_s[in_seg] - wall_offset_s)
+        wall_offset_s += wall_dur_s
+        stored_offset_s += float(seg_info.duration_s)
+    return out, remapped
 
 
 def resolve_stimulus_pulses(
@@ -236,6 +307,7 @@ def resolve_stimulus_pulses(
     dedup_tolerance_s: float = 0.0001,
     default_blank_before_ms: float = 0.2,
     default_blank_after_ms: float = 1.5,
+    pulse_timeline: str = "wall_clock",
 ) -> pd.DataFrame:
     """Unify H5 events, external TTL/CSV tables, and lab-sheet train specs into one pulse table."""
     rec_id = str(recording_id)
@@ -304,6 +376,11 @@ def resolve_stimulus_pulses(
                         "train_id": ext["train_id"].astype(str).tolist() if "train_id" in ext.columns else "external_ttl",
                         "stim_type": ext["stim_type"].astype(str).str.lower().tolist() if "stim_type" in ext.columns else "electrical",
                         "pulse_time_s": pd.to_numeric(ext[t_col], errors="coerce").to_numpy(float),
+                        "pulse_duration_ms": (
+                            pd.to_numeric(ext["pulse_duration_ms"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(float)
+                            if "pulse_duration_ms" in ext.columns
+                            else np.zeros(len(ext), dtype=float)
+                        ),
                         "blank_before_ms": (
                             pd.to_numeric(ext["blank_before_ms"], errors="coerce").fillna(default_blank_before_ms).to_numpy(float)
                             if "blank_before_ms" in ext.columns
@@ -326,6 +403,18 @@ def resolve_stimulus_pulses(
     combined = pd.concat(parts, ignore_index=True)
     if combined["pulse_time_s"].isna().any() or (combined["pulse_time_s"] < 0).any():
         raise ValueError("Stimulus pulse timestamps must be finite and non-negative")
+    if pulse_timeline == "wall_clock" and h5_path is not None:
+        ext_mask = combined["source"].astype(str) != "maxwell_h5_events"
+        if bool(ext_mask.any()):
+            try:
+                remapped_t, did_remap = _remap_wall_clock_times_to_stored(
+                    combined.loc[ext_mask, "pulse_time_s"].to_numpy(float),
+                    h5_path,
+                )
+                if did_remap:
+                    combined.loc[ext_mask, "pulse_time_s"] = remapped_t
+            except Exception:
+                pass
     if duration_s is not None:
         combined = combined.loc[combined["pulse_time_s"] < float(duration_s)].copy()
     combined = combined.sort_values("pulse_time_s").reset_index(drop=True)
@@ -378,8 +467,24 @@ def pulse_blanking_frame_periods(
         if "blank_after_ms" in rows.columns
         else np.full(len(times), def_after, dtype=float)
     )
-    starts = np.clip(np.floor((times - before_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)
-    stops = np.clip(np.ceil((times + after_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)
+    dur_ms = (
+        pd.to_numeric(rows["pulse_duration_ms"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(float)
+        if "pulse_duration_ms" in rows.columns
+        else np.zeros(len(times), dtype=float)
+    )
+    starts_list = [np.clip(np.floor((times - before_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)]
+    stops_list = [np.clip(np.ceil((times + after_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)]
+    has_dur = np.isfinite(dur_ms) & (dur_ms > 0.0)
+    if np.any(has_dur):
+        off_times = times[has_dur] + dur_ms[has_dur] / 1000.0
+        starts_list.append(
+            np.clip(np.floor((off_times - before_ms[has_dur] / 1000.0) * fs).astype(np.int64), 0, n_frames)
+        )
+        stops_list.append(
+            np.clip(np.ceil((off_times + after_ms[has_dur] / 1000.0) * fs).astype(np.int64), 0, n_frames)
+        )
+    starts = np.concatenate(starts_list)
+    stops = np.concatenate(stops_list)
     valid = stops > starts
     if not np.any(valid):
         return np.empty((0, 2), dtype=np.int64)
@@ -469,12 +574,25 @@ def apply_stimulus_pulse_blanking(
                 right_win = work[right_start:right_end]
                 span_l = max(0, loc_s)
                 span_r = min(n_samples, loc_e)
+                local_left_span = work[max(0, left_end - max(k_anchor, 32)) : left_end]
+                if len(local_left_span) >= 3:
+                    local_mad = 1.4826 * np.median(
+                        np.abs(local_left_span - np.median(local_left_span, axis=0, keepdims=True)),
+                        axis=0,
+                    )
+                else:
+                    local_mad = np.zeros(work.shape[1], dtype=np.float32)
                 if span_r > span_l and len(right_win) >= 2:
                     span_min = np.min(work[span_l:span_r], axis=0)
                     span_max = np.max(work[span_l:span_r], axis=0)
-                    right_flat = np.ptp(right_win, axis=0) == 0
+                    right_flat = np.ptp(right_win, axis=0) <= np.where(is_int, 0.0, 1e-4)
                     at_span_extreme = np.isclose(v_right, span_max) | np.isclose(v_right, span_min)
-                    analog_flat_pinned = right_flat & at_span_extreme & (np.abs(v_right - v_left) > 50.0)
+                    exc_floor = (
+                        np.full(work.shape[1], 50.0, dtype=np.float32)
+                        if is_int
+                        else np.maximum(10.0, 6.0 * local_mad)
+                    )
+                    analog_flat_pinned = right_flat & at_span_extreme & (np.abs(v_right - v_left) > exc_floor)
                 else:
                     analog_flat_pinned = np.zeros(work.shape[1], dtype=bool)
                 if use_adc_rails:
@@ -493,8 +611,15 @@ def apply_stimulus_pulse_blanking(
                         pinned_val = float(v_right[ch])
                         base_val = float(v_left[ch])
                         excursion = abs(pinned_val - base_val)
-                        settle_tol = max(25.0, 0.15 * excursion)
-                        slope_val_tol = max(40.0, 0.25 * excursion)
+                        ch_mad = float(local_mad[ch]) if np.isfinite(local_mad[ch]) else 0.0
+                        if is_int:
+                            settle_tol = max(25.0, 0.15 * excursion)
+                            slope_val_tol = max(40.0, 0.25 * excursion)
+                            step_tol = 5.0
+                        else:
+                            settle_tol = max(3.0 * ch_mad, 0.15 * excursion, 1.0)
+                            slope_val_tol = max(5.0 * ch_mad, 0.25 * excursion, 2.0)
+                            step_tol = max(1.5 * ch_mad, 0.05 * excursion, 0.5)
                         found = False
                         first_off_pos: int | None = None
                         for pos in range(right_start, scan_limit):
@@ -510,7 +635,7 @@ def apply_stimulus_pulse_blanking(
                             dev = abs(val - base_val)
                             next_val = float(work[min(scan_limit - 1, pos + 1), ch])
                             settled = (dev <= settle_tol) or (
-                                dev <= slope_val_tol and abs(next_val - val) <= 5.0
+                                dev <= slope_val_tol and abs(next_val - val) <= step_tol
                             )
                             if settled:
                                 end_p = min(scan_limit, pos + k_anchor)
@@ -715,20 +840,32 @@ def audit_optogenetic_becquerel_artifact(
     channel_ids = [str(ch) for ch in recording.channel_ids]
     if opto.empty:
         return pd.DataFrame(
-            columns=["recording_id", "channel_id", "n_pulses_tested", "median_onset_step", "step_z_sigma", "becquerel_suspect"]
+            columns=["recording_id", "channel_id", "n_pulses_tested", "median_onset_step", "median_offset_step", "step_z_sigma", "becquerel_suspect"]
         )
 
     fs = float(recording.sampling_frequency)
     n_frames = int(recording.get_num_frames())
-    times = opto["pulse_time_s"].to_numpy(float)[:200]
+    opto_head = opto.iloc[:200]
+    times = opto_head["pulse_time_s"].to_numpy(float)
+    durs_ms = (
+        pd.to_numeric(opto_head["pulse_duration_ms"], errors="coerce").fillna(0.0).to_numpy(float)
+        if "pulse_duration_ms" in opto_head.columns
+        else np.zeros(len(times), dtype=float)
+    )
     steps: list[np.ndarray] = []
+    offset_steps: list[np.ndarray] = []
     pre_mads: list[np.ndarray] = []
 
-    for t_s in times:
+    for t_s, dur_ms in zip(times, durs_ms, strict=True):
+        eff_on_stop_ms = float(onset_window_ms[1])
+        if np.isfinite(dur_ms) and dur_ms > 0.0:
+            clipped_stop_ms = min(eff_on_stop_ms, float(dur_ms) - 0.05)
+            if clipped_stop_ms > float(onset_window_ms[0]):
+                eff_on_stop_ms = clipped_stop_ms
         f_pre0 = int(round((t_s + pre_window_ms[0] / 1000.0) * fs))
         f_pre1 = int(round((t_s + pre_window_ms[1] / 1000.0) * fs))
         f_on0 = int(round((t_s + onset_window_ms[0] / 1000.0) * fs))
-        f_on1 = int(round((t_s + onset_window_ms[1] / 1000.0) * fs))
+        f_on1 = int(round((t_s + eff_on_stop_ms / 1000.0) * fs))
         if f_pre0 < 0 or f_on1 > n_frames or f_pre1 <= f_pre0 or f_on1 <= f_on0:
             continue
         seg = np.asarray(recording.get_traces(start_frame=f_pre0, end_frame=f_on1, return_in_uV=False), dtype=np.float32)
@@ -737,22 +874,48 @@ def audit_optogenetic_becquerel_artifact(
         pre_med = np.median(pre, axis=0)
         steps.append(np.median(on, axis=0) - pre_med)
         pre_mads.append(1.4826 * np.median(np.abs(pre - pre_med[None, :]), axis=0))
+        if np.isfinite(dur_ms) and dur_ms > 0.0:
+            t_off = t_s + dur_ms / 1000.0
+            eff_off_pre0_s = max(t_off + pre_window_ms[0] / 1000.0, t_s + 0.0001)
+            eff_off_pre1_s = min(t_off + pre_window_ms[1] / 1000.0, t_off - 0.00005)
+            if eff_off_pre1_s <= eff_off_pre0_s:
+                eff_off_pre1_s = t_off - 0.00005
+            fo_pre0 = int(round(eff_off_pre0_s * fs))
+            fo_pre1 = int(round(eff_off_pre1_s * fs))
+            fo_on0 = int(round((t_off + onset_window_ms[0] / 1000.0) * fs))
+            fo_on1 = int(round((t_off + onset_window_ms[1] / 1000.0) * fs))
+            if fo_pre0 >= 0 and fo_on1 <= n_frames and fo_pre1 > fo_pre0 and fo_on1 > fo_on0:
+                seg_o = np.asarray(
+                    recording.get_traces(start_frame=fo_pre0, end_frame=fo_on1, return_in_uV=False),
+                    dtype=np.float32,
+                )
+                pre_o = seg_o[: fo_pre1 - fo_pre0]
+                post_o = seg_o[fo_on0 - fo_pre0 :]
+                offset_steps.append(np.median(post_o, axis=0) - np.median(pre_o, axis=0))
 
     if not steps:
         return pd.DataFrame(
-            columns=["recording_id", "channel_id", "n_pulses_tested", "median_onset_step", "step_z_sigma", "becquerel_suspect"]
+            columns=["recording_id", "channel_id", "n_pulses_tested", "median_onset_step", "median_offset_step", "step_z_sigma", "becquerel_suspect"]
         )
 
     med_step = np.median(np.stack(steps, axis=0), axis=0)
+    med_off_step = (
+        np.median(np.stack(offset_steps, axis=0), axis=0)
+        if offset_steps
+        else np.full_like(med_step, np.nan)
+    )
     noise = np.median(np.stack(pre_mads, axis=0), axis=0)
     noise = np.where(noise > 0, noise, 1.0)
-    step_z = np.abs(med_step) / noise
+    onset_z = np.abs(med_step) / noise
+    offset_z = np.where(np.isfinite(med_off_step), np.abs(med_off_step) / noise, 0.0)
+    step_z = np.maximum(onset_z, offset_z)
     return pd.DataFrame(
         {
             "recording_id": str(recording_id),
             "channel_id": channel_ids,
             "n_pulses_tested": len(steps),
             "median_onset_step": med_step,
+            "median_offset_step": med_off_step,
             "step_z_sigma": step_z,
             "becquerel_suspect": step_z >= float(step_sigma_threshold),
         }

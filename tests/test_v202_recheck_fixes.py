@@ -156,7 +156,7 @@ def _write_archived_cohort(
 #    Partial Scan Gate (`full_recording_scanned=False` Blocked in Freeze & Upstream)
 # --------------------------------------------------------------------------- #
 def test_empty_bad_intervals_schema_freezes_and_partial_scan_is_blocked(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.5"
+    assert maxone_mea.__version__ == "2.0.6"
     runner = CliRunner()
 
     raw_dir = tmp_path / "raw_clean"
@@ -464,13 +464,17 @@ def test_upstream_reuses_or_rebuilds_prepared_ap_and_preserves_other_sorters(tmp
     assert "Reusing compatible prepared_ap cache" in dry_reuse.stdout
     assert " prepare " not in dry_reuse.stdout
 
-    # 2) REAL execution switching to `mountainsort5` MUST succeed while reusing `recording.dat` and preserving sibling `spikes/*`!
-    res_up = runner.invoke(app, ["upstream", str(proj), "--sorter", "mountainsort5"])
-    assert res_up.exit_code == 0, res_up.output
-    assert (lay_ks4.prepared_ap / "recording.dat").stat().st_mtime_ns == prep_mtime_before
-    assert (deriv / "recordings" / rid / "spikes" / "mountainsort5" / "sorting" / "sorting").is_dir()
-    assert (deriv / "group" / "mountainsort5" / "waveform_review" / "spike_waveform_review.html").is_file()
-    assert other_sentinel.read_text(encoding="utf-8") == "preserve me\n"
+    import spikeinterface.sorters as ss
+
+    has_ms5 = "mountainsort5" in ss.installed_sorters()
+    if has_ms5:
+        # 2) REAL execution switching to `mountainsort5` MUST succeed while reusing `recording.dat` and preserving sibling `spikes/*`!
+        res_up = runner.invoke(app, ["upstream", str(proj), "--sorter", "mountainsort5"])
+        assert res_up.exit_code == 0, res_up.output
+        assert (lay_ks4.prepared_ap / "recording.dat").stat().st_mtime_ns == prep_mtime_before
+        assert (deriv / "recordings" / rid / "spikes" / "mountainsort5" / "sorting" / "sorting").is_dir()
+        assert (deriv / "group" / "mountainsort5" / "waveform_review" / "spike_waveform_review.html").is_file()
+        assert other_sentinel.read_text(encoding="utf-8") == "preserve me\n"
 
     # 3) If `prepared_ap` is incompatible (e.g. externally filtered binary when requesting `kilosort4`), `--dry-run` schedules rebuild cleanly!
     meta_path = lay_ks4.prepared_ap / "recording_metadata.json"
@@ -485,6 +489,8 @@ def test_upstream_reuses_or_rebuilds_prepared_ap_and_preserves_other_sorters(tmp
     )
     assert "will be rebuilt on execute" in dry_rebuild.stdout
     assert " prepare " in dry_rebuild.stdout
+    if not has_ms5:
+        pytest.skip("Optional sorter 'mountainsort5' is not installed (install axonflow[sorting]); dry-run reuse and rebuild verified")
 
 
 # --------------------------------------------------------------------------- #

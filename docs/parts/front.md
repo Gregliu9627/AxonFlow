@@ -3,7 +3,7 @@
   <h1>AxonFlow (maxone-mea-analysis)<br>从 HD-MEA 原始记录到可辩护的药理学结论</h1>
   <div class="subtitle">一份按数据流、科学推理与决策点组织的中文学习手册</div>
   <div class="rule"></div>
-  <div class="meta">适用版本：AxonFlow v2.0.5（Canonical MEA Bundle + 23-stage registry + Human CLI `mea`）<br>
+  <div class="meta">适用版本：AxonFlow v2.0.6（Canonical MEA Bundle + 23-stage registry + Human CLI `mea`）<br>
 核心入口：`mea`（`init / precheck / upstream / resume / analyze / report`）及 `maxone_mea.bundled_workflows.run_mea_pipeline`<br>
 产物布局：`derivatives/recordings/&lt;recording_id&gt;/...`、`derivatives/group/&lt;sorter&gt;/...`、`derivatives/bundle_lock.json` 与 `derivatives/recipes/`<br>
 覆盖：Excel 协议契约、闭环 QC 与长时程漂移审计、伪迹与刺激消隐、vendor MUA、Kilosort4 SUA、人工波形审核、Canonical Bundle、标准药理学范式与可逆表型药物筛选<br>

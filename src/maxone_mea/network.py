@@ -58,11 +58,80 @@ def _drop_partial_trailing_bin(edges: np.ndarray, bin_s: float) -> np.ndarray:
     return edges
 
 
+try:
+    from numba import njit as _njit
+except ImportError:  # pragma: no cover - optional acceleration
+    _njit = None
+
+
+if _njit is not None:
+
+    @_njit(cache=True)
+    def _merged_window_length_numba(times: np.ndarray, dt: float, start: float, stop: float) -> float:
+        n = times.size
+        if n == 0 or stop <= start:
+            return 0.0
+        total = 0.0
+        has_cur = False
+        cur_l = start
+        cur_r = start
+        for i in range(n):
+            nxt_l = times[i] - dt
+            nxt_r = times[i] + dt
+            if nxt_r <= start or nxt_l >= stop:
+                continue
+            if nxt_l < start:
+                nxt_l = start
+            if nxt_r > stop:
+                nxt_r = stop
+            if not has_cur:
+                cur_l = nxt_l
+                cur_r = nxt_r
+                has_cur = True
+            elif nxt_l <= cur_r:
+                if nxt_r > cur_r:
+                    cur_r = nxt_r
+            else:
+                total += cur_r - cur_l
+                cur_l = nxt_l
+                cur_r = nxt_r
+        return total + (cur_r - cur_l) if has_cur else 0.0
+
+    @_njit(cache=True)
+    def _count_close_numba(source: np.ndarray, target: np.ndarray, dt: float) -> int:
+        na = source.size
+        nb = target.size
+        if na == 0 or nb == 0:
+            return 0
+        count = 0
+        j = 0
+        for i in range(na):
+            t = source[i]
+            while j < nb and target[j] < t - dt:
+                j += 1
+            if j < nb and target[j] <= t + dt:
+                count += 1
+        return count
+
+else:  # pragma: no cover
+    _merged_window_length_numba = None
+    _count_close_numba = None
+
+
 def _merged_window_length(times: np.ndarray, dt: float, start: float, stop: float) -> float:
     if len(times) == 0 or stop <= start:
         return 0.0
-    left = np.maximum(times - dt, start)
-    right = np.minimum(times + dt, stop)
+    if _merged_window_length_numba is not None:
+        arr = np.ascontiguousarray(times, dtype=np.float64)
+        if arr.size > 1 and np.any(arr[1:] < arr[:-1]):
+            arr = np.sort(arr)
+        return float(_merged_window_length_numba(arr, float(dt), float(start), float(stop)))
+    left = np.clip(times - dt, start, stop)
+    right = np.clip(times + dt, start, stop)
+    valid = right > left
+    if not np.any(valid):
+        return 0.0
+    left, right = left[valid], right[valid]
     order = np.argsort(left)
     left, right = left[order], right[order]
     total = 0.0
@@ -79,13 +148,22 @@ def _merged_window_length(times: np.ndarray, dt: float, start: float, stop: floa
 def _proportion_close(source: np.ndarray, target: np.ndarray, dt: float) -> float:
     if len(source) == 0 or len(target) == 0:
         return 0.0
-    indices = np.searchsorted(target, source)
+    if _count_close_numba is not None:
+        a = np.ascontiguousarray(source, dtype=np.float64)
+        b = np.ascontiguousarray(target, dtype=np.float64)
+        if a.size > 1 and np.any(a[1:] < a[:-1]):
+            a = np.sort(a)
+        if b.size > 1 and np.any(b[1:] < b[:-1]):
+            b = np.sort(b)
+        return float(_count_close_numba(a, b, float(dt)) / a.size)
+    t_sorted = np.sort(target) if len(target) > 1 and np.any(target[1:] < target[:-1]) else target
+    indices = np.searchsorted(t_sorted, source)
     left = np.full(len(source), np.inf)
     right = np.full(len(source), np.inf)
     has_left = indices > 0
-    has_right = indices < len(target)
-    left[has_left] = np.abs(source[has_left] - target[indices[has_left] - 1])
-    right[has_right] = np.abs(source[has_right] - target[indices[has_right]])
+    has_right = indices < len(t_sorted)
+    left[has_left] = np.abs(source[has_left] - t_sorted[indices[has_left] - 1])
+    right[has_right] = np.abs(source[has_right] - t_sorted[indices[has_right]])
     return float(np.mean(np.minimum(left, right) <= dt))
 
 
@@ -227,7 +305,7 @@ def compute_sttc_edges(
     node_scope = str(config.get("sttc_node_scope", "event"))
     if node_scope not in {"event", "recording"}:
         raise ValueError("network.sttc_node_scope must be 'event' or 'recording'")
-    max_pairs = int(config.get("max_pairs", 200_000))
+    max_pairs = int(config.get("max_pairs", 1_000_000))
     edge_columns = [
         "recording_id",
         "event_id",
@@ -373,6 +451,17 @@ def detect_network_bursts(
     threshold_scope = str(config.get("burst_threshold_scope", "event"))
     if threshold_scope not in {"event", "recording"}:
         raise ValueError("network.burst_threshold_scope must be 'event' or 'recording'")
+    burst_spread_mode = str(config.get("burst_spread_mode", "mad")).strip().lower()
+    if burst_spread_mode not in {"mad", "continuous_mad"}:
+        raise ValueError("network.burst_spread_mode must be 'mad' or 'continuous_mad'")
+
+    def _burst_threshold_from_counts(counts_arr: np.ndarray) -> float:
+        center_v = float(np.median(counts_arr))
+        if burst_spread_mode == "continuous_mad":
+            spread_v = float(1.253314 * np.mean(np.abs(counts_arr - center_v)))
+            return center_v + threshold_mad * max(spread_v, 1.0)
+        mad_v = float(1.4826 * np.median(np.abs(counts_arr - center_v)))
+        return center_v + threshold_mad * max(mad_v, 1.0)
     if "channel_is_good" in spikes.columns:
         spikes = spikes.loc[spikes["channel_is_good"].fillna(False).astype(bool)]
     reference_phases = {str(item) for item in config.get("burst_reference_phases", [])}
@@ -481,10 +570,8 @@ def detect_network_bursts(
                     "(all reference events are shorter than one bin or fully masked)"
                 )
             pooled = np.concatenate(reference_counts)
-            center = float(np.median(pooled))
-            mad = float(1.4826 * np.median(np.abs(pooled - center)))
             fixed_thresholds[str(recording_id)] = (
-                center + threshold_mad * max(mad, 1.0),
+                _burst_threshold_from_counts(pooled),
                 source,
             )
     rows: list[dict[str, Any]] = []
@@ -523,9 +610,7 @@ def detect_network_bursts(
             threshold, threshold_reference = fixed_thresholds[str(event.recording_id)]
         else:
             pooled_ev = np.concatenate(event_count_parts)
-            center = float(np.median(pooled_ev))
-            mad = float(1.4826 * np.median(np.abs(pooled_ev - center)))
-            threshold = center + threshold_mad * max(mad, 1.0)
+            threshold = _burst_threshold_from_counts(pooled_ev)
             threshold_reference = f"event:{event.event_id}"
         for within, counts, edges in interval_bins:
             active = np.flatnonzero(counts >= threshold)
@@ -651,6 +736,25 @@ def summarize_network(
             float(all_pairs["valid_duration_s"].iloc[0]) if len(all_pairs) else np.nan
         )
         components = list(nx.connected_components(graph))
+        rate_var_warning = False
+        if has_estimable_pairs and {"source_n_spikes", "target_n_spikes"}.issubset(group.columns):
+            pair_min_n = np.minimum(
+                pd.to_numeric(group["source_n_spikes"], errors="coerce").to_numpy(float),
+                pd.to_numeric(group["target_n_spikes"], errors="coerce").to_numpy(float),
+            )
+            node_counts_series = pd.concat(
+                [
+                    group[["source", "source_n_spikes"]].rename(columns={"source": "node", "source_n_spikes": "n"}),
+                    group[["target", "target_n_spikes"]].rename(columns={"target": "node", "target_n_spikes": "n"}),
+                ],
+                ignore_index=True,
+            ).groupby("node", observed=True)["n"].first()
+            nc_vals = pd.to_numeric(node_counts_series, errors="coerce").dropna().to_numpy(float)
+            sparse_frac = float(np.mean(pair_min_n < 30.0)) if pair_min_n.size else 0.0
+            ratio_spread = (
+                float(np.max(nc_vals) / max(np.min(nc_vals), 1.0)) if nc_vals.size >= 2 else 1.0
+            )
+            rate_var_warning = bool(sparse_frac >= 0.25 or ratio_spread >= 20.0)
         summary_rows.append(
             {
                 "recording_id": recording_id,
@@ -664,6 +768,7 @@ def summarize_network(
                 "median_sttc": float(group["value"].median()) if has_estimable_pairs else np.nan,
                 "sttc_q95": float(group["value"].quantile(0.95)) if has_estimable_pairs else np.nan,
                 "sttc_q99": float(group["value"].quantile(0.99)) if has_estimable_pairs else np.nan,
+                "sttc_rate_variance_warning": rate_var_warning,
                 "descriptive_threshold": descriptive_threshold,
                 "n_edges_at_descriptive_threshold": len(retained) if has_estimable_pairs else 0,
                 "density_at_descriptive_threshold": float(nx.density(graph)) if has_estimable_pairs else np.nan,
@@ -720,6 +825,7 @@ def summarize_network(
                     "median_sttc": np.nan,
                     "sttc_q95": np.nan,
                     "sttc_q99": np.nan,
+                    "sttc_rate_variance_warning": False,
                     "descriptive_threshold": descriptive_threshold,
                     "n_edges_at_descriptive_threshold": 0,
                     "density_at_descriptive_threshold": np.nan,

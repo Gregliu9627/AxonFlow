@@ -13,7 +13,13 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from ..intervals import bad_for_recording, subtract_bad_intervals, total_interval_duration
+from ..intervals import (
+    bad_for_recording,
+    mask_times_to_intervals,
+    pulse_blank_intervals,
+    subtract_bad_intervals,
+    total_interval_duration,
+)
 from .exposure import ExposureClock
 
 
@@ -199,6 +205,20 @@ class EvokedResponseExtractor:
         summary_rows: list[dict[str, Any]] = []
 
         all_sorted_pulse_times = np.sort(pulse_times[np.isfinite(pulse_times)])
+        all_pulse_blanks = bad_for_recording(
+            pulse_blank_intervals(
+                rec_pulses,
+                self.recording_id,
+                default_before_ms=max_pre_blank_ms,
+                default_after_ms=max_blank_ms,
+            ),
+            self.recording_id,
+        )
+        non_blank_recording_spans = subtract_bad_intervals(
+            0.0, self.total_duration_s, all_pulse_blanks
+        )
+        blank_starts_s = all_pulse_blanks["start_s"].to_numpy(float) if not all_pulse_blanks.empty else np.empty(0, dtype=float)
+        blank_stops_s = all_pulse_blanks["stop_s"].to_numpy(float) if not all_pulse_blanks.empty else np.empty(0, dtype=float)
 
         for e_pos, ev_row in enumerate(rec_events.to_dict(orient="records")):
             ev_pulses = rec_pulses.loc[rec_pulses["_event_idx"] == e_pos].copy()
@@ -287,9 +307,35 @@ class EvokedResponseExtractor:
                     pre_eligible_mask[0] = True
             n_pre_pulses = int(np.count_nonzero(pre_eligible_mask))
 
+            # Compute per-PSTH-bin observable pulse counts accounting for BOTH the trigger
+            # pulse blank at t=0 and any neighboring pulse blank falling inside psth_range_ms
+            # (critical for >=20 Hz trains whose next pulse enters the +50 ms PSTH tail).
+            bin_valid_pulses = np.full(len(psth_centers_ms), n_clean_p, dtype=int)
+            if n_clean_p > 0 and len(blank_starts_s) > 0:
+                bin_lo_s = psth_edges_ms[:-1] / 1000.0
+                bin_hi_s = psth_edges_ms[1:] / 1000.0
+                for tp in c_times:
+                    abs_lo = tp + bin_lo_s
+                    abs_hi = tp + bin_hi_s
+                    # Find blank intervals overlapping [tp + psth_range_ms[0]/1000, tp + psth_range_ms[1]/1000]
+                    j0 = int(np.searchsorted(blank_stops_s, abs_lo[0], side="right"))
+                    j1 = int(np.searchsorted(blank_starts_s, abs_hi[-1], side="left"))
+                    if j1 > j0:
+                        overlapped = np.zeros(len(psth_centers_ms), dtype=bool)
+                        for b_s, b_e in zip(blank_starts_s[j0:j1], blank_stops_s[j0:j1], strict=True):
+                            overlapped |= (abs_hi > b_s + 1e-9) & (abs_lo < b_e - 1e-9)
+                        bin_valid_pulses[overlapped] -= 1
+
             phase_entity_rows: list[dict[str, Any]] = []
             for ent_id in entities:
-                spikes = sorted_trains[ent_id]
+                raw_spikes = sorted_trains[ent_id]
+                # Strip spikes falling inside ANY pulse blank window so neighbor-pulse
+                # residual artifacts in high-frequency trains cannot contaminate PSTH bins.
+                spikes = (
+                    raw_spikes[mask_times_to_intervals(raw_spikes, non_blank_recording_spans)]
+                    if len(raw_spikes)
+                    else raw_spikes
+                )
                 if n_clean_p == 0:
                     row_na = {
                         "recording_id": self.recording_id,
@@ -360,9 +406,18 @@ class EvokedResponseExtractor:
 
                 pooled_rel = np.concatenate(rel_ms_all) if rel_ms_all else np.empty(0, dtype=float)
                 hist_counts, _ = np.histogram(pooled_rel, bins=psth_edges_ms)
-                psth_hz = hist_counts.astype(float) / (n_clean_p * bin_s)
-                # Zero out blanked stimulus core bins in PSTH explicitly as NaN
-                in_blank = (psth_centers_ms > -max_pre_blank_ms) & (psth_centers_ms < eff_resp_start_ms)
+                psth_hz = np.divide(
+                    hist_counts.astype(float),
+                    bin_valid_pulses.astype(float) * bin_s,
+                    out=np.full(len(hist_counts), np.nan, dtype=float),
+                    where=bin_valid_pulses > 0,
+                )
+                # Mark trigger-pulse blank core AND any bin blanked on all/majority of neighbor pulses as NaN
+                in_blank = (
+                    ((psth_centers_ms > -max_pre_blank_ms) & (psth_centers_ms < eff_resp_start_ms))
+                    | (bin_valid_pulses <= 0)
+                    | (bin_valid_pulses < max(1, int(np.ceil(0.5 * n_clean_p))))
+                )
                 psth_hz_clean = np.where(in_blank, np.nan, psth_hz)
 
                 pre_rate = n_pre_total / (n_pre_pulses * pre_dur_s) if n_pre_pulses > 0 and pre_dur_s > 0 else np.nan
@@ -507,6 +562,7 @@ class ChallengeKineticsExtractor:
         *,
         challenge_event_ids: Sequence[str] | None = None,
         entity_column: str = "unit_id",
+        entity_channels: Mapping[str, str] | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """Return `(challenge_timecourse_df, entity_kinetics_df, recording_kinetics_summary_df)`."""
         rec_ev = events.loc[events["recording_id"].astype(str) == self.clock.recording_id].sort_values("start_s").copy()
@@ -551,7 +607,10 @@ class ChallengeKineticsExtractor:
                 pre_row = prior.iloc[-1]
                 pre_win = pd.DataFrame([dict(pre_row)])
                 pre_meas = self.clock.measure_spike_trains(
-                    entity_spikes, pre_win, entity_column=entity_column
+                    entity_spikes,
+                    pre_win,
+                    entity_column=entity_column,
+                    entity_channels=entity_channels,
                 ).set_index(entity_column)
             else:
                 pre_meas = pd.DataFrame()
@@ -571,6 +630,7 @@ class ChallengeKineticsExtractor:
                 bins,
                 entity_column=entity_column,
                 window_id_column="window_id",
+                entity_channels=entity_channels,
             )
             measured_bins = measured_bins.merge(
                 bins[["window_id", "center_s", "estimable"]], on="window_id", how="left"
@@ -628,13 +688,27 @@ class ChallengeKineticsExtractor:
                     onset_s = float(rel_times[int(above[0])]) if recruited and len(above) else float("nan")
                     # Mask-weighted net positive AUC (excess spikes evoked above pre-challenge rate)
                     net_auc = float(np.sum(np.maximum(0.0, rates - pre_rate) * val_durs))
-                    # Depolarization block: unit was recruited to a strong peak, then collapsed below 20% of peak later in challenge
+                    # Depolarization block: unit was recruited to a strong peak, then underwent
+                    # a SUSTAINED post-peak collapse (either >=2 consecutive bins <= block_thresh
+                    # or collapse at the final estimable bin) without rebounding above 50% of peak.
                     post_peak_rates = rates[pk_pos + 1 :]
                     post_peak_times = rel_times[pk_pos + 1 :]
                     block_thresh = max(0.1, self.depolarization_block_drop_ratio * pk_rate)
-                    collapsed = np.flatnonzero(post_peak_rates <= block_thresh)
-                    dep_block: bool | float = bool(recruited and pk_rate >= 2.0 and len(collapsed) >= 1)
-                    dep_onset_s = float(post_peak_times[int(collapsed[0])]) if dep_block else float("nan")
+                    dep_idx: int | None = None
+                    if recruited and pk_rate >= 2.0 and len(post_peak_rates) >= 1:
+                        low_mask = post_peak_rates <= block_thresh
+                        for k_i in np.flatnonzero(low_mask):
+                            k_int = int(k_i)
+                            is_sustained = (
+                                (k_int + 1 < len(post_peak_rates) and bool(low_mask[k_int + 1]))
+                                or (k_int == len(post_peak_rates) - 1)
+                            )
+                            no_rebound = float(np.max(post_peak_rates[k_int:])) <= 0.5 * pk_rate
+                            if is_sustained and no_rebound:
+                                dep_idx = k_int
+                                break
+                    dep_block: bool | float = bool(dep_idx is not None)
+                    dep_onset_s = float(post_peak_times[dep_idx]) if dep_idx is not None else float("nan")
                 else:
                     # Pre-challenge baseline was completely masked; keep net/fold/recruitment/block honestly NaN
                     net_pk = float("nan")

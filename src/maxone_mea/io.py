@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any, Iterable
+import urllib.error
 
 import h5py
 import numpy as np
@@ -257,7 +261,8 @@ def inspect_maxwell_h5(
             n_frames=total_frames,
             duration_s=sum(i.duration_s for i in infos),
             raw_frame_start=ref.raw_frame_start,
-            raw_frame_stop_exclusive=ref.raw_frame_start + total_frames,
+            raw_frame_stop_exclusive=ref.raw_frame_start
+            + sum(int(i.raw_frame_stop_exclusive - i.raw_frame_start) for i in infos),
             frame_numbers_monotonic=all(i.frame_numbers_monotonic for i in infos),
             has_vendor_spikes=any(i.has_vendor_spikes for i in infos),
             vendor_spike_count=sum(i.vendor_spike_count for i in infos),
@@ -534,6 +539,35 @@ def load_recording(
             f"{', '.join(available)}"
         )
     if normalized_reader == "maxwell":
+        env_plugin = os.environ.get("HDF5_PLUGIN_PATH")
+        plugin_target = (
+            Path(env_plugin).expanduser()
+            if env_plugin
+            else (Path.home() / "hdf5_plugin_path_maxwell")
+        )
+        if not plugin_target.is_dir():
+            check_parent = plugin_target.parent
+            while not check_parent.exists() and check_parent != check_parent.parent:
+                check_parent = check_parent.parent
+            if not os.access(check_parent, os.W_OK):
+                uid_tag = getattr(os, "getuid", lambda: 0)()
+                fallback_plugin = Path(tempfile.gettempdir()) / f"hdf5_plugin_path_maxwell_{uid_tag}"
+                fallback_plugin.mkdir(parents=True, exist_ok=True)
+                for cand_dir in (
+                    Path.home() / "hdf5_plugin_path_maxwell",
+                    Path.home() / ".hdf5_plugins",
+                ):
+                    if cand_dir.is_dir():
+                        for lib in cand_dir.iterdir():
+                            if lib.is_file() and lib.suffix.lower() in {".so", ".dylib", ".dll"}:
+                                dst = fallback_plugin / lib.name
+                                if not dst.exists():
+                                    try:
+                                        shutil.copy2(lib, dst)
+                                    except OSError:
+                                        pass
+                os.environ["HDF5_PLUGIN_PATH"] = str(fallback_plugin)
+        needs_custom_filter = False
         with h5py.File(source, "r") as handle:
             datastore = _discover_maxwell_datastore(
                 handle,
@@ -549,6 +583,25 @@ def load_recording(
                     str(_scalar(base["recording_id"])) if "recording_id" in base else "rec0000"
                 )
                 _validate_routed_branches(handle, well=well_val, rec=rec_val, datastore=datastore)
+                raw_ds = base.get("groups/routed/raw")
+            else:
+                raw_ds = handle.get("sig")
+            if raw_ds is not None and hasattr(raw_ds, "id"):
+                try:
+                    dcpl = raw_ds.id.get_create_plist()
+                    needs_custom_filter = any(
+                        dcpl.get_filter(i)[0] >= 256 for i in range(dcpl.get_nfilters())
+                    )
+                except Exception:
+                    needs_custom_filter = True
+        if "install_maxwell_plugin" not in kwargs and not needs_custom_filter:
+            return reader_function(source, **{**kwargs, "install_maxwell_plugin": False})
+        try:
+            return reader_function(source, **kwargs)
+        except (urllib.error.URLError, OSError):
+            if "install_maxwell_plugin" not in kwargs:
+                return reader_function(source, **{**kwargs, "install_maxwell_plugin": False})
+            raise
     return reader_function(source, **kwargs)
 
 

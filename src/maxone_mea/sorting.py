@@ -55,10 +55,13 @@ def _run_configured_sorter(sorter_name: str, recording, output_dir: Path, params
     if sorter_name == "kilosort4":
         effective = {**ss.get_default_sorter_params(sorter_name), **params}
         # KS4 4.1.1 learns universal waveforms from every 25th data batch.
-        if effective["templates_from_data"] and recording.get_num_frames() <= 25 * effective["batch_size"]:
+        templates_from_data = bool(effective.get("templates_from_data", True))
+        batch_size = int(effective.get("batch_size", 60000))
+        n_templates = int(effective.get("n_templates", 6))
+        if templates_from_data and recording.get_num_frames() <= 25 * batch_size:
             warnings.warn(
                 f"Short KS4 input: template learning samples one batch here and needs "
-                f"{effective['n_templates']} spike clips. A sparse excerpt can fail even "
+                f"{n_templates} spike clips. A sparse excerpt can fail even "
                 "with valid input. Use a longer recording for SUA, or select the MUA stages.",
                 UserWarning, stacklevel=2,
             )

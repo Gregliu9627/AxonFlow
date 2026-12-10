@@ -22,6 +22,7 @@ from .clustering import (
 from .intervals import (
     bad_for_recording,
     mask_times_to_intervals,
+    pulse_blank_intervals,
     subtract_bad_intervals,
     total_interval_duration,
 )
@@ -136,6 +137,10 @@ def _baseline_clean_intervals(
     baseline_label: str,
     label_column: str,
     bad_intervals: pd.DataFrame | None,
+    pulses: pd.DataFrame | None = None,
+    pulse_blank_before_ms: float = 0.2,
+    pulse_blank_after_ms: float = 1.5,
+    macro_pulses_only: bool = False,
 ) -> list[tuple[float, float]]:
     if label_column not in events:
         raise ValueError(f"events table lacks baseline label column {label_column!r}")
@@ -144,6 +149,23 @@ def _baseline_clean_intervals(
         & events[label_column].astype(str).eq(str(baseline_label))
     ]
     recording_bad = bad_for_recording(bad_intervals, recording_id)
+    pulse_bad = pulse_blank_intervals(
+        pulses,
+        recording_id,
+        default_before_ms=pulse_blank_before_ms,
+        default_after_ms=pulse_blank_after_ms,
+    )
+    if not pulse_bad.empty:
+        merged_pulse = bad_for_recording(pulse_bad, recording_id)
+        if macro_pulses_only:
+            merged_pulse = merged_pulse.loc[
+                (merged_pulse["stop_s"] - merged_pulse["start_s"]) > 0.025
+            ]
+        if not merged_pulse.empty:
+            parts = [merged_pulse.assign(recording_id=recording_id)]
+            if not recording_bad.empty:
+                parts.append(recording_bad.assign(recording_id=recording_id))
+            recording_bad = bad_for_recording(pd.concat(parts, ignore_index=True), recording_id)
     intervals: list[tuple[float, float]] = []
     for event in selected.sort_values(["start_s", "stop_s"]).itertuples(index=False):
         intervals.extend(
@@ -163,6 +185,7 @@ def _gap_safe_train_features(
     burst_isi_s: float,
     min_burst_spikes: int,
     min_acg_pairs: int = 1,
+    valid_duration_s: float | None = None,
 ) -> dict[str, float | int]:
     segments = [
         np.sort(spike_times[(spike_times >= start) & (spike_times < stop)])
@@ -228,7 +251,11 @@ def _gap_safe_train_features(
     cv2 = np.concatenate(cv2_parts) if cv2_parts else np.asarray([], dtype=float)
     lv = np.concatenate(lv_parts) if lv_parts else np.asarray([], dtype=float)
     median_isi = float(np.median(isi)) if len(isi) else np.nan
-    duration = total_interval_duration(intervals)
+    duration = (
+        float(valid_duration_s)
+        if valid_duration_s is not None
+        else total_interval_duration(intervals)
+    )
     spikes_in_bursts = int(sum(burst_sizes))
     # Scale Laplace pseudocounts proportionally to window widths (0.018 s vs 0.060 s)
     # so zero-count sparse units yield a neutral 1:1 baseline ratio (log2 = 0.0).
@@ -370,6 +397,9 @@ def compute_baseline_activity_features(
     bad_intervals: pd.DataFrame | None = None,
     config: dict[str, Any] | None = None,
     curated_units: pd.DataFrame | None = None,
+    pulses: pd.DataFrame | None = None,
+    pulse_blank_before_ms: float = 0.2,
+    pulse_blank_after_ms: float = 1.5,
 ) -> pd.DataFrame:
     """Compute group-blind activity features from declared baseline only.
 
@@ -455,14 +485,29 @@ def compute_baseline_activity_features(
     for recording_id, recording_units in unit_universe.groupby(
         "recording_id", observed=True
     ):
-        intervals = _baseline_clean_intervals(
+        rate_intervals = _baseline_clean_intervals(
             event_table,
             recording_id=str(recording_id),
             baseline_label=baseline_label,
             label_column=label_column,
             bad_intervals=bad_intervals,
+            pulses=pulses,
+            pulse_blank_before_ms=pulse_blank_before_ms,
+            pulse_blank_after_ms=pulse_blank_after_ms,
+            macro_pulses_only=False,
         )
-        duration = total_interval_duration(intervals)
+        isi_intervals = _baseline_clean_intervals(
+            event_table,
+            recording_id=str(recording_id),
+            baseline_label=baseline_label,
+            label_column=label_column,
+            bad_intervals=bad_intervals,
+            pulses=pulses,
+            pulse_blank_before_ms=pulse_blank_before_ms,
+            pulse_blank_after_ms=pulse_blank_after_ms,
+            macro_pulses_only=True,
+        )
+        duration = total_interval_duration(rate_intervals)
         recording_spikes = spike_table.loc[
             spike_table["recording_id"].eq(str(recording_id))
         ]
@@ -470,14 +515,15 @@ def compute_baseline_activity_features(
             all_times = recording_spikes.loc[
                 recording_spikes["unit_id"].eq(unit_id), "time_s"
             ].to_numpy(float)
-            keep = mask_times_to_intervals(all_times, intervals)
+            keep = mask_times_to_intervals(all_times, rate_intervals)
             times = np.sort(all_times[keep])
             train = _gap_safe_train_features(
                 times,
-                intervals,
+                isi_intervals,
                 burst_isi_s=burst_isi_s,
                 min_burst_spikes=min_burst_spikes,
                 min_acg_pairs=min_acg_pairs,
+                valid_duration_s=duration,
             )
             firing_rate = (
                 float(len(times) / duration) if duration > 0 else np.nan
@@ -489,13 +535,13 @@ def compute_baseline_activity_features(
                 "baseline_label": str(baseline_label),
                 "baseline_scope": "declared_baseline_only",
                 "baseline_valid_duration_s": duration,
-                "baseline_n_clean_intervals": int(len(intervals)),
+                "baseline_n_clean_intervals": int(len(rate_intervals)),
                 "baseline_n_spikes": int(len(times)),
                 "firing_rate_hz": firing_rate,
                 **train,
                 **_baseline_stationarity(
                     times,
-                    intervals,
+                    rate_intervals,
                     n_windows=stationarity_windows,
                     rate_floor_hz=rate_floor_hz,
                 ),

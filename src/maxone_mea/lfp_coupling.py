@@ -33,7 +33,7 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
-from .intervals import bad_for_recording
+from .intervals import bad_for_recording, pulse_blank_intervals
 from .lfp import _get_traces, valid_analysis_windows
 
 PHASE_CONVENTION = (
@@ -319,6 +319,7 @@ def compute_pac(
     recording_id: str | None = None,
     *,
     output_class: str,
+    pulses: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Tort modulation index per event, channel and (phase band, amplitude band).
 
@@ -351,13 +352,26 @@ def compute_pac(
     for name, (low, high) in {**phase_bands, **amplitude_bands}.items():
         if not band_is_valid(fs, low, high):
             raise ValueError(f"PAC band {name} [{low}, {high}) Hz is not valid at fs={fs} Hz")
+    allow_narrow_amp = bool(pac_config.get("allow_narrow_amplitude_band", False))
     for phase_name, (_, phase_high) in phase_bands.items():
-        for amplitude_name, (amplitude_low, _) in amplitude_bands.items():
+        for amplitude_name, (amplitude_low, amplitude_high) in amplitude_bands.items():
             if amplitude_low < phase_high:
                 raise ValueError(
                     f"PAC amplitude band {amplitude_name} starts below the top of phase "
                     f"band {phase_name}; the bands must not overlap"
                 )
+            amp_bw = float(amplitude_high) - float(amplitude_low)
+            min_sideband_bw = 2.0 * float(phase_high)
+            if not allow_narrow_amp and amp_bw < min_sideband_bw - 1e-9:
+                raise ValueError(
+                    f"PAC amplitude band {amplitude_name} [{amplitude_low}, {amplitude_high}) Hz "
+                    f"(bandwidth {amp_bw:g} Hz) is narrower than 2 * f_phase_high "
+                    f"({min_sideband_bw:g} Hz for phase band {phase_name}) and cannot pass "
+                    "the modulation sidebands (Aru et al. 2015). Widen the amplitude band "
+                    "or set allow_narrow_amplitude_band=true to override."
+                )
+    if edge_trim_s < 0.0:
+        raise ValueError("lfp_pac.edge_trim_s must be non-negative")
     if min_window_s <= 2 * edge_trim_s:
         raise ValueError("lfp_pac.min_window_s must exceed twice lfp_pac.edge_trim_s")
 
@@ -367,7 +381,45 @@ def compute_pac(
     )
     subset_ids = [all_ids[index] for index in subset]
     n_channels = len(subset)
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
+    # Build per-channel local mask groups so a single noisy channel's local mask
+    # does not discard clean 20 s PAC windows on unaffected channels.
+    shared_bad = bad_for_recording(bad_intervals, recording_id, ())
+    affected_local: set[str] = set()
+    if bad_intervals is not None and "channel_id" in bad_intervals.columns:
+        loc_rows = bad_intervals.dropna(subset=["channel_id"])
+        if "recording_id" in loc_rows.columns:
+            loc_rows = loc_rows.loc[loc_rows["recording_id"].astype(str) == str(recording_id)]
+        affected_local = set(loc_rows["channel_id"].astype(str))
+    mask_group_map: dict[tuple[tuple[float, float], ...], list[int]] = {}
+    for ch_pos, ch_id in enumerate(subset_ids):
+        ch_mask = (
+            bad_for_recording(bad_intervals, recording_id, (ch_id,))
+            if ch_id in affected_local
+            else shared_bad
+        )
+        key = tuple(ch_mask.itertuples(index=False, name=None))
+        mask_group_map.setdefault(key, []).append(ch_pos)
+    mask_groups: list[tuple[pd.DataFrame, list[int]]] = [
+        (pd.DataFrame(spans, columns=["start_s", "stop_s"]), cols)
+        for spans, cols in mask_group_map.items()
+    ]
+    # Brief stimulus pulse blanks (<25 ms) are masked AFTER continuous Hilbert filtering
+    # instead of shattering 20 s LFP windows; wider merged pulse trains split windows.
+    pulse_bad = pulse_blank_intervals(pulses, recording_id)
+    merged_pulse_bad = (
+        bad_for_recording(pulse_bad, recording_id)
+        if not pulse_bad.empty
+        else pd.DataFrame(columns=["start_s", "stop_s"])
+    )
+    brief_pulse_spans: list[tuple[float, float]] = []
+    macro_pulse_bad = pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+    if not merged_pulse_bad.empty:
+        is_macro = (merged_pulse_bad["stop_s"] - merged_pulse_bad["start_s"]) > 0.025
+        if bool(is_macro.any()):
+            macro_pulse_bad = merged_pulse_bad.loc[is_macro].assign(recording_id=recording_id)
+        brief_df = merged_pulse_bad.loc[~is_macro]
+        brief_pulse_spans = [(float(r.start_s), float(r.stop_s)) for r in brief_df.itertuples(index=False)]
+
     n_frames = recording.get_num_frames()
     trim = int(round(edge_trim_s * fs))
     centers = phase_bin_centers_deg(n_bins)
@@ -377,56 +429,88 @@ def compute_pac(
     profile_rows: list[dict[str, Any]] = []
     for event in events.itertuples(index=False):
         condition = _event_condition(event)
-        windows = _event_windows(
-            event,
-            recording_bad,
-            chunk_s,
-            min_window_s,
-            max_windows,
-            recording_duration_s=n_frames / fs,
-        )
         amp_sum = {pair: np.zeros((n_channels, n_bins)) for pair in pairs}
         count = {phase: np.zeros((n_channels, n_bins)) for phase in phase_bands}
         null_sum = {pair: np.zeros((n_surrogates, n_channels, n_bins)) for pair in pairs}
-        analyzed_s = 0.0
-        n_windows = 0
-        for window_start, window_stop in windows:
-            start_frame = max(0, int(round(window_start * fs)))
-            stop_frame = min(n_frames, int(round(window_stop * fs)))
-            if stop_frame - start_frame <= 2 * trim + 32:
-                continue
-            traces = _get_traces(recording, start_frame, stop_frame)[:, subset]
-            n_kept = traces.shape[0] - 2 * trim
-            bin_index = {
-                phase: phase_bin_index(analytic_phase(traces, fs, low, high)[trim:-trim], n_bins)
-                for phase, (low, high) in phase_bands.items()
-            }
-            amplitudes = {
-                amplitude: analytic_amplitude(traces, fs, low, high)[trim:-trim]
-                for amplitude, (low, high) in amplitude_bands.items()
-            }
-            low_shift = max(1, int(round(0.1 * n_kept)))
-            high_shift = max(low_shift + 1, int(round(0.9 * n_kept)))
-            shifts = rng.integers(low_shift, high_shift, size=n_surrogates)
-            for channel in range(n_channels):
-                for phase in phase_bands:
-                    index = bin_index[phase][:, channel]
-                    count[phase][channel] += np.bincount(index, minlength=n_bins)
-                    for amplitude in amplitude_bands:
-                        values = amplitudes[amplitude][:, channel]
-                        amp_sum[(phase, amplitude)][channel] += np.bincount(
-                            index, weights=values, minlength=n_bins
-                        )
-                        for surrogate, shift in enumerate(shifts):
-                            null_sum[(phase, amplitude)][surrogate, channel] += np.bincount(
-                                index, weights=np.roll(values, int(shift)), minlength=n_bins
+        analyzed_s_by_ch = np.zeros(n_channels, dtype=float)
+        n_windows_by_ch = np.zeros(n_channels, dtype=int)
+        for group_bad, group_ch_positions in mask_groups:
+            eff_bad = group_bad
+            if not macro_pulse_bad.empty:
+                parts_b = [macro_pulse_bad]
+                if not eff_bad.empty:
+                    parts_b.append(eff_bad.assign(recording_id=recording_id))
+                eff_bad = bad_for_recording(pd.concat(parts_b, ignore_index=True), recording_id)
+            windows = _event_windows(
+                event,
+                eff_bad,
+                chunk_s,
+                min_window_s,
+                max_windows,
+                recording_duration_s=n_frames / fs,
+            )
+            group_rec_cols = [subset[pos] for pos in group_ch_positions]
+            for window_start, window_stop in windows:
+                start_frame = max(0, int(round(window_start * fs)))
+                stop_frame = min(n_frames, int(round(window_stop * fs)))
+                if stop_frame - start_frame <= 2 * trim + 32:
+                    continue
+                traces = _get_traces(recording, start_frame, stop_frame)[:, group_rec_cols]
+                n_kept_raw = traces.shape[0] - 2 * trim
+                kept_mask = np.ones(n_kept_raw, dtype=bool)
+                if brief_pulse_spans:
+                    k_start = start_frame + trim
+                    k_stop = stop_frame - trim
+                    for ps, pe in brief_pulse_spans:
+                        pf0 = int(np.floor(ps * fs))
+                        pf1 = int(np.ceil(pe * fs))
+                        if pf1 <= k_start:
+                            continue
+                        if pf0 >= k_stop:
+                            break
+                        lo = max(0, pf0 - k_start)
+                        hi = min(n_kept_raw, pf1 - k_start)
+                        if hi > lo:
+                            kept_mask[lo:hi] = False
+                n_kept = int(np.count_nonzero(kept_mask))
+                if n_kept <= 32:
+                    continue
+                trim_slice = slice(trim, -trim if trim > 0 else None)
+                bin_index = {
+                    phase: phase_bin_index(analytic_phase(traces, fs, low, high)[trim_slice][kept_mask], n_bins)
+                    for phase, (low, high) in phase_bands.items()
+                }
+                amplitudes = {
+                    amplitude: analytic_amplitude(traces, fs, low, high)[trim_slice][kept_mask]
+                    for amplitude, (low, high) in amplitude_bands.items()
+                }
+                low_shift = max(1, int(round(0.1 * n_kept)))
+                high_shift = max(low_shift + 1, int(round(0.9 * n_kept)))
+                shifts_by_ch = rng.integers(
+                    low_shift, high_shift, size=(len(group_ch_positions), n_surrogates)
+                )
+                for local_idx, channel in enumerate(group_ch_positions):
+                    ch_shifts = shifts_by_ch[local_idx]
+                    for phase in phase_bands:
+                        index = bin_index[phase][:, local_idx]
+                        count[phase][channel] += np.bincount(index, minlength=n_bins)
+                        for amplitude in amplitude_bands:
+                            values = amplitudes[amplitude][:, local_idx]
+                            amp_sum[(phase, amplitude)][channel] += np.bincount(
+                                index, weights=values, minlength=n_bins
                             )
-            analyzed_s += n_kept / fs
-            n_windows += 1
-        estimable = analyzed_s >= min_total_s
+                            for surrogate, shift in enumerate(ch_shifts):
+                                null_sum[(phase, amplitude)][surrogate, channel] += np.bincount(
+                                    index, weights=np.roll(values, int(shift)), minlength=n_bins
+                                )
+                    analyzed_s_by_ch[channel] += n_kept / fs
+                    n_windows_by_ch[channel] += 1
         for phase, amplitude in pairs:
             for channel in range(n_channels):
                 counts = count[phase][channel]
+                ch_analyzed_s = float(analyzed_s_by_ch[channel])
+                ch_n_windows = int(n_windows_by_ch[channel])
+                ch_estimable = ch_analyzed_s >= min_total_s
                 base = {
                     "recording_id": recording_id,
                     "event_id": event.event_id,
@@ -436,10 +520,10 @@ def compute_pac(
                     "amplitude_band": amplitude,
                     "output_class": output_class,
                 }
-                if not estimable or not np.all(counts > 0):
+                if not ch_estimable or not np.all(counts > 0):
                     pac_rows.append(
-                        {**base, "modulation_index": np.nan, "n_windows": n_windows,
-                         "analyzed_s": analyzed_s, "estimable": False, "bimodal": False,
+                        {**base, "modulation_index": np.nan, "n_windows": ch_n_windows,
+                         "analyzed_s": ch_analyzed_s, "estimable": False, "bimodal": False,
                          "n_surrogates": 0}
                     )
                     continue
@@ -457,8 +541,8 @@ def compute_pac(
                         "modulation_index": observed,
                         **_surrogate_summary(observed, null),
                         **preferred_phase_from_profile(profile),
-                        "n_windows": n_windows,
-                        "analyzed_s": analyzed_s,
+                        "n_windows": ch_n_windows,
+                        "analyzed_s": ch_analyzed_s,
                         "estimable": True,
                     }
                 )
@@ -614,6 +698,8 @@ def compute_spike_field(
     max_windows = spike_field_config.get("max_windows_per_event")
     equal_n_resamples = int(spike_field_config.get("equal_n_resamples", 50))
     rng = np.random.default_rng(int(spike_field_config.get("random_seed", 20260715)))
+    if edge_trim_s < 0.0:
+        raise ValueError("spike_field.edge_trim_s must be non-negative")
     if min_window_s <= 2 * edge_trim_s:
         raise ValueError("spike_field.min_window_s must exceed twice spike_field.edge_trim_s")
 
@@ -671,9 +757,17 @@ def compute_spike_field(
             last_s = (stop_frame - trim) / fs
             low_shift = max(1, int(round(0.1 * n_kept)))
             high_shift = max(low_shift + 1, int(round(0.9 * n_kept)))
-            shifts = rng.integers(low_shift, high_shift, size=n_surrogates)
+            unit_shifts = (
+                {
+                    u: rng.integers(low_shift, high_shift, size=n_surrogates)
+                    for u in unit_channel
+                }
+                if n_surrogates
+                else {}
+            )
+            trim_slice = slice(trim, -trim if trim > 0 else None)
             for band, (low, high) in bands.items():
-                band_phase = analytic_phase(traces, fs, low, high)[trim:-trim]
+                band_phase = analytic_phase(traces, fs, low, high)[trim_slice]
                 for unit, channel in unit_channel.items():
                     times = spike_times[unit]
                     inside = times[np.searchsorted(times, first_s) : np.searchsorted(times, last_s)]
@@ -686,7 +780,8 @@ def compute_spike_field(
                     key = (event.event_id, unit, band)
                     phases.setdefault(key, []).append(series[frames])
                     if n_surrogates:
-                        shifted = series[(frames[None, :] + shifts[:, None]) % n_kept]
+                        u_shifts = unit_shifts[unit]
+                        shifted = series[(frames[None, :] + u_shifts[:, None]) % n_kept]
                         null_resultant[key] = null_resultant.get(
                             key, np.zeros(n_surrogates, dtype=complex)
                         ) + np.exp(1j * shifted).sum(axis=1)

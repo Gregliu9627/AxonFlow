@@ -161,7 +161,10 @@ def _measure_all_recordings(
             retained_channel_ids=good_ch,
         )
         rec_ev = bundle.events.loc[bundle.events["recording_id"].astype(str) == rec_id].sort_values("start_s")
-        measured = clock.measure_spike_trains(trains, rec_ev)
+        unit_ch_map = bundle.unit_channel_map(rec_id)
+        measured = clock.measure_spike_trains(
+            trains, rec_ev, entity_channels=unit_ch_map or None
+        )
         unit_tables.append(measured)
         stationarity_rows.append(anchor.audit_stationarity(clock, trains))
         viability_rows.append(
@@ -180,6 +183,45 @@ def _measure_all_recordings(
             pooled, value_columns=("firing_rate_hz", "burst_rate_per_min")
         )
     return pooled, stationarity_rows, viability_rows
+
+
+def _classify_endpoint_tier(endpoint: str) -> str:
+    ep = str(endpoint)
+    if ep.endswith(
+        (
+            "_log2fc_vs_baseline",
+            "_delta_vs_baseline",
+            "_ratio_vs_baseline",
+            "_detrended_log2fc",
+            "_detrended_delta",
+            "_within_entity_scaled",
+        )
+    ):
+        return "secondary_transform"
+    return "primary"
+
+
+def _bh_adjust_by_tier(df: pd.DataFrame, *, viability_mask: pd.Series | None = None) -> pd.DataFrame:
+    from ..group import _bh_adjust
+
+    out = df.copy()
+    if out.empty or "p_value" not in out.columns:
+        return out
+    out["endpoint_tier"] = [
+        _classify_endpoint_tier(ep) for ep in out["endpoint"].astype(str)
+    ]
+    out["fdr_q_value"] = np.nan
+    viab_flags = (
+        viability_mask.to_numpy(bool)
+        if viability_mask is not None
+        else np.zeros(len(out), dtype=bool)
+    )
+    for is_viab in (False, True):
+        for tier in ("primary", "secondary_transform"):
+            sel = (viab_flags == is_viab) & (out["endpoint_tier"].to_numpy(str) == tier)
+            if np.any(sel):
+                out.loc[sel, "fdr_q_value"] = _bh_adjust(out.loc[sel, "p_value"])
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -319,17 +361,14 @@ def _run_washin_washout(
             if zero_anchor_mask.any():
                 stats_df.loc[zero_anchor_mask, "p_value"] = np.nan
                 stats_df.loc[zero_anchor_mask, "test_status"] = "excluded_algebraic_detrend_anchor"
-        # Isolate positive-control viability contrasts into their own BH-FDR family so
-        # guaranteed-tiny High-K+ p-values never distort primary pharmacology q-values.
+        # Isolate positive-control viability contrasts AND separate raw primary endpoints
+        # from derived secondary transforms (*_log2fc_vs_baseline, *_delta_vs_baseline)
+        # so redundant transforms of the same firing rate never penalize primary BH-FDR 3x.
         viab_mask = (
             stats_df["reference"].astype(str).isin(viab_phases)
             | stats_df["comparison"].astype(str).isin(viab_phases)
         )
-        stats_df["fdr_q_value"] = np.nan
-        if (~viab_mask).any():
-            stats_df.loc[~viab_mask, "fdr_q_value"] = _bh_adjust(stats_df.loc[~viab_mask, "p_value"])
-        if viab_mask.any():
-            stats_df.loc[viab_mask, "fdr_q_value"] = _bh_adjust(stats_df.loc[viab_mask, "p_value"])
+        stats_df = _bh_adjust_by_tier(stats_df, viability_mask=viab_mask)
     stat_audit_df = pd.DataFrame(stat_rows)
     viab_df = pd.DataFrame(viab_rows)
 
@@ -363,7 +402,7 @@ def _run_washin_washout(
                 did_parts.append(did_tbl)
         if did_parts:
             did_all = pd.concat(did_parts, ignore_index=True)
-            did_all["fdr_q_value"] = _bh_adjust(did_all["p_value"])
+            did_all = _bh_adjust_by_tier(did_all)
             _write_pair(out_dir, "vehicle_did_statistics", did_all)
             did_executed = bool(
                 ((did_all["n_vehicle_subjects"] > 0) & (did_all["n_treatment_subjects"] > 0)).any()
@@ -407,10 +446,34 @@ def _run_dose_response(
     minimum_n_for_test: int = 6,
 ) -> dict[str, Any]:
     unit_df, stat_rows, _ = _measure_all_recordings(bundle)
-    # Attach concentration_nM from events only when the column exists
+    # Attach concentration_nM from events only when the column exists; fill verified
+    # baseline events with 0.0 nM when positive doses carry concentration_nM.
     if "concentration_nM" in bundle.events.columns:
-        conc_map = bundle.events[["recording_id", "event_id", "concentration_nM"]].drop_duplicates()
-        unit_df = unit_df.merge(conc_map, on=["recording_id", "event_id"], how="left")
+        conc_ev = bundle.events[["recording_id", "event_id", "concentration_nM"]].drop_duplicates().copy()
+        conc_num = pd.to_numeric(conc_ev["concentration_nM"], errors="coerce")
+        if (conc_num > 0).any():
+            role_ev = (
+                bundle.events["role"].astype(str).str.strip().str.lower()
+                if "role" in bundle.events.columns
+                else pd.Series("", index=bundle.events.index)
+            )
+            ph_ev = (
+                bundle.events["phase"].astype(str).str.strip().str.lower()
+                if "phase" in bundle.events.columns
+                else bundle.events["condition"].astype(str).str.strip().str.lower()
+            )
+            base_ev_keys = set(
+                zip(
+                    bundle.events.loc[role_ev.eq("baseline") | ph_ev.str.startswith("baseline"), "recording_id"].astype(str),
+                    bundle.events.loc[role_ev.eq("baseline") | ph_ev.str.startswith("baseline"), "event_id"].astype(str),
+                )
+            )
+            is_base_conc = [
+                (str(r), str(e)) in base_ev_keys
+                for r, e in zip(conc_ev["recording_id"], conc_ev["event_id"], strict=True)
+            ]
+            conc_ev.loc[np.asarray(is_base_conc, dtype=bool) & conc_num.isna(), "concentration_nM"] = 0.0
+        unit_df = unit_df.merge(conc_ev, on=["recording_id", "event_id"], how="left")
     else:
         unit_df["concentration_nM"] = np.nan
 
@@ -468,18 +531,12 @@ def _run_dose_response(
             ("viability", "high_k", "kcl")
         ):
             viab_dose_phases.add(ph_val)
-    if not stats_df.empty and viab_dose_phases:
-        from ..group import _bh_adjust
-
+    if not stats_df.empty:
         viab_m = (
             stats_df["reference"].astype(str).isin(viab_dose_phases)
             | stats_df["comparison"].astype(str).isin(viab_dose_phases)
         )
-        stats_df["fdr_q_value"] = np.nan
-        if (~viab_m).any():
-            stats_df.loc[~viab_m, "fdr_q_value"] = _bh_adjust(stats_df.loc[~viab_m, "p_value"])
-        if viab_m.any():
-            stats_df.loc[viab_m, "fdr_q_value"] = _bh_adjust(stats_df.loc[viab_m, "p_value"])
+        stats_df = _bh_adjust_by_tier(stats_df, viability_mask=viab_m)
     dose_phases = [p for p in phases_ordered if p not in non_dose_phases]
 
     # Per-subject Spearman monotonic dose trend on log2FC across baseline + escalating dose levels only
@@ -526,15 +583,19 @@ def _run_dose_response(
         for skey, sgrp in mono_groups:
             skey_t = skey if isinstance(skey, tuple) else (skey,)
             f_rhos = sgrp["spearman_dose_rho"].dropna().to_numpy(float)
+            n_nonzero = int(np.sum(np.abs(f_rhos) > 1e-12))
             if len(f_rhos) >= eff_min_n:
-                if np.any(np.abs(f_rhos) > 1e-12):
+                if n_nonzero >= eff_min_n:
                     from ..downstream.inference import _wilcoxon_two_sided_exact_ties
 
                     sp = _wilcoxon_two_sided_exact_ties(f_rhos)
                     sst = "tested_wilcoxon_vs_zero"
-                else:
+                elif n_nonzero == 0:
                     sp = 1.0
                     sst = "tested_wilcoxon_all_zero_ties"
+                else:
+                    sp = float("nan")
+                    sst = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
             else:
                 sp = float("nan")
                 sst = f"descriptive_underpowered_n<{eff_min_n}"
@@ -562,11 +623,37 @@ def _run_dose_response(
     # where half-maximal log2FC on a full inhibitor corresponds to ~IC90-IC95).
     ec50_nM: float | None = None
     hill_r2: float | None = None
+    hill_primary_stratum: str | None = None
     strata_hill_fits: list[dict[str, Any]] = []
     if "concentration_nM" in subj_df.columns:
         dose_only = subj_df.loc[subj_df["analysis_label"].astype(str).isin(phase_order_idx)].copy()
         dose_only["_conc"] = pd.to_numeric(dose_only["concentration_nM"], errors="coerce")
-        if {"firing_rate_hz", "firing_rate_hz_baseline"} <= set(dose_only.columns):
+        base_phase_lbl = dose_phases[0] if dose_phases else (phases_ordered[0] if phases_ordered else None)
+        use_mean_rate = False
+        if (
+            "firing_rate_hz_mean" in dose_only.columns
+            and base_phase_lbl is not None
+            and "firing_rate_hz" in dose_only.columns
+        ):
+            base_rows_d = dose_only.loc[dose_only["analysis_label"].astype(str) == str(base_phase_lbl)]
+            med_b = pd.to_numeric(base_rows_d["firing_rate_hz"], errors="coerce").median()
+            mean_b = pd.to_numeric(base_rows_d["firing_rate_hz_mean"], errors="coerce").median()
+            if (not np.isfinite(med_b) or float(med_b) <= 0.05) and np.isfinite(mean_b) and float(mean_b) > 0.05:
+                use_mean_rate = True
+        if use_mean_rate and base_phase_lbl is not None:
+            key_cols_b = ["inference_unit_id"] + [
+                c for c in ("group", "treatment_arm") if c in dose_only.columns
+            ]
+            base_m = (
+                dose_only.loc[dose_only["analysis_label"].astype(str) == str(base_phase_lbl), [*key_cols_b, "firing_rate_hz_mean"]]
+                .rename(columns={"firing_rate_hz_mean": "_r_base_mean"})
+                .drop_duplicates(subset=key_cols_b)
+            )
+            dose_only = dose_only.merge(base_m, on=key_cols_b, how="left")
+            r_cur = pd.to_numeric(dose_only["firing_rate_hz_mean"], errors="coerce")
+            r_base = pd.to_numeric(dose_only["_r_base_mean"], errors="coerce")
+            dose_only["_y"] = np.where(r_base.notna() & (r_base >= 0), (r_cur - r_base) / (r_base + 0.05), np.nan)
+        elif {"firing_rate_hz", "firing_rate_hz_baseline"} <= set(dose_only.columns):
             r_cur = pd.to_numeric(dose_only["firing_rate_hz"], errors="coerce")
             r_base = pd.to_numeric(dose_only["firing_rate_hz_baseline"], errors="coerce")
             dose_only["_y"] = np.where(r_base.notna() & (r_base >= 0), (r_cur - r_base) / (r_base + 0.05), np.nan)
@@ -582,10 +669,16 @@ def _run_dose_response(
         )
         for skey, sgrp in hill_groups:
             skey_t = skey if isinstance(skey, tuple) else (skey,)
+            stratum_label = (
+                ";".join(f"{c}={v}" for c, v in zip(hill_strata_cols, skey_t, strict=True))
+                if hill_strata_cols
+                else "all"
+            )
             med_by_conc = sgrp.groupby("_conc", observed=True)["_y"].median().sort_index()
             fit_ec50: float | None = None
             fit_r2: float | None = None
             fit_hill_n: float | None = None
+            fit_ec50_log10_se: float | None = None
             boundary_hit = False
             if len(med_by_conc) >= 4:
                 try:
@@ -604,37 +697,53 @@ def _run_dose_response(
                     hi_ec50 = float(lx.max()) + 1.0
                     p0 = [top_init, float(np.median(lx)), 1.0]
                     bounds = ([-1.05, lo_ec50, 0.2], [np.inf, hi_ec50, 5.0])
-                    popt, _ = curve_fit(_hill_3pl, lx, yy, p0=p0, bounds=bounds, maxfev=5000)
+                    popt, pcov = curve_fit(_hill_3pl, lx, yy, p0=p0, bounds=bounds, maxfev=5000)
                     pred = _hill_3pl(lx, *popt)
                     ss_tot = float(np.sum((yy - np.mean(yy)) ** 2))
                     r2_val = 1.0 - float(np.sum((yy - pred) ** 2)) / ss_tot if ss_tot > 0 else float("nan")
                     boundary_hit = bool(
                         abs(float(popt[1]) - lo_ec50) <= 1e-3
                         or abs(float(popt[1]) - hi_ec50) <= 1e-3
+                        or abs(float(popt[2]) - 0.2) <= 1e-3
+                        or abs(float(popt[2]) - 5.0) <= 1e-3
+                        or abs(float(popt[0]) - (-1.05)) <= 1e-3
                     )
                     if np.isfinite(r2_val) and r2_val >= 0.5 and not boundary_hit:
                         fit_ec50 = float(10.0 ** popt[1])
                         fit_r2 = float(r2_val)
                         fit_hill_n = float(popt[2])
+                        if pcov is not None and pcov.shape == (3, 3) and np.isfinite(pcov[1, 1]) and pcov[1, 1] >= 0:
+                            fit_ec50_log10_se = float(np.sqrt(pcov[1, 1]))
                 except Exception:
                     fit_ec50 = None
                     fit_r2 = None
                     fit_hill_n = None
+                    fit_ec50_log10_se = None
             strata_hill_fits.append(
                 {
                     **dict(zip(hill_strata_cols, [str(v) for v in skey_t])),
+                    "stratum_label": stratum_label,
+                    "n_subjects": int(sgrp["inference_unit_id"].nunique()),
                     "n_positive_concentrations": int(len(med_by_conc)),
                     "hill_model": "3pl_baseline_anchored_linear_relative",
+                    "rate_basis": "firing_rate_hz_mean" if use_mean_rate else "firing_rate_hz",
                     "hill_ec50_nM": fit_ec50,
+                    "ec50_log10_se": fit_ec50_log10_se,
                     "hill_n": fit_hill_n,
                     "hill_r2": fit_r2,
                     "hill_boundary_hit": boundary_hit,
                 }
             )
-            if ec50_nM is None and fit_ec50 is not None:
+            is_vehicle_stratum = "treatment_arm=Vehicle" in stratum_label or "treatment_arm=vehicle" in stratum_label.lower()
+            if fit_ec50 is not None and (
+                ec50_nM is None or (hill_primary_stratum is not None and "treatment_arm=vehicle" in hill_primary_stratum.lower() and not is_vehicle_stratum)
+            ):
                 ec50_nM = fit_ec50
                 hill_r2 = fit_r2
+                hill_primary_stratum = stratum_label
 
+    if strata_hill_fits:
+        _write_pair(out_dir, "strata_hill_fits", pd.DataFrame(strata_hill_fits))
     _write_pair(out_dir, "unit_dose_features", unit_df)
     _write_pair(out_dir, "subject_dose_summary", subj_df)
     _write_pair(out_dir, "dose_vs_baseline_statistics", stats_df)
@@ -661,6 +770,7 @@ def _run_dose_response(
         "monotonicity_test_status": mono_status,
         "hill_ec50_nM": ec50_nM,
         "hill_r2": hill_r2,
+        "hill_primary_stratum": hill_primary_stratum,
         "strata_hill_fits": strata_hill_fits,
         "figures": figs,
     }
@@ -764,7 +874,11 @@ def _run_blocker_challenge(
             retained_channel_ids=good_ch,
         )
         k_ext = ChallengeKineticsExtractor(clock, bin_s=10.0)
-        tc, ek, rk = k_ext.extract(bundle.unit_spike_trains(rid), bundle.events)
+        tc, ek, rk = k_ext.extract(
+            bundle.unit_spike_trains(rid),
+            bundle.events,
+            entity_channels=bundle.unit_channel_map(rid) or None,
+        )
         tc_all.append(tc)
         kin_ent_all.append(ek)
         kin_rec_all.append(rk)
@@ -794,7 +908,11 @@ def _run_blocker_challenge(
             else ("group" if subj_df["group"].astype(str).nunique() >= 2 else None)
         )
         if compare_col is not None:
-            from ..downstream.inference import _hedges_g
+            from ..downstream.inference import (
+                _hedges_g,
+                _stratified_partially_paired_permutation_p,
+                _wilcoxon_two_sided_exact_ties,
+            )
             from ..group import _bh_adjust
 
             levels = sorted(subj_df[compare_col].astype(str).unique())
@@ -813,6 +931,7 @@ def _run_blocker_challenge(
             strata_cols = ["analysis_label"]
             if compare_col == "treatment_arm" and "group" in subj_df.columns and subj_df["group"].astype(str).nunique() > 1:
                 strata_cols.append("group")
+            eff_min_n = max(4, int(minimum_n_for_test))
             for strata_keys, ph_sub in subj_df.groupby(strata_cols, sort=False, observed=True):
                 if not isinstance(strata_keys, tuple):
                     strata_keys = (strata_keys,)
@@ -823,15 +942,84 @@ def _run_blocker_challenge(
                     else {}
                 )
                 for comp_lvl in [lvl for lvl in levels if lvl != ref_lvl]:
+                    ref_rows_c = ph_sub.loc[ph_sub[compare_col].astype(str) == ref_lvl]
+                    comp_rows_c = ph_sub.loc[ph_sub[compare_col].astype(str) == comp_lvl]
                     for ep in cand_eps:
-                        x = pd.to_numeric(ph_sub.loc[ph_sub[compare_col].astype(str) == ref_lvl, ep], errors="coerce").dropna().to_numpy(float)
-                        y = pd.to_numeric(ph_sub.loc[ph_sub[compare_col].astype(str) == comp_lvl, ep], errors="coerce").dropna().to_numpy(float)
-                        if len(x) >= max(4, int(minimum_n_for_test)) and len(y) >= max(4, int(minimum_n_for_test)):
-                            p_val = float(stats.mannwhitneyu(y, x, alternative="two-sided").pvalue)
-                            t_status = "tested_mannwhitney_independent"
+                        ref_s = (
+                            ref_rows_c[["inference_unit_id", ep]]
+                            .assign(_v=pd.to_numeric(ref_rows_c[ep], errors="coerce"))
+                            .dropna(subset=["_v"])
+                            .groupby("inference_unit_id", observed=True)["_v"]
+                            .mean()
+                        )
+                        comp_s = (
+                            comp_rows_c[["inference_unit_id", ep]]
+                            .assign(_v=pd.to_numeric(comp_rows_c[ep], errors="coerce"))
+                            .dropna(subset=["_v"])
+                            .groupby("inference_unit_id", observed=True)["_v"]
+                            .mean()
+                        )
+                        x = ref_s.to_numpy(float)
+                        y = comp_s.to_numpy(float)
+                        shared_u = sorted(set(ref_s.index.astype(str)) & set(comp_s.index.astype(str)))
+                        unpaired_r = sorted(set(ref_s.index.astype(str)) - set(shared_u))
+                        unpaired_c = sorted(set(comp_s.index.astype(str)) - set(shared_u))
+                        n_paired_c = len(shared_u)
+                        if n_paired_c > 0 and not unpaired_r and not unpaired_c:
+                            diffs_c = comp_s.loc[shared_u].to_numpy(float) - ref_s.loc[shared_u].to_numpy(float)
+                            n_nz_c = int(np.count_nonzero(np.abs(diffs_c) > 1e-12))
+                            if n_paired_c < eff_min_n:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_n<{eff_min_n}"
+                            elif n_nz_c == 0:
+                                p_val = 1.0
+                                t_status = "tested_wilcoxon_paired_all_zero_ties"
+                            elif n_nz_c < eff_min_n:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
+                            else:
+                                p_val = _wilcoxon_two_sided_exact_ties(diffs_c)
+                                t_status = "tested_wilcoxon_paired"
+                            med_diff_c = float(np.median(diffs_c))
+                        elif n_paired_c > 0 and unpaired_r and unpaired_c:
+                            if min(len(x), len(y)) >= eff_min_n:
+                                p_val = _stratified_partially_paired_permutation_p(
+                                    ref_s.loc[shared_u].to_numpy(float),
+                                    comp_s.loc[shared_u].to_numpy(float),
+                                    ref_s.loc[unpaired_r].to_numpy(float),
+                                    comp_s.loc[unpaired_c].to_numpy(float),
+                                    n_perm=9999,
+                                    seed=engine.random_seed,
+                                )
+                                t_status = "tested_stratified_permutation_partially_paired"
+                            else:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_n<{eff_min_n}"
+                            med_diff_c = float(np.median(y) - np.median(x))
+                        elif n_paired_c > 0:
+                            diffs_c = comp_s.loc[shared_u].to_numpy(float) - ref_s.loc[shared_u].to_numpy(float)
+                            n_nz_c = int(np.count_nonzero(np.abs(diffs_c) > 1e-12))
+                            if n_paired_c < eff_min_n:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_n<{eff_min_n}"
+                            elif n_nz_c == 0:
+                                p_val = 1.0
+                                t_status = "tested_wilcoxon_paired_all_zero_ties"
+                            elif n_nz_c < eff_min_n:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_nonzero_n<{eff_min_n}"
+                            else:
+                                p_val = _wilcoxon_two_sided_exact_ties(diffs_c)
+                                t_status = "tested_wilcoxon_paired_unpaired_excluded"
+                            med_diff_c = float(np.median(diffs_c))
                         else:
-                            p_val = np.nan
-                            t_status = f"descriptive_underpowered_n<{max(4, int(minimum_n_for_test))}"
+                            if len(x) >= eff_min_n and len(y) >= eff_min_n:
+                                p_val = float(stats.mannwhitneyu(y, x, alternative="two-sided").pvalue)
+                                t_status = "tested_mannwhitney_independent"
+                            else:
+                                p_val = np.nan
+                                t_status = f"descriptive_underpowered_n<{eff_min_n}"
+                            med_diff_c = float(np.median(y) - np.median(x)) if (len(x) and len(y)) else np.nan
                         stat_rows_c.append(
                             {
                                 "phase": ph_lbl,
@@ -842,9 +1030,10 @@ def _run_blocker_challenge(
                                 "endpoint": ep,
                                 "n_reference_subjects": len(x),
                                 "n_comparison_subjects": len(y),
+                                "n_paired_subjects": n_paired_c,
                                 "reference_median": float(np.median(x)) if len(x) else np.nan,
                                 "comparison_median": float(np.median(y)) if len(y) else np.nan,
-                                "median_difference": float(np.median(y) - np.median(x)) if (len(x) and len(y)) else np.nan,
+                                "median_difference": med_diff_c,
                                 "hedges_g": _hedges_g(y, x) if (len(x) >= 2 and len(y) >= 2) else np.nan,
                                 "p_value": p_val,
                                 "test_status": t_status,
@@ -1091,10 +1280,7 @@ def _run_cohort_compare(
                 f"{target_groups}; available treatment arms: {all_arms}"
             )
         if did_parts:
-            from ..group import _bh_adjust
-
-            did_all = pd.concat(did_parts, ignore_index=True)
-            did_all["fdr_q_value"] = _bh_adjust(did_all["p_value"])
+            did_all = _bh_adjust_by_tier(pd.concat(did_parts, ignore_index=True))
             _write_pair(out_dir, "vehicle_did_statistics", did_all)
             did_executed = bool(
                 ((did_all["n_vehicle_subjects"] > 0) & (did_all["n_treatment_subjects"] > 0)).any()

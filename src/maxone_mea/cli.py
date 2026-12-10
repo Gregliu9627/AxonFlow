@@ -1242,6 +1242,15 @@ def cluster_baseline_activity_command(
         str,
         typer.Option("--label-column"),
     ] = "phase",
+    pulse_paths: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--pulses",
+            exists=True,
+            readable=True,
+            help="Optional: repeat for each recording's stim_pulses.parquet so baseline test pulses are subtracted.",
+        ),
+    ] = None,
     config: ConfigOption = DEFAULT_CONFIG_PATH,
 ) -> None:
     """Fit group-blind SUA activity phenotypes from declared baseline only."""
@@ -1252,6 +1261,13 @@ def cluster_baseline_activity_command(
     }
     spikes = _read_many_tables(spike_paths)
     bad_intervals = _read_many_tables(bad_interval_paths)
+    resolved_pulse_paths: list[Path] = list(pulse_paths or [])
+    if not resolved_pulse_paths and bad_interval_paths:
+        for bi_path in bad_interval_paths:
+            sib = _resolve_pulses_path(None, bad_intervals_path=bi_path)
+            if sib is not None and sib not in resolved_pulse_paths:
+                resolved_pulse_paths.append(sib)
+    pulses_df = _read_many_tables(resolved_pulse_paths) if resolved_pulse_paths else None
     events = read_table(events_path)
     recordings = read_table(recordings_path)
     curated_units: pd.DataFrame | None = None
@@ -1272,6 +1288,7 @@ def cluster_baseline_activity_command(
         bad_intervals=bad_intervals,
         config=activity_cfg,
         curated_units=curated_units,
+        pulses=pulses_df,
     )
     result = cluster_baseline_activity(
         features,
@@ -1298,6 +1315,7 @@ def cluster_baseline_activity_command(
             events_path,
             *spike_paths,
             *(bad_interval_paths or []),
+            *resolved_pulse_paths,
             *(unit_quality_paths or []),
         ],
         config={
@@ -1416,6 +1434,15 @@ def cluster_hierarchical_taxonomy_command(
         str,
         typer.Option("--label-column"),
     ] = "phase",
+    pulse_paths: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--pulses",
+            exists=True,
+            readable=True,
+            help="Optional: repeat for each recording's stim_pulses.parquet so baseline test pulses are subtracted.",
+        ),
+    ] = None,
     config: ConfigOption = DEFAULT_CONFIG_PATH,
 ) -> None:
     """Fit the two-level taxonomy: W strata (verbatim) x within-stratum activity.
@@ -1458,6 +1485,13 @@ def cluster_hierarchical_taxonomy_command(
         waveform_inputs = list(waveform_table_paths or [])
     spikes = _read_many_tables(spike_paths)
     bad_intervals = _read_many_tables(bad_interval_paths)
+    resolved_pulse_paths: list[Path] = list(pulse_paths or [])
+    if not resolved_pulse_paths and bad_interval_paths:
+        for bi_path in bad_interval_paths:
+            sib = _resolve_pulses_path(None, bad_intervals_path=bi_path)
+            if sib is not None and sib not in resolved_pulse_paths:
+                resolved_pulse_paths.append(sib)
+    pulses_df = _read_many_tables(resolved_pulse_paths) if resolved_pulse_paths else None
     events = read_table(events_path)
     recordings = read_table(recordings_path)
     curated_units: pd.DataFrame | None = None
@@ -1478,6 +1512,7 @@ def cluster_hierarchical_taxonomy_command(
         bad_intervals=bad_intervals,
         config=taxonomy_cfg,
         curated_units=curated_units,
+        pulses=pulses_df,
     )
     result = cluster_hierarchical_taxonomy(
         features,
@@ -3048,6 +3083,30 @@ def unit_features_command(
         pulses_path, bad_intervals_path=bad_intervals_path, output_dir=output_dir
     )
     pulses_df = read_table(resolved_pulses_path) if resolved_pulses_path else None
+    unit_channels: dict[str, str] = {}
+    if quality_metrics_path is not None:
+        wf_sibling = quality_metrics_path.parent / "unit_waveform_features.parquet"
+        if wf_sibling.exists():
+            try:
+                wf_df = pd.read_parquet(wf_sibling)
+                if {"unit_id", "main_channel_id"}.issubset(wf_df.columns):
+                    for uid_v, ch_v in zip(
+                        wf_df["unit_id"].astype(str), wf_df["main_channel_id"], strict=True
+                    ):
+                        if pd.notna(ch_v) and str(ch_v).strip():
+                            unit_channels[uid_v] = str(ch_v).strip()
+            except Exception:
+                pass
+        if not unit_channels:
+            qm_df = pd.read_parquet(quality_metrics_path)
+            for ch_col in ("main_channel_id", "extremum_channel_id", "channel_id"):
+                if {"unit_id", ch_col}.issubset(qm_df.columns):
+                    for uid_v, ch_v in zip(
+                        qm_df["unit_id"].astype(str), qm_df[ch_col], strict=True
+                    ):
+                        if pd.notna(ch_v) and str(ch_v).strip():
+                            unit_channels[uid_v] = str(ch_v).strip()
+                    break
     features, spikes = unit_condition_features(
         sorting,
         events,
@@ -3056,6 +3115,7 @@ def unit_features_command(
         sorting_duration_s=sorting_duration_s,
         bad_intervals=bad_intervals,
         pulses=pulses_df,
+        unit_channels=unit_channels or None,
     )
     output_dir = _mkdir(output_dir)
     features_file = output_dir / "unit_condition_features.parquet"
@@ -3103,11 +3163,61 @@ def network_command(
     pulses_path: Annotated[
         Path | None, typer.Option("--pulses", exists=True, readable=True)
     ] = None,
+    include_duplicate_candidates: Annotated[
+        bool,
+        typer.Option(
+            "--include-duplicate-candidates",
+            help="Include units flagged duplicate_candidate_exclude in sibling quality_metrics.",
+        ),
+    ] = False,
 ) -> None:
     """Detect network bursts and compute condition-wise STTC edges."""
     _check_events_binding(bad_intervals_path, events_path)
     cfg = load_config(config)
     spikes = pd.read_parquet(spikes_path)
+    excluded_duplicate_candidates_n = 0
+    qm_used_path: Path | None = None
+    if node_column == "unit_id" and not include_duplicate_candidates and not spikes.empty:
+        qm_candidates = [
+            spikes_path.parent / "unit_quality_metrics_manual_curated.parquet",
+            spikes_path.parent / "unit_quality_metrics.parquet",
+            spikes_path.parent.parent / "sua" / "unit_quality_metrics_manual_curated.parquet",
+            spikes_path.parent.parent / "sua" / "unit_quality_metrics.parquet",
+        ]
+        qm_path = next((p for p in qm_candidates if p.exists()), None)
+        if qm_path is not None:
+            try:
+                qm_tbl = pd.read_parquet(qm_path)
+                qm_used_path = qm_path
+                if {"unit_id", "duplicate_candidate_exclude"}.issubset(qm_tbl.columns):
+                    dup_rows = qm_tbl.loc[
+                        qm_tbl["duplicate_candidate_exclude"].fillna(False).astype(bool)
+                    ]
+                    if not dup_rows.empty:
+                        if "recording_id" in dup_rows.columns and "recording_id" in spikes.columns:
+                            dup_keys = set(
+                                zip(
+                                    dup_rows["recording_id"].astype(str),
+                                    dup_rows["unit_id"].astype(str),
+                                    strict=True,
+                                )
+                            )
+                            keep_mask = [
+                                (r, u) not in dup_keys
+                                for r, u in zip(
+                                    spikes["recording_id"].astype(str),
+                                    spikes["unit_id"].astype(str),
+                                    strict=True,
+                                )
+                            ]
+                            excluded_duplicate_candidates_n = int(len(dup_keys))
+                            spikes = spikes.loc[keep_mask].copy()
+                        else:
+                            dup_ids = set(dup_rows["unit_id"].astype(str))
+                            excluded_duplicate_candidates_n = int(len(dup_ids))
+                            spikes = spikes.loc[~spikes["unit_id"].astype(str).isin(dup_ids)].copy()
+            except Exception:
+                pass
     events = read_table(events_path)
     recording_ids = spikes["recording_id"].dropna().unique()
     events = events.loc[events["recording_id"].isin(recording_ids)]
@@ -3162,13 +3272,16 @@ def network_command(
         metadata_inputs={"events": events_path},
         inputs=[spikes_path, events_path]
         + ([bad_intervals_path] if bad_intervals_path else [])
-        + ([resolved_pulses_path] if resolved_pulses_path else []),
+        + ([resolved_pulses_path] if resolved_pulses_path else [])
+        + ([qm_used_path] if qm_used_path is not None else []),
         config=cfg,
         extra={
             "node_column": node_column,
             "n_bursts": len(bursts),
             "n_edges": len(edges),
             "descriptive_edge_threshold": cfg["network"]["descriptive_edge_threshold"],
+            "include_duplicate_candidates": bool(include_duplicate_candidates),
+            "excluded_duplicate_candidates_n": int(excluded_duplicate_candidates_n),
         },
     )
     typer.echo(f"Network complete: {len(bursts)} bursts, {len(edges)} STTC edges")
@@ -3867,6 +3980,12 @@ def export_waveform_review_command(
         snippets = load_unit_snippets(
             str(sua_dir / "sorting_analyzer"), max_spikes_per_unit=max_spikes
         )
+        try:
+            from .waveform_review import load_unit_footprints
+
+            footprints = load_unit_footprints(str(sua_dir / "sorting_analyzer"))
+        except Exception:
+            footprints = {}
         analyzer_fs: float | None = None
         try:
             import spikeinterface as _si
@@ -3888,6 +4007,8 @@ def export_waveform_review_command(
                 quantile_low=quantile_low,
                 quantile_high=quantile_high,
             )
+            if str(unit_id) in footprints:
+                summary["footprint"] = footprints[str(unit_id)]
             summaries[key] = summary
             n_samples = len(summary["mean"])
             ms_before = float(cfg["postprocessing"].get("waveform_ms_before", 1.0))

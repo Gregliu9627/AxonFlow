@@ -167,23 +167,76 @@ def _sanitize_and_scope_svg(svg_text: str, prefix: str) -> str:
             rewritten_css = id_selector_re.sub(
                 lambda m: f"#{safe_prefix}_{m.group(1)}", rewritten_css
             )
-        # Scope all top-level CSS rule selectors under the SVG root ID so custom SVG
-        # stylesheets cannot leak into or hide report-level alert banners.
-        def _prefix_rule(match: re.Match[str]) -> str:
-            lead, sel_list = match.group(1), match.group(2)
-            parts: list[str] = []
-            for raw_sel in sel_list.split(","):
-                s = raw_sel.strip()
-                if not s:
-                    continue
-                if s.startswith(f"#{svg_root_scoped_id}"):
-                    parts.append(s)
-                else:
-                    parts.append(f"#{svg_root_scoped_id} {s}")
-            return f"{lead}{', '.join(parts)} {{"
 
-        rewritten_css = re.sub(r"(^|[}\s])([^{}@]+?)\s*\{", _prefix_rule, rewritten_css)
-        return rewritten_css
+        root_sel_prefix_re = re.compile(
+            rf"^#{re.escape(svg_root_scoped_id)}(?:$|[\s.:\[>+~])"
+        )
+
+        def _scope_rules(block_text: str) -> str | None:
+            out_chunks: list[str] = []
+            pos = 0
+            n = len(block_text)
+            while pos < n:
+                while pos < n and block_text[pos].isspace():
+                    pos += 1
+                if pos >= n:
+                    break
+                brace_open = block_text.find("{", pos)
+                brace_close_early = block_text.find("}", pos)
+                if brace_close_early != -1 and (brace_open == -1 or brace_close_early < brace_open):
+                    return None
+                if brace_open == -1:
+                    trailing = block_text[pos:].strip()
+                    if trailing:
+                        return None
+                    break
+                header = block_text[pos:brace_open].strip()
+                if not header:
+                    return None
+                depth = 1
+                idx = brace_open + 1
+                in_quote: str | None = None
+                while idx < n and depth > 0:
+                    ch = block_text[idx]
+                    if in_quote is not None:
+                        if ch == in_quote:
+                            in_quote = None
+                    elif ch in {"'", '"'}:
+                        in_quote = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                    idx += 1
+                if depth != 0 or in_quote is not None:
+                    return None
+                body = block_text[brace_open + 1 : idx - 1]
+                pos = idx
+                if header.startswith("@"):
+                    if not re.match(r"^@(?:media|supports)\b", header, re.IGNORECASE) or ";" in header:
+                        return None
+                    inner_scoped = _scope_rules(body)
+                    if inner_scoped is None:
+                        return None
+                    out_chunks.append(f"{header} {{{inner_scoped}}}")
+                else:
+                    if "@" in header or ";" in header or "{" in body or "}" in body:
+                        return None
+                    parts: list[str] = []
+                    for raw_sel in header.split(","):
+                        s = raw_sel.strip()
+                        if not s:
+                            continue
+                        if root_sel_prefix_re.match(s):
+                            parts.append(s)
+                        else:
+                            parts.append(f"#{svg_root_scoped_id} {s}")
+                    if not parts:
+                        return None
+                    out_chunks.append(f"{', '.join(parts)} {{{body}}}")
+            return "\n".join(out_chunks)
+
+        return _scope_rules(rewritten_css)
 
     def _clean_element(elem: ET.Element) -> None:
         # Remove blocked child elements recursively and sanitize inline <style> blocks
@@ -289,6 +342,11 @@ def _drift_badge(status: str | None) -> str:
     if status == "TRUE_ACTIVITY_RUNDOWN_OR_MODULATION":
         return '<span class="badge b-info">真实放电下降/药效</span>'
     return f'<span class="badge b-muted">{escape(str(status))}</span>'
+
+
+def _has_placeholder_subject_ids(root: Path) -> bool:
+    manifest = _read_json_safe(root / "metadata" / "protocol_table_manifest.json")
+    return bool(manifest.get("placeholder_subject_ids_detected", False))
 
 
 def generate_qc_report_html(
@@ -404,6 +462,14 @@ def generate_qc_report_html(
         else '<p style="color:#64748b;font-size:13px;">未检出高幅度非饱和跨通道共模候选事件。</p>'
     )
 
+    placeholder_banner = (
+        '<div class="alert alert-warn"><b>生物学重复 ID 核对提示（Placeholder Subject IDs）：</b>'
+        '<code>metadata/recordings.csv</code> 仍使用默认顺序占位 <code>subject_id</code>（<code>ANIMAL_001..N</code>）。'
+        '若多张脑片/多条记录来自同一动物或供体，请务必在 <code>experiment_sheet.xlsx</code> 中填写真实供体/动物 ID 以避免脑片级伪重复。</div>'
+        if _has_placeholder_subject_ids(root)
+        else ""
+    )
+
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -415,6 +481,7 @@ def generate_qc_report_html(
 <div class="container">
   <h1>MaxOne MEA 上游质控与漂移预检报告 (Pre-Sorting QC)</h1>
   <div class="subtitle">输出目录：{escape(str(root))} · 在启动数小时 GPU Spike Sorting 前请确认好通道比例、局部饱和降级与 MUA 漂移诊断</div>
+  {placeholder_banner}
 
   <div class="cards">
     <div class="card"><div class="k">已扫描记录数</div><div class="v">{len(rec_ids)}</div></div>
@@ -549,7 +616,20 @@ def _discover_custom_analyses_by_freshness(
             seen_dirs.add(c_res)
             ok, reason = _recipe_binding_status(root, c_dir, bundle_integrity=resolved_integrity)
             if ok:
-                current.append(c_dir)
+                from ..downstream.validator import validate_custom_analysis_dir
+
+                val_ok, val_issues = validate_custom_analysis_dir(c_dir, root)
+                if val_ok:
+                    current.append(c_dir)
+                else:
+                    first = val_issues[0] if val_issues else {"code": "UNKNOWN", "message": "validation failed"}
+                    stale.append(
+                        (
+                            c_dir,
+                            f"exit-contract validation failed ({len(val_issues)} issue(s)): "
+                            f"{first['code']} — {first['message']}",
+                        )
+                    )
             else:
                 stale.append((c_dir, reason))
     return current, stale
@@ -910,7 +990,14 @@ def build_methods_draft(derivatives: str | Path) -> str:
             f"recordings passing the <={lfp_max_hpf_hz:g} Hz hardware high-pass eligibility gate.\n"
         )
 
-    return f"{qc_section}\n\n{sorting_section}\n\n{downstream_section}"
+    placeholder_methods_note = (
+        "\n\n[WARNING — VERIFY BIOLOGICAL REPLICATE IDS: metadata/recordings.csv still carries sequential "
+        "default placeholder subject_id values (ANIMAL_001..N). Verify true animal/donor IDs in "
+        "experiment_sheet.xlsx so multiple slices from one donor are not treated as independent subjects.]"
+        if _has_placeholder_subject_ids(root)
+        else ""
+    )
+    return f"{qc_section}\n\n{sorting_section}\n\n{downstream_section}{placeholder_methods_note}"
 
 
 def generate_summary_report_html(
@@ -973,9 +1060,11 @@ def generate_summary_report_html(
             f"<h3>范式：{escape(str(r_name))} （统计推断单位：{escape(str(r_sum.get('inference_unit_type')))}，N = {escape(str(r_sum.get('n_inference_units')))}）</h3>"
         ]
         for stat_csv in sorted(rec_dir.glob("*statistics.csv")) + sorted(rec_dir.glob("*contrasts.csv")) + sorted(rec_dir.glob("*subject_kinetics.csv")):
-            sdf = pd.read_csv(stat_csv).head(20)
+            full_sdf = read_table(stat_csv)
+            sdf = full_sdf.head(100)
             if not sdf.empty:
-                block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code></p>")
+                trunc_note = f"（仅展示前 100 / 共 {len(full_sdf)} 行）" if len(full_sdf) > 100 else ""
+                block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
                 block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
         for svg_path in sorted((rec_dir / "figures").glob("*.svg")) if (rec_dir / "figures").is_dir() else []:
             svg_counter += 1
@@ -1004,11 +1093,13 @@ def generate_summary_report_html(
         c_block = [f"<h3>自定义分析：{escape(c_dir.name)}</h3>"]
         for stat_csv in sorted(c_dir.glob("*.csv"))[:5]:
             try:
-                sdf = pd.read_csv(stat_csv).head(20)
+                full_sdf = read_table(stat_csv)
+                sdf = full_sdf.head(100)
             except Exception:
                 continue
             if not sdf.empty:
-                c_block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code></p>")
+                trunc_note = f"（仅展示前 100 / 共 {len(full_sdf)} 行）" if len(full_sdf) > 100 else ""
+                c_block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
                 c_block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
         for svg_path in sorted((c_dir / "figures").glob("*.svg")) if (c_dir / "figures").is_dir() else []:
             svg_counter += 1
@@ -1016,10 +1107,17 @@ def generate_summary_report_html(
             c_block.append(f'<div class="fig-box">{svg_content}</div>')
         recipe_blocks.append("".join(c_block))
     for stale_dir, stale_reason in stale_custom_entries:
-        recipe_blocks.append(
-            f'<div class="alert alert-warn"><b>已忽略过期自定义分析（STALE）：</b><code>custom_analysis/{escape(stale_dir.name)}</code> '
-            f'未绑定到当前 <code>bundle_lock.json</code>（{escape(stale_reason)}）。</div>'
-        )
+        if stale_reason.startswith("exit-contract validation failed"):
+            recipe_blocks.append(
+                f'<div class="alert alert-danger"><b>已隔离未通过契约校验的自定义分析（CONTRACT FAILED）：</b>'
+                f'<code>custom_analysis/{escape(stale_dir.name)}</code> 未通过科学出口契约核查（{escape(stale_reason)}），'
+                f'已隐藏未验证统计表与图表。</div>'
+            )
+        else:
+            recipe_blocks.append(
+                f'<div class="alert alert-warn"><b>已忽略过期自定义分析（STALE）：</b><code>custom_analysis/{escape(stale_dir.name)}</code> '
+                f'未绑定到当前 <code>bundle_lock.json</code>（{escape(stale_reason)}）。</div>'
+            )
 
     lock_status_str = (
         "INVALID / 验签失败"
@@ -1050,6 +1148,14 @@ def generate_summary_report_html(
                 "管线已按规范将不足 N=6 的检验标记为描述性效应量（<code>descriptive_underpowered</code>），请勿将单元数或电极数报告为样本量 N。</div>"
             )
 
+    placeholder_banner = (
+        '<div class="alert alert-warn"><b>生物学重复 ID 核对提示（Placeholder Subject IDs）：</b>'
+        '<code>metadata/recordings.csv</code> 仍使用默认顺序占位 <code>subject_id</code>（<code>ANIMAL_001..N</code>）。'
+        '若多条记录来自同一动物/供体，请更正 <code>experiment_sheet.xlsx</code> 并重跑以避免脑片级伪重复。</div>'
+        if _has_placeholder_subject_ids(root)
+        else ""
+    )
+
     from .. import __version__ as _pkg_version
 
     html = f"""<!DOCTYPE html>
@@ -1064,6 +1170,7 @@ def generate_summary_report_html(
   <h1>MaxOne MEA 项目结题总览报告 (Project Summary & Provenance)</h1>
   <div class="subtitle">管线版本：{escape(str(lock.get('pipeline_version', _pkg_version)))} · 锁定状态：{escape(lock_status_str)} · 目录：{escape(str(root))}</div>
   {integrity_banner}
+  {placeholder_banner}
   {n_subj_note}
 
   <h2>1. 冻结的标准中间数据包清单 (Canonical MEA Bundle)</h2>

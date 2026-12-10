@@ -109,16 +109,36 @@ def export_vendor_spikes(
             else:
                 effective_bad = pulse_bad
     recording_bad = bad_for_recording(effective_bad, selected_recording_id)
+    # Check whether dropped-frame segments carry monotonic frame_nos datasets so
+    # wall-clock vendor frameno timestamps can be remapped exactly onto the
+    # stored-sample timeline used by bad_intervals.
+    remappable_via_frame_nos = True
+    for seg_path, seg_info in zip(parts, seg_infos):
+        has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
+        if not has_drops:
+            continue
+        if not seg_info.frame_numbers_monotonic:
+            remappable_via_frame_nos = False
+            break
+        with h5py.File(seg_path, "r") as handle:
+            datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+            fn_path = f"{datastore}/groups/routed/frame_nos"
+            if fn_path not in handle or len(handle[fn_path]) != int(seg_info.n_frames):
+                remappable_via_frame_nos = False
+                break
+
     if not alignment["masks_alignable"]:
-        if not recording_bad.empty:
-            raise ValueError(
-                f"{display_name}: {alignment['frame_drop_extra_frames']} dropped frames shift the "
-                f"vendor frame-number timeline {alignment['frame_drop_offset_s'] * 1000:.1f} ms "
-                "away from the stored-sample timeline that bad_intervals use, so artifact masks "
-                "cannot be applied to vendor detections. Re-run without --bad-intervals to export "
-                "unmasked MUA, or raise max_frame_drop_offset_s if the offset is acceptable."
-            )
-        if not allow_unmasked_frame_drops:
+        if bad_intervals is not None:
+            if not remappable_via_frame_nos:
+                raise ValueError(
+                    f"{display_name}: {alignment['frame_drop_extra_frames']} dropped frames shift the "
+                    f"vendor frame-number timeline {alignment['frame_drop_offset_s'] * 1000:.1f} ms "
+                    "away from the stored-sample timeline that bad_intervals use, and monotonic "
+                    "frame_nos is unavailable so artifact masks cannot be applied to vendor detections. "
+                    "Re-run without --bad-intervals to export unmasked MUA, or raise "
+                    "max_frame_drop_offset_s if the offset is acceptable."
+                )
+        elif not allow_unmasked_frame_drops:
             raise ValueError(
                 f"{display_name}: {alignment['frame_drop_extra_frames']} dropped frames shift "
                 f"vendor spike timestamps {alignment['frame_drop_offset_s'] * 1000:.1f} ms away "
@@ -139,6 +159,8 @@ def export_vendor_spikes(
             local_masks[ch] = bad_for_recording(rows, selected_recording_id, (ch,))
     blocks: list[pd.DataFrame] = []
     outside_raw = 0
+    n_spikes_on_dropped_frames = 0
+    frame_nos_remapped = False
     time_offset_s = 0.0
     frame_offset = 0
     for seg_path, seg_info in zip(parts, seg_infos):
@@ -161,12 +183,16 @@ def export_vendor_spikes(
                         continue
                     frames = frames[keep]
                     channels = data["channel"][keep].astype(int)
+                    on_dropped_frame = np.zeros(len(frames), dtype=bool)
                     if frame_nos is not None and len(frame_nos) > 0:
+                        frame_nos_remapped = True
                         sample_idx = np.clip(
                             np.searchsorted(frame_nos, frames, side="left"),
                             0,
                             seg_info.n_frames - 1,
                         )
+                        on_dropped_frame = frame_nos[sample_idx] != frames
+                        n_spikes_on_dropped_frames += int(np.count_nonzero(on_dropped_frame))
                         rel_frames = frame_offset + sample_idx
                         times_s = time_offset_s + sample_idx.astype(float) / seg_info.sampling_rate_hz
                     else:
@@ -187,13 +213,14 @@ def export_vendor_spikes(
                         }
                     )
                     block = block.join(mapping, on="channel_id", how="left")
-                    block["population_time_is_good"] = mask_times_to_intervals(times_s, common_clean)
-                    time_is_good = mask_times_to_intervals(times_s, global_clean)
+                    pop_good = mask_times_to_intervals(times_s, common_clean) & (~on_dropped_frame)
+                    block["population_time_is_good"] = pop_good
+                    time_is_good = mask_times_to_intervals(times_s, global_clean) & (~on_dropped_frame)
                     if local_masks:
                         for ch, idx in block.groupby("channel_id", sort=False).indices.items():
                             if str(ch) in local_masks:
                                 clean = subtract_bad_intervals(0.0, info.duration_s, local_masks[str(ch)])
-                                time_is_good[idx] = mask_times_to_intervals(times_s[idx], clean)
+                                time_is_good[idx] = mask_times_to_intervals(times_s[idx], clean) & (~on_dropped_frame[idx])
                     block["time_is_good"] = time_is_good
                     blocks.append(block)
         time_offset_s += float(seg_info.duration_s)
@@ -345,6 +372,13 @@ def export_vendor_spikes(
             for start, stop in zip(edges[:-1], edges[1:], strict=True)
         ]
     )
+    pop_rate_hz = np.divide(
+        counts,
+        valid_duration,
+        out=np.full(len(counts), np.nan, dtype=float),
+        where=valid_duration > 0,
+    )
+    n_active_ch = max(len(analysis_channels), 1)
     network_rate = pd.DataFrame(
         {
             "recording_id": selected_recording_id,
@@ -352,12 +386,8 @@ def export_vendor_spikes(
             "stop_s": edges[1:],
             "n_spikes": counts,
             "valid_duration_s": valid_duration,
-            "population_rate_hz": np.divide(
-                counts,
-                valid_duration,
-                out=np.full(len(counts), np.nan, dtype=float),
-                where=valid_duration > 0,
-            ),
+            "population_rate_hz": pop_rate_hz,
+            "mean_channel_rate_hz": pop_rate_hz / float(n_active_ch),
         }
     )
     summary = {
@@ -365,6 +395,8 @@ def export_vendor_spikes(
         "n_vendor_spikes_h5": info.vendor_spike_count,
         "n_spikes_inside_raw": n_rows_before_dedup,
         "n_spikes_outside_raw_removed": outside_raw,
+        "n_spikes_on_dropped_frames": int(n_spikes_on_dropped_frames),
+        "frame_nos_remapped": bool(frame_nos_remapped),
         "n_duplicate_vendor_rows_dropped": int(n_duplicate_vendor_rows_dropped),
         "allow_unmasked_frame_drops": bool(allow_unmasked_frame_drops),
         "n_spikes_in_bad_intervals": int((~spikes["time_is_good"]).sum()),

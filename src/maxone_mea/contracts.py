@@ -49,9 +49,15 @@ def read_table(path: str | Path) -> pd.DataFrame:
         "unit_id",
         "unit_key",
         "channel_id",
+        "main_channel_id",
+        "extremum_channel_id",
         "electrode_id",
         "train_id",
         "pulse_id",
+        "group",
+        "treatment_arm",
+        "condition",
+        "phase",
     )
     table = pd.read_csv(
         path,

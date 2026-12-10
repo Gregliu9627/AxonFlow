@@ -2,7 +2,7 @@
 
 All downstream analyses — both Repo A's built-in standard recipes and Repo C's
 custom AI-authored pharmacology/screening scripts — consume the frozen
-``CanonicalMEABundle`` through these five invariant-enforcing primitives:
+``CanonicalMEABundle`` through these invariant-enforcing primitives:
 
 1. ``ExposureClock``: Subtracts ``bad_intervals`` and stimulus blanking dead-zones
    on every custom window and enforces complete entity x window grids (explicit 0 Hz rows).
@@ -16,44 +16,49 @@ custom AI-authored pharmacology/screening scripts — consume the frozen
 5. ``SubjectInferenceEngine``: Blocks unit/electrode pseudoreplication, runs
    time-matched Vehicle Difference-in-Differences, and scores multi-dimensional
    Disease Rescue trajectories with explicit neurotoxicity/silencing penalties.
+6. ``validate_custom_analysis_dir``: Verifies exit contracts on custom downstream
+   output directories before tables or figures are reported.
+
+Submodules are loaded lazily via PEP 562 ``__getattr__`` so lightweight primitives
+such as ``ExposureClock`` do not eagerly import heavy ML backends (e.g. ``sklearn``).
 """
 
-from ..core.bundle import (
-    BUNDLE_LOCK_NAME,
-    CanonicalMEABundle,
-    bundle_lock_path,
-    freeze_canonical_bundle,
-    load_canonical_bundle,
-)
-from .baseline import (
-    BaselineAnchor,
-    detrend_rundown,
-    verify_terminal_viability,
-)
-from .evoked import (
-    ChallengeKineticsExtractor,
-    EvokedResponseExtractor,
-)
-from .exposure import ExposureClock
-from .inference import (
-    SubjectInferenceEngine,
-    assert_inference_unit_table,
-    bh_adjust,
-)
+from __future__ import annotations
 
-__all__ = [
-    "BUNDLE_LOCK_NAME",
-    "BaselineAnchor",
-    "CanonicalMEABundle",
-    "ChallengeKineticsExtractor",
-    "EvokedResponseExtractor",
-    "ExposureClock",
-    "SubjectInferenceEngine",
-    "assert_inference_unit_table",
-    "bh_adjust",
-    "bundle_lock_path",
-    "detrend_rundown",
-    "freeze_canonical_bundle",
-    "load_canonical_bundle",
-    "verify_terminal_viability",
-]
+import importlib
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BUNDLE_LOCK_NAME": ("..core.bundle", "BUNDLE_LOCK_NAME"),
+    "CanonicalMEABundle": ("..core.bundle", "CanonicalMEABundle"),
+    "bundle_lock_path": ("..core.bundle", "bundle_lock_path"),
+    "freeze_canonical_bundle": ("..core.bundle", "freeze_canonical_bundle"),
+    "load_canonical_bundle": ("..core.bundle", "load_canonical_bundle"),
+    "BaselineAnchor": (".baseline", "BaselineAnchor"),
+    "detrend_rundown": (".baseline", "detrend_rundown"),
+    "verify_terminal_viability": (".baseline", "verify_terminal_viability"),
+    "ChallengeKineticsExtractor": (".evoked", "ChallengeKineticsExtractor"),
+    "EvokedResponseExtractor": (".evoked", "EvokedResponseExtractor"),
+    "ExposureClock": (".exposure", "ExposureClock"),
+    "SubjectInferenceEngine": (".inference", "SubjectInferenceEngine"),
+    "assert_inference_unit_table": (".inference", "assert_inference_unit_table"),
+    "bh_adjust": (".inference", "bh_adjust"),
+    "validate_custom_analysis_dir": (".validator", "validate_custom_analysis_dir"),
+}
+
+__all__ = sorted(_LAZY_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    rel_module, attr = target
+    mod = importlib.import_module(rel_module, __name__)
+    val = getattr(mod, attr)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

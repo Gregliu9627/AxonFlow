@@ -1,8 +1,8 @@
 # AxonFlow
 
-**版本 2.0.5** · [变更日志](CHANGELOG.md) · [28 章中文学习手册源码](docs/parts/front.md)
+**版本 2.0.6** · [变更日志](CHANGELOG.md) · [28 章中文学习手册源码](docs/parts/front.md)
 
-面向 MaxWell MaxOne 高密度微电极阵列（HD-MEA）离体脑片药理学与诱发响应实验的**独立科研分析工具包**（CLI 同时支持 `axonflow` 与 `mea` 两个等价命令）。
+以 **MaxWell MaxOne / MaxTwo 高密度微电极阵列（HD-MEA）** 离体脑片药理学与诱发响应实验为核心支持，同时通过 SpikeInterface 显式 `input.reader`（如 `nwb_recording`、`mcsraw`、`biocam`、`openephys`）兼容多平台胞外记录的**独立科研分析工具包**（CLI 同时支持 `axonflow` 与 `mea` 两个等价命令，Python 同时支持 `import axonflow` 与 `import maxone_mea`）。
 
 无需手写几十份 YAML 配置，也无需记忆底层 23 个阶段参数：用 **1 张 Excel 实验登记表 + 9 条直观的 `mea` 命令**，即可完成从原始 `.raw.h5` 质控、漂移诊断、Kilosort4 全记录分选、强制人工波形审核，到标准药理/刺激挑战统计与英文论文 Methods 草稿生成的完整可溯源分析。
 

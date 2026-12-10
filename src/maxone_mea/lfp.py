@@ -16,7 +16,7 @@ The recording-building and per-condition drivers import SpikeInterface locally.
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
@@ -274,6 +274,8 @@ def identify_off_tissue_reference_channels(
     max_mua_hz: float = 0.05,
     max_mad_quantile: float = 0.40,
     require_mua: bool = False,
+    lfp_rms_by_channel: Mapping[str, float] | pd.Series | None = None,
+    max_lfp_rms_quantile: float = 0.50,
 ) -> dict[str, Any]:
     """Select quiet, QC-passing off-tissue bath electrodes for LFP referencing.
 
@@ -366,31 +368,51 @@ def identify_off_tissue_reference_channels(
         cutoff = float(good["mad_sigma_count"].quantile(float(max_mad_quantile)))
         candidates = candidates.loc[candidates["mad_sigma_count"] <= cutoff].copy()
 
+    lfp_rms_verified = False
+    if lfp_rms_by_channel is not None and not candidates.empty:
+        if isinstance(lfp_rms_by_channel, pd.Series):
+            rms_map = {str(k): float(v) for k, v in lfp_rms_by_channel.items()}
+        else:
+            rms_map = {str(k): float(v) for k, v in lfp_rms_by_channel.items()}
+        good_lfp_rms = pd.to_numeric(good["channel_id"].map(rms_map), errors="coerce")
+        finite_good = good_lfp_rms.dropna()
+        if not finite_good.empty:
+            lfp_rms_verified = True
+            lfp_cutoff = float(finite_good.quantile(float(max_lfp_rms_quantile)))
+            cand_lfp_rms = pd.to_numeric(candidates["channel_id"].map(rms_map), errors="coerce")
+            candidates = candidates.loc[cand_lfp_rms.notna() & (cand_lfp_rms <= lfp_cutoff)].copy()
+
     selected_ids = sorted(candidates["channel_id"].astype(str).tolist())
     eligible = len(selected_ids) >= int(min_channels)
+    lfp_note = (
+        f", LFP-RMS <= p{int(round(max_lfp_rms_quantile * 100))}"
+        if lfp_rms_verified
+        else ""
+    )
     if eligible:
         if mua_verified:
             reason = (
                 f"Identified {len(selected_ids)} quiet off-tissue channels "
-                f"(MUA <= {max_mua_hz:g} Hz, MAD <= p{int(round(max_mad_quantile * 100))})"
+                f"(MUA <= {max_mua_hz:g} Hz, MAD <= p{int(round(max_mad_quantile * 100))}{lfp_note})"
             )
         else:
             reason = (
                 f"Identified {len(selected_ids)} quiet candidate bath channels "
-                f"(MAD <= p{int(round(max_mad_quantile * 100))}; "
+                f"(MAD <= p{int(round(max_mad_quantile * 100))}{lfp_note}; "
                 "MUA unverified — no MUA rate table supplied)"
             )
     else:
         suffix = "" if mua_verified else "; MUA unverified — no MUA rate table supplied"
         reason = (
             f"Found only {len(selected_ids)} quiet bath channels "
-            f"(minimum {min_channels} required{suffix})"
+            f"(minimum {min_channels} required{lfp_note}{suffix})"
         )
     return {
         "eligible": eligible,
         "reference_channel_ids": selected_ids,
         "selection_source": "auto_quiet_bath",
         "mua_verified": mua_verified,
+        "lfp_rms_verified": lfp_rms_verified,
         "reason": reason,
     }
 
@@ -725,6 +747,40 @@ def build_lfp_recording(
     scope = str(config.get("reference_scope", "global")).strip().lower()
     if operator and str(operator).lower() != "none" and scope != "none":
         if scope == "off_tissue":
+            lfp_rms_map: dict[str, float] | None = None
+            if (
+                config.get("off_tissue_reference_channels") is None
+                and bool(config.get("off_tissue_filter_by_lfp_rms", True))
+                and recording.get_num_frames() >= 16
+            ):
+                n_total_f = int(recording.get_num_frames())
+                rec_fs = float(recording.sampling_frequency)
+                chunk_f = min(n_total_f, max(16, int(round(2.0 * rec_fs))))
+                n_chunks = 4 if n_total_f >= 4 * chunk_f else 1
+                starts_f = (
+                    np.linspace(0, max(0, n_total_f - chunk_f), n_chunks, dtype=int)
+                    if n_chunks > 1
+                    else np.array([0], dtype=int)
+                )
+                rms_samples: list[np.ndarray] = []
+                for sf in starts_f:
+                    tr_s = np.asarray(
+                        recording.get_traces(
+                            start_frame=int(sf),
+                            end_frame=int(min(n_total_f, sf + chunk_f)),
+                            return_in_uV=False,
+                        ),
+                        dtype=np.float32,
+                    )
+                    if len(tr_s) >= 2:
+                        tr_c = tr_s - np.median(tr_s, axis=0, keepdims=True)
+                        rms_samples.append(np.sqrt(np.mean(tr_c * tr_c, axis=0, dtype=np.float64)))
+                if rms_samples:
+                    med_rms = np.median(np.stack(rms_samples, axis=0), axis=0)
+                    lfp_rms_map = {
+                        str(ch): float(val)
+                        for ch, val in zip(recording.channel_ids, med_rms, strict=True)
+                    }
             verdict = identify_off_tissue_reference_channels(
                 channel_qc=channel_qc if channel_qc is not None else pd.DataFrame(),
                 mua_rates=mua_rates,
@@ -733,6 +789,8 @@ def build_lfp_recording(
                 max_mua_hz=float(config.get("off_tissue_max_mua_hz", 0.05)),
                 max_mad_quantile=float(config.get("off_tissue_max_mad_quantile", 0.40)),
                 require_mua=bool(config.get("off_tissue_require_mua", False)),
+                lfp_rms_by_channel=lfp_rms_map,
+                max_lfp_rms_quantile=float(config.get("off_tissue_max_lfp_rms_quantile", 0.50)),
             )
             if not verdict["eligible"]:
                 if bool(config.get("off_tissue_fallback_to_global", False)):
@@ -789,9 +847,29 @@ def _get_traces(recording, start_frame: int, end_frame: int) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 # Per-condition PSD and band power (mask-aware)
 # --------------------------------------------------------------------------- #
-def compute_condition_psd(recording, events, config, bad_intervals=None, recording_id=None, *, output_class):
+def _bands_below_hardware_hpf(
+    bands: dict[str, tuple[float, float]],
+    hardware_hpf_hz: float | None,
+) -> list[str]:
+    if hardware_hpf_hz is None or not np.isfinite(float(hardware_hpf_hz)):
+        return []
+    hpf = float(hardware_hpf_hz)
+    return sorted(str(name) for name, (low, _high) in bands.items() if float(low) < hpf)
+
+
+def compute_condition_psd(
+    recording,
+    events,
+    config,
+    bad_intervals=None,
+    recording_id=None,
+    *,
+    output_class,
+    hardware_hpf_hz: float | None = None,
+):
     """Channel power uses each electrode's clean time. The array PSD uses common clean time."""
     recording_id = recording_id or "recording"
+    eff_hpf = hardware_hpf_hz if hardware_hpf_hz is not None else config.get("hardware_hpf_hz")
     has_local = False
     if bad_intervals is not None and "channel_id" in bad_intervals:
         local = bad_intervals.dropna(subset=["channel_id"])
@@ -802,7 +880,13 @@ def compute_condition_psd(recording, events, config, bad_intervals=None, recordi
     if not has_local:
         union = bad_for_recording(bad_intervals, recording_id)
         channels, spectrum, summary = _condition_psd_shared(
-            recording, events, config, union, recording_id=recording_id, output_class=output_class
+            recording,
+            events,
+            config,
+            union,
+            recording_id=recording_id,
+            output_class=output_class,
+            hardware_hpf_hz=eff_hpf,
         )
         summary["channel_power_exposure"] = "shared plus affected electrode masks"
         summary["array_spectrum_exposure"] = "common clean time across analyzed electrodes"
@@ -976,6 +1060,8 @@ def compute_condition_psd(recording, events, config, bad_intervals=None, recordi
         "channel_power_exposure": "shared plus affected electrode masks",
         "array_spectrum_exposure": "common clean time across analyzed electrodes",
         "n_conditions_with_channel_power": int(channels["event_id"].nunique()) if not channels.empty else 0,
+        "hardware_hpf_hz": float(eff_hpf) if eff_hpf is not None and np.isfinite(float(eff_hpf)) else None,
+        "bands_below_hardware_hpf": _bands_below_hardware_hpf(bands, eff_hpf),
     }
     return channels, spectrum, summary
 
@@ -988,6 +1074,7 @@ def _condition_psd_shared(
     recording_id: str | None = None,
     *,
     output_class: str,
+    hardware_hpf_hz: float | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Welch PSD and declared-band power per condition, averaged over valid windows.
 
@@ -1085,6 +1172,7 @@ def _condition_psd_shared(
         columns=["recording_id", "event_id", "condition", "frequency_hz", "median_psd",
                  "valid_duration_s", "output_class"],
     )
+    eff_hpf = hardware_hpf_hz if hardware_hpf_hz is not None else config.get("hardware_hpf_hz")
     summary = {
         "recording_id": recording_id,
         "sampling_rate_hz": fs,
@@ -1099,6 +1187,8 @@ def _condition_psd_shared(
         "mask_aware": True,
         "units": "input voltage units squared per Hz (physical uV^2/Hz when the extractor reports gain)",
         "output_class": output_class,
+        "hardware_hpf_hz": float(eff_hpf) if eff_hpf is not None and np.isfinite(float(eff_hpf)) else None,
+        "bands_below_hardware_hpf": _bands_below_hardware_hpf(bands, eff_hpf),
     }
     return channel_band_power, condition_psd, summary
 

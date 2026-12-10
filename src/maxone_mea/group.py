@@ -147,13 +147,19 @@ def summarize_experiment(
             mua_recording, on=["recording_id", "event_id"], how="left", validate="one_to_one"
         )
 
+    has_treatment_arm = (
+        "treatment_arm" in recordings.columns
+        and recordings["treatment_arm"].notna().any()
+    )
     metadata_columns = ["recording_id", "experimental_unit_id", "subject_id", "group"]
+    if has_treatment_arm:
+        metadata_columns.append("treatment_arm")
     recording_level = recording_level.merge(
         recordings[metadata_columns], on="recording_id", how="left", validate="many_to_one"
     )
     id_columns = {
         "recording_id", "event_id", "condition", "analysis_label",
-        "experimental_unit_id", "subject_id", "group",
+        "experimental_unit_id", "subject_id", "group", "treatment_arm",
     }
     technical_non_endpoint_columns = {
         "valid_duration_s",
@@ -176,8 +182,11 @@ def summarize_experiment(
         and column not in technical_non_endpoint_columns
         and pd.api.types.is_numeric_dtype(recording_level[column])
     ]
+    eu_group_cols = ["experimental_unit_id", "subject_id", "group", "analysis_label"]
+    if has_treatment_arm:
+        eu_group_cols.insert(3, "treatment_arm")
     experimental_unit_level = recording_level.groupby(
-        ["experimental_unit_id", "subject_id", "group", "analysis_label"], observed=True
+        eu_group_cols, observed=True, dropna=False
     )[metric_columns].mean().reset_index()
     multiple_units_per_subject = bool(
         (
@@ -206,9 +215,12 @@ def summarize_experiment(
             "'experimental_unit_id'"
         )
     if resolved_inference_unit == "subject_id":
+        inf_group_cols = ["subject_id", "group", "analysis_label"]
+        if has_treatment_arm:
+            inf_group_cols.insert(2, "treatment_arm")
         inference_unit_level = (
             experimental_unit_level.groupby(
-                ["subject_id", "group", "analysis_label"], observed=True
+                inf_group_cols, observed=True, dropna=False
             )[metric_columns]
             .mean()
             .reset_index()
@@ -222,19 +234,28 @@ def summarize_experiment(
             "experimental_unit_id"
         ]
     inference_unit_level["inference_unit_type"] = resolved_inference_unit
+    melt_ids = [
+        "inference_unit_id",
+        "inference_unit_type",
+        "subject_id",
+        "group",
+        "analysis_label",
+    ]
+    if has_treatment_arm and "treatment_arm" in inference_unit_level.columns:
+        melt_ids.insert(4, "treatment_arm")
     long = inference_unit_level.melt(
-        id_vars=[
-            "inference_unit_id",
-            "inference_unit_type",
-            "subject_id",
-            "group",
-            "analysis_label",
-        ],
+        id_vars=melt_ids,
         value_vars=metric_columns,
         var_name="metric",
         value_name="value",
     )
-    descriptive = long.groupby(["group", "analysis_label", "metric"], observed=True).agg(
+    arm_stratified = has_treatment_arm and "treatment_arm" in long.columns
+    desc_group_cols = (
+        ["group", "treatment_arm", "analysis_label", "metric"]
+        if arm_stratified
+        else ["group", "analysis_label", "metric"]
+    )
+    descriptive = long.groupby(desc_group_cols, observed=True, dropna=False).agg(
         n_inference_units=("value", "count"),
         mean=("value", "mean"),
         sd=("value", "std"),
@@ -252,7 +273,8 @@ def summarize_experiment(
     contrast_rows: list[dict[str, Any]] = []
     diagnostic_rows: list[dict[str, Any]] = []
     available_labels = set(long["analysis_label"].dropna().astype(str).unique())
-    group_metric_pairs = list(long.groupby(["group", "metric"], observed=True))
+    pair_group_cols = ["group", "treatment_arm", "metric"] if arm_stratified else ["group", "metric"]
+    group_metric_pairs = list(long.groupby(pair_group_cols, observed=True, dropna=False))
     for contrast in contrasts or []:
         reference = str(contrast["reference"])
         comparison = str(contrast["comparison"])
@@ -276,7 +298,12 @@ def summarize_experiment(
             )
             continue
         rows_before = len(contrast_rows)
-        for (group, metric), values in group_metric_pairs:
+        for key, values in group_metric_pairs:
+            if arm_stratified:
+                group, arm_val, metric = key
+            else:
+                group, metric = key
+                arm_val = None
             paired = values.pivot_table(
                 index="inference_unit_id",
                 columns="analysis_label",
@@ -300,29 +327,30 @@ def summarize_experiment(
                 from .downstream.inference import _wilcoxon_two_sided_exact_ties
 
                 p_value = _wilcoxon_two_sided_exact_ties(differences.to_numpy(float))
-            contrast_rows.append(
-                {
-                    "contrast": name,
-                    "reference": reference,
-                    "comparison": comparison,
-                    "group": group,
-                    "metric": metric,
-                    "inference_unit_type": resolved_inference_unit,
-                    "n_paired_inference_units": n,
-                    "n_paired_experimental_units": n,
-                    "n_nonzero_differences": n_nonzero,
-                    "mean_paired_difference": float(differences.mean()) if n else np.nan,
-                    "median_paired_difference": float(differences.median()) if n else np.nan,
-                    "fraction_positive": float(np.mean(differences > 0)) if n else np.nan,
-                    "wilcoxon_p": p_value,
-                    "inferential_test_run": bool(tested),
-                    "minimum_n_for_test": minimum_n_for_test,
-                    "min_achievable_two_sided_p": min_achievable_p,
-                    "underpowered_by_design": bool(
-                        np.isfinite(min_achievable_p) and min_achievable_p > 0.05
-                    ),
-                }
-            )
+            row_out: dict[str, Any] = {
+                "contrast": name,
+                "reference": reference,
+                "comparison": comparison,
+                "group": group,
+                "metric": metric,
+                "inference_unit_type": resolved_inference_unit,
+                "n_paired_inference_units": n,
+                "n_paired_experimental_units": n,
+                "n_nonzero_differences": n_nonzero,
+                "mean_paired_difference": float(differences.mean()) if n else np.nan,
+                "median_paired_difference": float(differences.median()) if n else np.nan,
+                "fraction_positive": float(np.mean(differences > 0)) if n else np.nan,
+                "wilcoxon_p": p_value,
+                "inferential_test_run": bool(tested),
+                "minimum_n_for_test": minimum_n_for_test,
+                "min_achievable_two_sided_p": min_achievable_p,
+                "underpowered_by_design": bool(
+                    np.isfinite(min_achievable_p) and min_achievable_p > 0.05
+                ),
+            }
+            if arm_stratified:
+                row_out["treatment_arm"] = arm_val
+            contrast_rows.append(row_out)
         if len(contrast_rows) == rows_before:
             diagnostic_rows.append(
                 {

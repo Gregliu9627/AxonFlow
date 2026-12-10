@@ -61,6 +61,7 @@ class ExposureClock:
             raise ValueError(f"total_duration_s must be positive and finite; got {total_duration_s!r}")
         self.recording_id = str(recording_id)
         self.total_duration_s = float(total_duration_s)
+        self._raw_bad_intervals = bad_intervals
 
         parts: list[pd.DataFrame] = []
         macro_parts: list[pd.DataFrame] = []
@@ -72,21 +73,66 @@ class ExposureClock:
         pulse_bad = _pulse_blank_dataframe(
             pulses, self.recording_id, stim_blank_before_ms, stim_blank_after_ms
         )
-        if not pulse_bad.empty:
-            parts.append(pulse_bad)
-            # Only macro blanks (>25 ms) break ISI continuity; narrow <=1.7 ms pulse
-            # blanks must still be subtracted from valid_duration_s and spike times,
-            # but must not censor ISIs >48 ms during >=20 Hz pulse trains.
-            wide_pulses = pulse_bad.loc[
-                (pulse_bad["stop_s"] - pulse_bad["start_s"]) > 0.025
-            ]
-            if not wide_pulses.empty:
-                macro_parts.append(wide_pulses)
+        merged_pulse_bad = (
+            bad_for_recording(pulse_bad, self.recording_id)
+            if not pulse_bad.empty
+            else pd.DataFrame(columns=["start_s", "stop_s"])
+        )
+        self._merged_pulse_bad_tagged = (
+            merged_pulse_bad.assign(recording_id=self.recording_id)
+            if not merged_pulse_bad.empty
+            else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+        )
+        self._wide_pulses_tagged = (
+            merged_pulse_bad.loc[
+                (merged_pulse_bad["stop_s"] - merged_pulse_bad["start_s"]) > 0.025
+            ].assign(recording_id=self.recording_id)
+            if not merged_pulse_bad.empty
+            else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
+        )
+        if not self._merged_pulse_bad_tagged.empty:
+            parts.append(self._merged_pulse_bad_tagged)
+            # Only macro blanks (>25 ms after merging overlapping tetanus blanks) break
+            # ISI continuity; narrow <=1.7 ms pulse blanks subtract from valid_duration_s
+            # and spike times without censoring ISIs >48 ms during >=20 Hz pulse trains.
+            if not self._wide_pulses_tagged.empty:
+                macro_parts.append(self._wide_pulses_tagged)
 
         combined = pd.concat(parts, ignore_index=True) if parts else None
         macro_combined = pd.concat(macro_parts, ignore_index=True) if macro_parts else None
         self.excluded_intervals: pd.DataFrame = bad_for_recording(combined, self.recording_id)
         self.macro_bad_intervals: pd.DataFrame = bad_for_recording(macro_combined, self.recording_id)
+        self._channel_mask_cache: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+    def _channel_bad_tables(self, channel_id: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+        ch_key = str(channel_id)
+        if ch_key in self._channel_mask_cache:
+            return self._channel_mask_cache[ch_key]
+        ch_base = bad_for_recording(
+            self._raw_bad_intervals, self.recording_id, channel_ids=(ch_key,)
+        )
+        full_parts: list[pd.DataFrame] = []
+        macro_parts: list[pd.DataFrame] = []
+        if not ch_base.empty:
+            tagged = ch_base.assign(recording_id=self.recording_id)
+            full_parts.append(tagged)
+            macro_parts.append(tagged)
+        if not self._merged_pulse_bad_tagged.empty:
+            full_parts.append(self._merged_pulse_bad_tagged)
+        if not self._wide_pulses_tagged.empty:
+            macro_parts.append(self._wide_pulses_tagged)
+        full_bad = (
+            bad_for_recording(pd.concat(full_parts, ignore_index=True), self.recording_id)
+            if full_parts
+            else pd.DataFrame(columns=["start_s", "stop_s"])
+        )
+        macro_bad = (
+            bad_for_recording(pd.concat(macro_parts, ignore_index=True), self.recording_id)
+            if macro_parts
+            else pd.DataFrame(columns=["start_s", "stop_s"])
+        )
+        self._channel_mask_cache[ch_key] = (full_bad, macro_bad)
+        return full_bad, macro_bad
 
     def clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
         """Return half-open observable intervals inside `[start_s, stop_s)` clipped to the recording."""
@@ -95,6 +141,19 @@ class ExposureClock:
         if e <= s:
             return []
         return subtract_bad_intervals(s, e, self.excluded_intervals)
+
+    def clean_spans_for_channel(
+        self, start_s: float, stop_s: float, channel_id: str | None = None
+    ) -> list[tuple[float, float]]:
+        """Return half-open observable intervals inside `[start_s, stop_s)` for a specific channel."""
+        if channel_id is None or not str(channel_id).strip():
+            return self.clean_spans(start_s, stop_s)
+        s = float(np.clip(float(start_s), 0.0, self.total_duration_s))
+        e = float(np.clip(float(stop_s), 0.0, self.total_duration_s))
+        if e <= s:
+            return []
+        full_bad, _ = self._channel_bad_tables(str(channel_id).strip())
+        return subtract_bad_intervals(s, e, full_bad)
 
     def isi_clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
         """Return macro-artifact-free intervals for ISI partitioning without sub-25 ms pulse censoring."""
@@ -214,6 +273,7 @@ class ExposureClock:
         burst_isi_s: float = 0.1,
         min_spikes_for_isi: int = 5,
         min_burst_spikes: int = 3,
+        entity_channels: Mapping[str, str] | None = None,
     ) -> pd.DataFrame:
         """Compute mask-exact rates and gap-safe ISI/burst metrics on a complete entity x window grid."""
         if windows is None or windows.empty:
@@ -240,23 +300,72 @@ class ExposureClock:
             raise ValueError(f"Duplicate {entity_column} keys in entity_spikes")
 
         rows: list[dict[str, Any]] = []
-        # Precompute clean spans (for exposure/spike filtering) and macro spans (for ISI partitioning)
-        window_specs: list[
-            tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]], float, float]
-        ] = []
-        for w_row in win_df.to_dict(orient="records"):
+        # Precompute default recording-level clean spans (for exposure/spike filtering)
+        # and macro spans (for ISI partitioning), plus per-channel cached spans when
+        # entity_channels maps units onto their home electrode.
+        w_records = win_df.to_dict(orient="records")
+        for w_row in w_records:
             decl_s = float(w_row["start_s"])
             decl_e = float(w_row["stop_s"])
             if not (np.isfinite(decl_s) and np.isfinite(decl_e) and decl_e > decl_s):
                 raise ValueError(f"Invalid window interval [{decl_s}, {decl_e}) in {w_row.get(window_id_column)!r}")
-            spans = self.clean_spans(decl_s, decl_e)
-            isi_spans = self.isi_clean_spans(decl_s, decl_e)
-            val_dur = total_interval_duration(spans)
-            in_rec_s = max(0.0, min(self.total_duration_s, decl_e) - max(0.0, decl_s))
-            window_specs.append((w_row, spans, isi_spans, val_dur, in_rec_s))
 
-        for entity_id in entities:
-            all_times = np.sort(np.asarray(entity_spikes[entity_id], dtype=float))
+        _specs_cache: dict[
+            str | None,
+            list[tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]], float, float]],
+        ] = {}
+
+        def _window_specs_for(
+            ch_key: str | None,
+        ) -> list[tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]], float, float]]:
+            if ch_key in _specs_cache:
+                return _specs_cache[ch_key]
+            specs: list[
+                tuple[dict[str, Any], list[tuple[float, float]], list[tuple[float, float]], float, float]
+            ] = []
+            if ch_key is not None:
+                ch_full_bad, ch_macro_bad = self._channel_bad_tables(ch_key)
+                for w_row in w_records:
+                    decl_s = float(w_row["start_s"])
+                    decl_e = float(w_row["stop_s"])
+                    cs = float(np.clip(decl_s, 0.0, self.total_duration_s))
+                    ce = float(np.clip(decl_e, 0.0, self.total_duration_s))
+                    spans = subtract_bad_intervals(cs, ce, ch_full_bad) if ce > cs else []
+                    isi_spans = subtract_bad_intervals(cs, ce, ch_macro_bad) if ce > cs else []
+                    val_dur = total_interval_duration(spans)
+                    in_rec_s = max(0.0, ce - cs)
+                    specs.append((w_row, spans, isi_spans, val_dur, in_rec_s))
+            else:
+                for w_row in w_records:
+                    decl_s = float(w_row["start_s"])
+                    decl_e = float(w_row["stop_s"])
+                    spans = self.clean_spans(decl_s, decl_e)
+                    isi_spans = self.isi_clean_spans(decl_s, decl_e)
+                    val_dur = total_interval_duration(spans)
+                    in_rec_s = max(0.0, min(self.total_duration_s, decl_e) - max(0.0, decl_s))
+                    specs.append((w_row, spans, isi_spans, val_dur, in_rec_s))
+            _specs_cache[ch_key] = specs
+            return specs
+
+        norm_entity_channels: dict[str, str] = {}
+        if entity_channels is not None:
+            for k, raw_ch in entity_channels.items():
+                if raw_ch is None or pd.isna(raw_ch):
+                    continue
+                if isinstance(raw_ch, (float, np.floating)) and np.isfinite(float(raw_ch)) and float(raw_ch).is_integer():
+                    ch_txt = str(int(float(raw_ch)))
+                else:
+                    ch_txt = str(raw_ch).strip()
+                    if ch_txt.endswith(".0") and ch_txt[:-2].lstrip("-").isdigit():
+                        ch_txt = ch_txt[:-2]
+                if ch_txt and ch_txt.lower() not in {"nan", "none"}:
+                    norm_entity_channels[str(k)] = ch_txt
+
+        for raw_entity_id, raw_spike_times in entity_spikes.items():
+            entity_id = str(raw_entity_id)
+            ch_key: str | None = norm_entity_channels.get(entity_id)
+            window_specs = _window_specs_for(ch_key)
+            all_times = np.sort(np.asarray(raw_spike_times, dtype=float))
             for w_row, spans, isi_spans, val_dur, in_rec_s in window_specs:
                 estimable = bool(w_row.get("estimable", True)) and (val_dur > 0.0)
                 if spans and len(all_times):
@@ -337,7 +446,7 @@ class ExposureClock:
             "burst_isi_fraction",
         ]
         result = pd.DataFrame(rows, columns=canonical_cols) if rows else pd.DataFrame(columns=canonical_cols)
-        expected_rows = len(entities) * len(window_specs)
+        expected_rows = len(entities) * len(windows)
         if len(result) != expected_rows:
             raise RuntimeError(
                 f"Internal ExposureClock grid invariant failed: expected {expected_rows} rows, got {len(result)}"
