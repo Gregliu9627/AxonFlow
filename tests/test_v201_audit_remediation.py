@@ -107,7 +107,7 @@ def _write_sortable_maxone_h5(
 #    Export Review HTML, and Re-Curation Spike Refresh in `mea resume`
 # --------------------------------------------------------------------------- #
 def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refresh(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.6"
+    assert maxone_mea.__version__ == "2.0.7"
     runner = CliRunner()
 
     raw_dir = tmp_path / "raw_h5"
@@ -587,8 +587,8 @@ def test_built_wheel_executes_project_commands_outside_source_tree(tmp_path: Pat
         capture_output=True,
         text=True,
     )
-    wheels = list(wheel_dir.glob("axonflow-2.0.6-*.whl"))
-    assert len(wheels) == 1, f"Expected axonflow 2.0.6 wheel, got {list(wheel_dir.iterdir())}"
+    wheels = list(wheel_dir.glob("axonflow_mea-2.0.7-*.whl"))
+    assert len(wheels) == 1, f"Expected axonflow_mea 2.0.7 wheel, got {list(wheel_dir.iterdir())}"
 
     # Extract wheel into an isolated site-packages folder completely outside the source repository!
     isolated_site = tmp_path / "isolated_site"

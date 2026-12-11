@@ -3,13 +3,34 @@ requires = ["setuptools>=69", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "axonflow"
+name = "axonflow-mea"
 dynamic = ["version"]
 description = "AxonFlow: Reproducible, platform-adaptable extracellular HD-MEA spike and pharmacology analysis"
 readme = "README.md"
 authors = [{name = "Liu Xiaodong"}]
 license = {text = "MIT"}
 requires-python = ">=3.10,<3.14"
+keywords = [
+  "electrophysiology",
+  "HD-MEA",
+  "MaxOne",
+  "spike-sorting",
+  "neuroscience",
+  "pharmacology",
+  "SpikeInterface",
+]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+  "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
 dependencies = [
   "h5py>=3.10",
   "matplotlib>=3.8",
@@ -22,7 +43,7 @@ dependencies = [
   "pyyaml>=6",
   "scipy>=1.11",
   "scikit-learn>=1.4",
-  "spikeinterface[full]==0.103.0",
+  "spikeinterface>=0.103.0,<0.105",
   # typer's Annotated/Choice machinery needs a modern click; an explicit floor
   # prevents resolvers pairing a new typer with an old click (import-time
   # "type 'Choice' is not subscriptable" breakage).
@@ -43,6 +64,7 @@ dev = [
 ]
 
 [project.scripts]
+axonflow-mea = "maxone_mea.cli:app"
 axonflow = "maxone_mea.cli:app"
 mea = "maxone_mea.cli:app"
 mea-pipeline = "maxone_mea.cli:app"
@@ -60,7 +82,9 @@ version = {attr = "maxone_mea.__version__"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-maxone_mea = ["bundled_configs/*.yaml"]
+maxone_mea = ["bundled_configs/*.yaml", "py.typed"]
+axonflow = ["py.typed"]
+axonflow_mea = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

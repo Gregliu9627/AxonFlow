@@ -4,17 +4,44 @@ import numpy as np
 import pandas as pd
 
 
+def normalize_id_str(value: object) -> str:
+    """Normalize an ID value to canonical string form (strip whitespace & `.0` float suffix)."""
+    if value is None or value is pd.NA:
+        return ""
+    if isinstance(value, (float, np.floating)):
+        if np.isnan(value):
+            return ""
+        if float(value).is_integer():
+            return str(int(value))
+        return str(float(value))
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    text = str(value).strip()
+    if text.endswith(".0"):
+        head = text[:-2]
+        if head and (head.isdigit() or (head[0] == "-" and head[1:].isdigit())):
+            return head
+    return text
+
+
+def normalize_id_series(series: pd.Series) -> pd.Series:
+    """Vectorized canonical ID string normalization preserving NA positions as empty string."""
+    return series.map(lambda v: "" if pd.isna(v) else normalize_id_str(v))
+
+
 def bad_for_recording(bad_intervals: pd.DataFrame | None, recording_id: str,
                       channel_ids: tuple[str, ...] | None = None) -> pd.DataFrame:
     """Union of shared and specified channel masks. None requests common clean time."""
     if bad_intervals is None or bad_intervals.empty:
         return pd.DataFrame(columns=["start_s", "stop_s"])
     result = bad_intervals
+    rec_key = normalize_id_str(recording_id)
     if "recording_id" in result.columns:
-        result = result.loc[result["recording_id"].astype(str) == str(recording_id)]
+        result = result.loc[normalize_id_series(result["recording_id"]) == rec_key]
     if channel_ids is not None and "channel_id" in result:
         ids = result["channel_id"]
-        result = result.loc[ids.isna() | ids.astype(str).isin(channel_ids)]
+        norm_targets = {normalize_id_str(ch) for ch in channel_ids}
+        result = result.loc[ids.isna() | normalize_id_series(ids).isin(norm_targets)]
     result = result[["start_s", "stop_s"]].copy()
     result["start_s"] = pd.to_numeric(result["start_s"], errors="coerce")
     result["stop_s"] = pd.to_numeric(result["stop_s"], errors="coerce")
@@ -61,11 +88,13 @@ def subtract_bad_intervals(
     cursor = float(start_s)
     if bad_intervals is None or bad_intervals.empty:
         return [(cursor, float(stop_s))]
-    bad_ordered = (
-        bad_intervals.sort_values("start_s")
-        if len(bad_intervals) > 1
-        else bad_intervals
-    )
+    bad_work = bad_intervals[["start_s", "stop_s"]].copy()
+    bad_work["start_s"] = pd.to_numeric(bad_work["start_s"], errors="coerce")
+    bad_work["stop_s"] = pd.to_numeric(bad_work["stop_s"], errors="coerce")
+    bad_work = bad_work.dropna(subset=["start_s", "stop_s"])
+    if bad_work.empty:
+        return [(cursor, float(stop_s))]
+    bad_ordered = bad_work.sort_values("start_s") if len(bad_work) > 1 else bad_work
     for bad in bad_ordered.itertuples(index=False):
         bad_start = max(float(bad.start_s), start_s)
         bad_stop = min(float(bad.stop_s), stop_s)

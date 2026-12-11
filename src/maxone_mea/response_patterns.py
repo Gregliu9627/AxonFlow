@@ -125,10 +125,19 @@ def classify_activity_patterns(
         how="inner",
         validate="many_to_one",
     )
-    if "recording_id" in merged_base.columns and "recording_id" in events.columns:
+    events_norm = events.copy()
+    if "phase" not in events_norm.columns:
+        if "condition" in events_norm.columns:
+            events_norm["phase"] = events_norm["condition"].astype(str)
+        else:
+            raise ValueError("events table must contain 'phase' or 'condition'")
+    events_norm["event_id"] = events_norm["event_id"].astype(str)
+    merged_base = merged_base.copy()
+    merged_base["event_id"] = merged_base["event_id"].astype(str)
+    if "recording_id" in merged_base.columns and "recording_id" in events_norm.columns:
         phase_lookup = (
-            events[["recording_id", "event_id", "phase"]]
-            .assign(recording_id=events["recording_id"].astype(str))
+            events_norm[["recording_id", "event_id", "phase"]]
+            .assign(recording_id=events_norm["recording_id"].astype(str))
             .drop_duplicates(["recording_id", "event_id"])
             .rename(columns={"phase": "_event_phase"})
         )
@@ -140,7 +149,7 @@ def classify_activity_patterns(
         )
     else:
         phase_lookup = (
-            events[["event_id", "phase"]]
+            events_norm[["event_id", "phase"]]
             .drop_duplicates("event_id")
             .rename(columns={"phase": "_event_phase"})
         )
@@ -171,7 +180,8 @@ def classify_activity_patterns(
     if "recording_id" not in result.columns and features_has_recording:
         # Single recording (multi-recording without shared keys raised above):
         # carry the identifier through the output.
-        result.insert(0, "recording_id", features["recording_id"].iloc[0])
+        rec_val = features["recording_id"].iloc[0] if not features.empty else pd.Series(dtype="object")
+        result.insert(0, "recording_id", rec_val)
     rate_floor_hz = float(config.get("rate_floor_hz", 0.001))
     role_map = (
         (baseline_phase, "baseline"),
@@ -192,10 +202,12 @@ def classify_activity_patterns(
         result = result.merge(
             current, on=key_columns, how="left", validate="many_to_one"
         )
-        result[f"{short}_n_spikes"] = (
-            result[f"{short}_n_spikes"].fillna(0).astype(int)
-        )
         obs_dur = pd.to_numeric(result[f"{short}_valid_duration_s"], errors="coerce")
+        raw_n = pd.to_numeric(result[f"{short}_n_spikes"], errors="coerce")
+        if obs_dur.notna().all():
+            result[f"{short}_n_spikes"] = raw_n.fillna(0).astype(int)
+        else:
+            result[f"{short}_n_spikes"] = np.where(obs_dur.notna(), raw_n.fillna(0.0), np.nan)
         raw_rate = pd.to_numeric(result[f"{short}_rate_hz"], errors="coerce")
         result[f"{short}_regularized_rate_hz"] = np.where(
             obs_dur.notna() & (obs_dur > 0.0) & raw_rate.notna(),
@@ -215,10 +227,10 @@ def classify_activity_patterns(
             / result[f"{reference}_regularized_rate_hz"]
         )
         mean, low, high = _posterior_log2_rate_ratio(
-            result[f"{reference}_n_spikes"].to_numpy(),
-            result[f"{reference}_valid_duration_s"].to_numpy(),
-            result[f"{comparison}_n_spikes"].to_numpy(),
-            result[f"{comparison}_valid_duration_s"].to_numpy(),
+            np.nan_to_num(result[f"{reference}_n_spikes"].to_numpy(float), nan=0.0),
+            result[f"{reference}_valid_duration_s"].to_numpy(float),
+            np.nan_to_num(result[f"{comparison}_n_spikes"].to_numpy(float), nan=0.0),
+            result[f"{comparison}_valid_duration_s"].to_numpy(float),
             credible_level,
         )
         result[f"{name}_posterior_mean_log2fc"] = mean
@@ -279,9 +291,12 @@ def classify_activity_patterns(
 
     treatment_down = (treatment <= -threshold) & treatment_supported_down
     treatment_up = (treatment >= threshold) & treatment_supported_up
+    treatment_stable = treatment.abs() < threshold
     threshold_crossed_unsupported = (
         ((treatment <= -threshold) & ~treatment_supported_down)
         | ((treatment >= threshold) & ~treatment_supported_up)
+        | (treatment_stable & (recovery_vs_baseline >= threshold) & ~recovery_supported_up)
+        | (treatment_stable & (recovery_vs_baseline <= -threshold) & ~recovery_supported_down)
     )
     recovered_near_baseline = recovery_vs_baseline.abs() <= recovery_tolerance
 
@@ -319,7 +334,6 @@ def classify_activity_patterns(
         )
     ] = "treatment_activated_partial_reversal"
 
-    treatment_stable = treatment.abs() < threshold
     pattern[
         treatment_stable
         & (recovery_vs_baseline >= threshold)
@@ -337,7 +351,14 @@ def classify_activity_patterns(
         & (treatment >= threshold)
         & treatment_supported_up
     )
-    pattern[baseline_silent & (pattern != "recovery_recruited")] = "baseline_silent"
+    credibly_suppressed = treatment_down | (
+        treatment_stable & (recovery_vs_baseline <= -threshold) & recovery_supported_down
+    )
+    pattern[
+        baseline_silent
+        & (pattern != "recovery_recruited")
+        & ~credibly_suppressed
+    ] = "baseline_silent"
     pattern[recruited_from_silent] = "baseline_silent_treatment_recruited"
     pattern[insufficient] = "insufficient_data"
 

@@ -146,6 +146,7 @@ def extract_mua_channel_waveforms(
     preprocessing_config: dict[str, Any],
     events: pd.DataFrame | None = None,
     bad_intervals: pd.DataFrame | None = None,
+    pulses: pd.DataFrame | None = None,
     window_label: str | None = None,
     label_column: str = "phase",
     min_spikes_per_channel: int = 100,
@@ -228,7 +229,67 @@ def extract_mua_channel_waveforms(
         if good_raw_ids and set(active).issubset({str(c) for c in good_raw_ids}):
             rec_for_ap = recording.select_channels(good_raw_ids)
 
+    if pulses is not None and not pulses.empty:
+        from .stim_blanking import wrap_stimulus_blanking_recording
+
+        rec_for_ap = wrap_stimulus_blanking_recording(
+            rec_for_ap, pulses=pulses, recording_id=str(recording_id), config=preprocessing_config
+        )
+    rec_dtype = (
+        rec_for_ap.get_dtype()
+        if hasattr(rec_for_ap, "get_dtype")
+        else getattr(rec_for_ap, "dtype", None)
+    )
+    if rec_dtype is not None and np.issubdtype(np.dtype(rec_dtype), np.unsignedinteger):
+        import spikeinterface.preprocessing as spre
+
+        rec_for_ap = spre.unsigned_to_signed(rec_for_ap)
+        rec_for_ap = spre.center(
+            rec_for_ap,
+            mode="median",
+            dtype="float32",
+            seed=int(preprocessing_config.get("centering_seed", 20260715)),
+        )
+    mua_shared_periods = np.empty((0, 2), dtype=np.int64)
+    mua_local_periods: dict[int, np.ndarray] = {}
+    if (
+        bad_intervals is not None
+        and not bad_intervals.empty
+        and bool(preprocessing_config.get("silence_artifacts", True))
+    ):
+        from .preprocessing import (
+            resolve_channel_blanking_periods,
+            wrap_tapered_blanking_recording,
+        )
+
+        mua_shared_periods, mua_local_periods = resolve_channel_blanking_periods(
+            bad_intervals,
+            str(recording_id),
+            [str(ch) for ch in rec_for_ap.channel_ids],
+            sampling_rate,
+            int(rec_for_ap.get_num_frames()),
+            local_mask_scope=str(preprocessing_config.get("local_mask_scope", "per_channel")),
+        )
+        if (len(mua_shared_periods) or mua_local_periods) and hasattr(rec_for_ap, "_recording_segments"):
+            rec_for_ap = wrap_tapered_blanking_recording(
+                rec_for_ap,
+                shared_periods=mua_shared_periods,
+                local_periods_by_col=mua_local_periods,
+                taper_ms=float(preprocessing_config.get("silence_taper_ms", 3.0)),
+                bridge_mode="zero",
+            )
+
     processed = apply_ap_signal_processing(rec_for_ap, preprocessing_config)
+    if (len(mua_shared_periods) or mua_local_periods) and hasattr(processed, "_recording_segments"):
+        from .preprocessing import wrap_tapered_blanking_recording
+
+        processed = wrap_tapered_blanking_recording(
+            processed,
+            shared_periods=mua_shared_periods,
+            local_periods_by_col=mua_local_periods,
+            taper_ms=0.0,
+            bridge_mode="zero",
+        )
     pre = int(round(ms_before * sampling_rate / 1e3))
     post = int(round(ms_after * sampling_rate / 1e3))
     margin = int(round(filter_margin_ms * sampling_rate / 1e3))
@@ -337,7 +398,19 @@ def extract_mua_channel_waveforms(
         )
         waveforms.append(representative)
 
-    summary = pd.DataFrame(rows)
+    mua_summary_cols = [
+        "view",
+        "site_key",
+        "channel_id",
+        "unit_id",
+        "x_um",
+        "y_um",
+        "n_spikes_in_window",
+        "n_waveforms_averaged",
+        "peak_to_peak",
+        "trough_depth",
+    ]
+    summary = pd.DataFrame(rows, columns=mua_summary_cols)
     waveform_array = (
         np.asarray(waveforms, dtype=float)
         if waveforms
@@ -418,7 +491,6 @@ def extract_sua_template_waveforms(
 
     curves: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     template_source = "unavailable"
-    analyzer_in_uv = False
     if templates is not None and len(templates):
         table = templates.copy()
         table["unit_id"] = table["unit_id"].astype(str)
@@ -433,14 +505,6 @@ def extract_sua_template_waveforms(
         from spikeinterface import load_sorting_analyzer
 
         analyzer = load_sorting_analyzer(str(analyzer_dir))
-        analyzer_rec = getattr(analyzer, "recording", None)
-        analyzer_in_uv = bool(
-            getattr(analyzer, "return_in_uV", getattr(analyzer, "return_scaled", False))
-            and (
-                analyzer_rec is None
-                or getattr(analyzer_rec, "has_scaleable_traces", lambda: True)()
-            )
-        )
         template_data = analyzer.get_extension("templates").get_data()
         sampling_rate = float(analyzer.sampling_frequency)
         for index, unit_id in enumerate(analyzer.unit_ids):
@@ -464,10 +528,11 @@ def extract_sua_template_waveforms(
     if features.empty:
         raise ValueError("no curated unit has both a template and a main-channel position")
 
-    # One shared time grid so every glyph spans the same window.
-    grid_start = max(float(times[0]) for times, _ in curves.values())
-    grid_stop = min(float(times[-1]) for times, _ in curves.values())
-    step = min(float(np.median(np.diff(times))) for times, _ in curves.values())
+    # One shared time grid across retained curated units so every glyph spans the same window.
+    retained_curves = [curves[str(u)] for u in features["unit_id"]]
+    grid_start = max(float(times[0]) for times, _ in retained_curves)
+    grid_stop = min(float(times[-1]) for times, _ in retained_curves)
+    step = min(float(np.median(np.diff(times))) for times, _ in retained_curves)
     if not np.isfinite(step) or step <= 0 or grid_stop <= grid_start:
         raise ValueError("SUA templates do not share a usable time grid")
     grid = np.arange(grid_start, grid_stop + 0.5 * step, step)
@@ -477,7 +542,7 @@ def extract_sua_template_waveforms(
         and not features["amplitude_unit"].dropna().empty
         and set(features["amplitude_unit"].dropna().astype(str).str.strip().str.lower()) == {"uv"}
     )
-    already_in_uv = features_in_uv or analyzer_in_uv
+    already_in_uv = features_in_uv
     scale = 1.0 if already_in_uv else (float(lsb_uv) if lsb_uv else 1.0)
     resolved_unit = "uV" if (already_in_uv or lsb_uv) else "adc_counts"
     waveforms: list[np.ndarray] = []
@@ -490,8 +555,19 @@ def extract_sua_template_waveforms(
         if not np.isfinite(amplitude) or amplitude <= 0:
             dropped_degenerate.append(unit_id)
             continue
-        # Restore the measured amplitude the normalization divided out.
-        waveform = np.interp(grid, times, normalized) * amplitude * scale
+        # Restore the measured amplitude and native polarity the PCA normalization transformed.
+        unit_norm = normalized
+        if template_source == "unit_template_waveforms_normalized":
+            trough_idx = int(np.argmin(unit_norm))
+            post_span = float(np.max(unit_norm[trough_idx:]) - unit_norm[trough_idx]) if trough_idx < len(unit_norm) else 0.0
+            scale_ptp = amplitude / post_span if (np.isfinite(post_span) and post_span > 1e-6) else amplitude
+            was_inv = bool(getattr(feature, "waveform_was_inverted", False))
+            if not was_inv and str(getattr(feature, "waveform_polarity", "")) == "positive_first_inverted":
+                was_inv = True
+            unit_restored = (-unit_norm if was_inv else unit_norm) * scale_ptp
+        else:
+            unit_restored = unit_norm * amplitude
+        waveform = np.interp(grid, times, unit_restored) * scale
         if not np.isfinite(waveform).all() or np.ptp(waveform) <= 0:
             dropped_degenerate.append(unit_id)
             continue
@@ -513,7 +589,21 @@ def extract_sua_template_waveforms(
             }
         )
 
-    summary = pd.DataFrame(rows)
+    sua_summary_cols = [
+        "view",
+        "site_key",
+        "channel_id",
+        "unit_id",
+        "x_um",
+        "y_um",
+        "unit_x_um",
+        "unit_y_um",
+        "n_spikes_in_window",
+        "n_waveforms_averaged",
+        "peak_to_peak",
+        "spatial_spread_um",
+    ]
+    summary = pd.DataFrame(rows, columns=sua_summary_cols)
     waveform_array = (
         np.asarray(waveforms, dtype=float) if waveforms else np.empty((0, len(grid)), dtype=float)
     )

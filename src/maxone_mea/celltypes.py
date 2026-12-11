@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Callable
 
 import numpy as np
@@ -14,19 +13,12 @@ from scipy.interpolate import CubicSpline
 
 from .clustering import (
     BIMODALITY_COEFFICIENT_REFERENCE,
-    GateThresholds,
-    PhenotypeScaler,
-    add_scientific_gates,
-    annotate_method_consensus,
-    best_k1_null_bic,
     cluster_quality,
-    confidence_threshold_for_method,
     fit_partition,
     leave_one_group_out_stability,
     modality_diagnostics_frame,
     partition_metrics,
     partition_subsample_stability,
-    robustness_selection_key,
 )
 
 # Backward-compatible aliases: the scientific primitives moved to the shared
@@ -359,6 +351,11 @@ def waveform_eligible_mask(table: pd.DataFrame, config: dict) -> pd.Series:
     mask = table["quality_tier"].isin(tiers)
     if config.get("exclude_duplicate_candidates", False) and "duplicate_candidate_exclude" in table:
         mask &= ~table["duplicate_candidate_exclude"].fillna(False).astype(bool)
+    if (
+        config.get("exclude_positive_inverted_from_somatic_fit", False)
+        and "waveform_was_inverted" in table
+    ):
+        mask &= ~table["waveform_was_inverted"].fillna(False).astype(bool)
     return mask
 
 
@@ -401,11 +398,99 @@ def waveform_fit_cohorts(table: pd.DataFrame, config: dict) -> dict[str, pd.Seri
     return cohorts
 
 
+def _raw_compartment_and_propagation_features(
+    template: np.ndarray,
+    channel_locations: np.ndarray,
+    main_index: int,
+    sampling_rate_hz: float,
+    *,
+    inverted: bool,
+    half_width_ms: float,
+) -> dict[str, Any]:
+    """Extract pre-inversion HD-MEA polarity/compartment cues and axonal conduction speed."""
+    raw_main = np.asarray(template[:, main_index], dtype=float).copy()
+    baseline_n = max(1, min(5, len(raw_main) // 5))
+    raw_main -= np.median(raw_main[:baseline_n])
+    pre_pos_ratio = np.nan
+    compartment = "somatic_negative_trough"
+    if raw_main.size >= 5 and np.isfinite(raw_main).all():
+        idx_min = int(np.argmin(raw_main))
+        trough_mag = abs(float(raw_main[idx_min]))
+        if trough_mag > 0:
+            pre_seg = raw_main[:idx_min] if idx_min > 0 else np.empty(0, dtype=float)
+            post_seg = raw_main[idx_min + 1 :] if idx_min + 1 < raw_main.size else np.empty(0, dtype=float)
+            pre_pos = float(np.max(pre_seg)) if pre_seg.size else 0.0
+            post_pos = float(np.max(post_seg)) if post_seg.size else 0.0
+            pre_pos_ratio = max(0.0, pre_pos) / trough_mag
+            post_pos_ratio = max(0.0, post_pos) / trough_mag
+            if inverted:
+                compartment = "positive_dominant_capacitive_or_return"
+            elif (
+                pre_pos_ratio >= 0.20
+                and post_pos_ratio >= 0.15
+                and np.isfinite(half_width_ms)
+                and half_width_ms < 0.35
+            ):
+                compartment = "putative_axonal_triphasic"
+    elif inverted:
+        compartment = "positive_dominant_capacitive_or_return"
+
+    # Multi-electrode axonal conduction velocity: OLS of distance_um vs trough latency_ms
+    # across footprint channels with >= 20% main-channel PTP and >= 35 um spatial span.
+    prop_velocity_m_s = np.nan
+    prop_r2 = np.nan
+    channel_ptp = np.ptp(template, axis=0)
+    main_ptp = float(channel_ptp[main_index]) if channel_ptp.size else 0.0
+    if (
+        main_ptp > 0
+        and sampling_rate_hz > 0
+        and len(channel_locations) == template.shape[1]
+        and template.shape[0] >= 5
+    ):
+        active_idx = np.flatnonzero(channel_ptp >= 0.20 * main_ptp)
+        if active_idx.size >= 3:
+            t_ms_coords = np.arange(template.shape[0], dtype=float) * 1000.0 / float(sampling_rate_hz)
+            trough_times = []
+            valid_chs = []
+            for ch_i in active_idx:
+                tr = np.asarray(template[:, ch_i], dtype=float)
+                tr = tr - np.median(tr[:baseline_n])
+                if np.isfinite(tr).all():
+                    trough_times.append(_subsample_trough_position(tr, t_ms_coords))
+                    valid_chs.append(int(ch_i))
+            if len(valid_chs) >= 3:
+                t_arr = np.asarray(trough_times, dtype=float)
+                origin_pos = int(np.argmin(t_arr))
+                origin_ch = valid_chs[origin_pos]
+                lat_ms = t_arr - float(t_arr[origin_pos])
+                pts = channel_locations[valid_chs]
+                dist_um = np.linalg.norm(pts - channel_locations[origin_ch][None, :], axis=1)
+                if float(np.max(dist_um)) >= 35.0 and float(np.max(lat_ms)) > 1e-3:
+                    var_t = float(np.sum((lat_ms - np.mean(lat_ms)) ** 2))
+                    var_d = float(np.sum((dist_um - np.mean(dist_um)) ** 2))
+                    if var_t > 1e-12 and var_d > 1e-12:
+                        cov_td = float(np.sum((lat_ms - np.mean(lat_ms)) * (dist_um - np.mean(dist_um))))
+                        slope_um_per_ms = cov_td / var_t
+                        r_val = cov_td / np.sqrt(var_t * var_d)
+                        r2_val = float(r_val * r_val)
+                        v_m_s = float(slope_um_per_ms / 1000.0)
+                        if 0.05 <= v_m_s <= 5.0 and r2_val >= 0.60:
+                            prop_velocity_m_s = v_m_s
+                            prop_r2 = r2_val
+    return {
+        "pre_trough_positive_peak_ratio": float(pre_pos_ratio) if np.isfinite(pre_pos_ratio) else np.nan,
+        "waveform_compartment_putative": compartment,
+        "footprint_propagation_velocity_m_per_s": prop_velocity_m_s,
+        "footprint_propagation_r2": prop_r2,
+    }
+
+
 def extract_template_features(
     analyzer,
     *,
     waveform_upsample_factor: int = 10,
     fit_unit_ids: set[str] | None = None,
+    exclude_positive_inverted_from_pca_fit: bool = False,
 ) -> pd.DataFrame:
     """Extract shape, spatial-footprint, and normalized-waveform PCA features."""
     from sklearn.decomposition import PCA
@@ -438,6 +523,16 @@ def extract_template_features(
         )
         features["waveform_polarity"] = (
             "positive_first_inverted" if inverted else "negative_trough_first"
+        )
+        features.update(
+            _raw_compartment_and_propagation_features(
+                template,
+                channel_locations,
+                main_index,
+                float(analyzer.sampling_frequency),
+                inverted=inverted,
+                half_width_ms=float(features.get("half_width_ms", np.nan)),
+            )
         )
 
         distances = np.linalg.norm(channel_locations - channel_locations[main_index][None, :], axis=1)
@@ -479,14 +574,30 @@ def extract_template_features(
                 "spatial_spread_um",
                 "footprint_channel_count_20pct",
                 "amplitude_unit",
+                "waveform_was_inverted",
+                "trough_amplitude",
+                "post_trough_peak",
+                "peak_to_peak_amplitude",
+                "trough_index",
+                "post_trough_peak_index",
                 "trough_to_peak_ms",
                 "half_width_ms",
+                "repolarization_slope_per_ms",
+                "repolarization_slope_native_per_ms",
+                "waveform_valid",
+                "waveform_metric_valid",
+                "waveform_metric_qc_reason",
+                "trough_time_ms_upsampled",
+                "peak_time_ms_upsampled",
                 "trough_to_peak_ms_upsampled",
                 "negative_half_width_ms_upsampled",
                 "peak_to_trough_ratio_upsampled",
-                "repolarization_slope_per_ms",
-                "waveform_valid",
-                "waveform_metric_valid",
+                "repolarization_slope_normalized_per_ms",
+                "waveform_polarity",
+                "pre_trough_positive_peak_ratio",
+                "waveform_compartment_putative",
+                "footprint_propagation_velocity_m_per_s",
+                "footprint_propagation_r2",
             ]
         )
     matrix = np.asarray(normalized_waveforms, dtype=float)
@@ -494,6 +605,14 @@ def extract_template_features(
     fit = valid.copy()
     if fit_unit_ids is not None:
         fit &= np.isin(np.asarray(analyzer.unit_ids).astype(str), list(fit_unit_ids))
+    if (
+        exclude_positive_inverted_from_pca_fit
+        and "waveform_was_inverted" in result.columns
+        and len(fit)
+    ):
+        not_inv = ~result["waveform_was_inverted"].fillna(False).to_numpy(bool)
+        if int(np.count_nonzero(fit & not_inv)) >= 2:
+            fit &= not_inv
     if "waveform_valid" in result.columns and len(fit):
         valid_wf = result["waveform_valid"].fillna(False).to_numpy(bool)
         if int(np.count_nonzero(fit & valid_wf)) >= 2:
@@ -735,12 +854,21 @@ def refit_pooled_waveform_pca(
         )
     grid = np.arange(grid_start, grid_stop + 0.5 * finest_step, finest_step)
     grid = grid[grid <= grid_stop + 1e-9]
-    aligned_parts = [part for part in aligned_parts
-                     if part[1][0] <= grid[0] + 1e-9 and part[1][-1] >= grid[-1] - 1e-9]
+    grid_span = float(grid[-1] - grid[0])
+    # Allow non-fit units whose aligned template covers >= 90% of the fit grid (e.g. 1-sample
+    # jitter) to be projected with edge clamping rather than dropped as missing PCA.
+    retained_parts: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for unit_key, times, values in aligned_parts:
+        ov_lo = max(float(times[0]), float(grid[0]))
+        ov_hi = min(float(times[-1]), float(grid[-1]))
+        if grid_span > 0 and (ov_hi - ov_lo) >= 0.90 * grid_span - 1e-9:
+            retained_parts.append((unit_key, times, values))
+    aligned_parts = retained_parts
 
     unit_keys = [unit_key for unit_key, _, _ in aligned_parts]
     curves = [
-        np.interp(grid, times, values) for _, times, values in aligned_parts
+        np.interp(grid, times, values, left=float(values[0]), right=float(values[-1]))
+        for _, times, values in aligned_parts
     ]
 
     matrix = np.vstack(curves)
@@ -1103,939 +1231,9 @@ def cluster_waveform_features_detailed(
     independently fitted K-means, Ward, or HDBSCAN solution. Otherwise the
     valid waveforms remain a single continuum.
     """
-    from sklearn.mixture import GaussianMixture
+    from ._waveform_clustering import cluster_waveform_features_detailed_impl
 
-    pca_explained_variance = waveform_features.attrs.get(
-        "waveform_pca_explained_variance",
-        pd.DataFrame(
-            columns=[
-                "component",
-                "explained_variance_fraction",
-                "selected_for_default_clustering",
-            ]
-        ),
-    )
-    quality_columns = [
-        column
-        for column in (
-            "unit_id",
-            "quality_tier",
-            "quality_tier_enhanced",
-            "duplicate_candidate_exclude",
-        )
-        if column in quality_metrics.columns
-    ]
-    table = waveform_features.merge(
-        quality_metrics[quality_columns], on="unit_id", how="left", validate="one_to_one"
-    )
-    table["unit_id"] = table["unit_id"].astype(str)
-    fit_eligible_mask = waveform_eligible_mask(table, config)
-    assignment_mask = waveform_assignment_mask(table, config)
-
-    feature_sets = _feature_sets(table, config)
-    if not feature_sets:
-        raise ValueError("No configured waveform feature set is available")
-    scaler_name = str(config.get("scaler", "robust")).lower()
-    scaler_factory = partial(PhenotypeScaler, scaler_name)
-    random_seed = int(config.get("random_seed", 0))
-    max_clusters_requested = int(config.get("max_clusters", 6))
-    covariance_types = [
-        str(value) for value in config.get("gmm_covariance_types", ["full", "tied", "diag", "spherical"])
-    ]
-    stability_repeats = int(config.get("bootstrap_repeats", 100))
-    minimum_assignment_probability = float(config.get("minimum_assignment_probability", 0.80))
-    minimum_silhouette = float(config.get("minimum_silhouette", 0.25))
-    minimum_bic_improvement = float(config.get("minimum_bic_improvement_vs_k1", 10.0))
-    minimum_subsample_ari = float(config.get("minimum_subsample_ari", 0.80))
-    minimum_group_stability_ari = float(config.get("minimum_leave_one_group_out_ari", 0.75))
-    minimum_method_agreement_ari = float(config.get("minimum_method_agreement_ari", 0.75))
-    require_method_consensus = bool(config.get("require_method_consensus", True))
-    gate_thresholds = GateThresholds.from_config(config)
-    # Resolve on the assignment-eligible rows only: those are the rows any
-    # candidate fit can cluster, so "fully non-null" is judged where it is
-    # actually used.
-    (
-        stability_group_column,
-        stability_columns_skipped,
-    ) = _resolve_stability_group_column(table.loc[fit_eligible_mask], config)
-
-    cohorts = waveform_fit_cohorts(table, config)
-    diagnostics: list[dict[str, Any]] = []
-    sensitivity_parts: list[pd.DataFrame] = []
-    fitted_models: dict[str, tuple[Any, Any, np.ndarray, pd.Index, np.ndarray, list[str]]] = {}
-    candidate_partitions: dict[str, tuple[pd.Index, np.ndarray]] = {}
-
-    configured_primary = str(config.get("primary_feature_set", next(iter(feature_sets))))
-    primary_feature_order = [
-        configured_primary,
-        *[str(value) for value in config.get("primary_feature_set_fallbacks", [])],
-        *feature_sets,
-    ]
-    primary_feature_order = list(
-        dict.fromkeys(name for name in primary_feature_order if name in feature_sets)
-    )
-
-    for feature_set_name, feature_names in feature_sets.items():
-        finite = np.isfinite(table[feature_names].to_numpy(float)).all(axis=1)
-        for cohort_name, cohort_mask in cohorts.items():
-            fit_mask = cohort_mask & finite & fit_eligible_mask
-            fit_indices = table.index[fit_mask]
-            if cohort_name == "strict":
-                minimum_for_two = 2 * _minimum_cluster_size(len(fit_indices), config)
-                if len(fit_indices) < minimum_for_two:
-                    continue
-            if not len(fit_indices):
-                continue
-            scaler = scaler_factory()
-            feature_weights = waveform_feature_weights(feature_set_name, feature_names, config)
-            fit_raw_values = table.loc[fit_indices, feature_names].to_numpy(float)
-            fit_values = scaler.fit_transform(table.loc[fit_indices, feature_names]) * feature_weights
-            fit_fold_transform = _scaling_fold_transform(scaler_factory, feature_weights)
-            min_size = _minimum_cluster_size(len(fit_indices), config)
-            max_clusters = min(
-                max_clusters_requested,
-                max(1, len(fit_indices) // max(1, min_size)),
-            )
-            fit_groups = (
-                # The resolver guarantees full annotation on the eligible rows,
-                # so no "missing_group" pseudo-group can be fabricated here.
-                table.loc[fit_indices, stability_group_column].astype(str).to_numpy()
-                if stability_group_column is not None
-                else None
-            )
-            group_gate_applied = bool(fit_groups is not None and len(np.unique(fit_groups)) >= 2)
-            # ``full`` is always fitted at k=1 even when the configured grid
-            # excludes it: the one-cluster null must be able to express
-            # correlated single continua, otherwise a diagonal-only grid can
-            # "reject" k=1 on data that is one correlated cluster.
-            grid_covariance_types = list(dict.fromkeys([*covariance_types, "full"]))
-            for covariance_type in grid_covariance_types:
-                component_sweep = (
-                    range(1, max_clusters + 1)
-                    if covariance_type in covariance_types
-                    else range(1, 2)
-                )
-                for n_components in component_sweep:
-                    model_id = f"gmm__{feature_set_name}__{cohort_name}__{covariance_type}__k{n_components}"
-                    try:
-                        model = GaussianMixture(
-                            n_components=n_components,
-                            covariance_type=covariance_type,
-                            random_state=random_seed,
-                            n_init=20,
-                            reg_covar=float(config.get("gmm_reg_covar", 1e-6)),
-                        ).fit(fit_values)
-                        raw_labels = model.predict(fit_values)
-                        probabilities = np.max(model.predict_proba(fit_values), axis=1)
-                        partition_metrics = _partition_metrics(
-                            fit_values,
-                            raw_labels,
-                            probabilities,
-                            confidence_threshold=minimum_assignment_probability,
-                            groups=fit_groups,
-                        )
-                        stability_mean = stability_p10 = np.nan
-                        stability_successes = 0
-                        if n_components > 1:
-                            (
-                                stability_mean,
-                                stability_p10,
-                                stability_successes,
-                            ) = _partition_subsample_stability(
-                                fit_values,
-                                raw_labels,
-                                method="gmm",
-                                n_clusters=n_components,
-                                repeats=stability_repeats,
-                                seed=random_seed,
-                                covariance_type=covariance_type,
-                                min_cluster_size=min_size,
-                                hdbscan_min_samples=int(
-                                    config.get(
-                                        "hdbscan_min_samples",
-                                        max(2, min_size // 2),
-                                    )
-                                ),
-                                raw_values=fit_raw_values,
-                                fold_transform=fit_fold_transform,
-                            )
-                        leave_one_group_out_ari = (
-                            _leave_one_group_out_stability(
-                                fit_values,
-                                raw_labels,
-                                fit_groups,
-                                method="gmm",
-                                n_clusters=n_components,
-                                seed=random_seed,
-                                covariance_type=covariance_type,
-                                min_cluster_size=min_size,
-                                raw_values=fit_raw_values,
-                                fold_transform=fit_fold_transform,
-                            )
-                            if n_components > 1 and group_gate_applied
-                            else np.nan
-                        )
-                        diagnostics.append(
-                            {
-                                "model_id": model_id,
-                                "method": "gmm",
-                                "feature_set": feature_set_name,
-                                "fit_cohort": cohort_name,
-                                "n_fit_units": len(fit_indices),
-                                "n_clusters": n_components,
-                                "covariance_type": covariance_type,
-                                "bic": float(model.bic(fit_values)),
-                                "aic": float(model.aic(fit_values)),
-                                "converged": bool(model.converged_),
-                                "n_iterations": int(model.n_iter_),
-                                "required_minimum_cluster_size": min_size,
-                                "bootstrap_ari_mean": stability_mean,
-                                "bootstrap_ari_p10": stability_p10,
-                                "bootstrap_successes": stability_successes,
-                                "subsample_ari_mean": stability_mean,
-                                "subsample_ari_p10": stability_p10,
-                                "leave_one_group_out_ari": leave_one_group_out_ari,
-                                "stability_group_column": stability_group_column,
-                                "n_stability_groups": (
-                                    len(np.unique(fit_groups)) if fit_groups is not None else 0
-                                ),
-                                "group_gate_applied": group_gate_applied,
-                                **partition_metrics,
-                            }
-                        )
-                        fitted_models[model_id] = (
-                            model,
-                            scaler,
-                            feature_weights,
-                            fit_indices,
-                            raw_labels,
-                            feature_names,
-                        )
-                        candidate_partitions[model_id] = (
-                            fit_indices,
-                            raw_labels,
-                        )
-                    except (ValueError, np.linalg.LinAlgError) as exc:
-                        diagnostics.append(
-                            {
-                                "model_id": model_id,
-                                "method": "gmm",
-                                "feature_set": feature_set_name,
-                                "fit_cohort": cohort_name,
-                                "n_fit_units": len(fit_indices),
-                                "n_clusters": n_components,
-                                "covariance_type": covariance_type,
-                                "converged": False,
-                                "error": f"{type(exc).__name__}: {exc}",
-                                "group_gate_applied": group_gate_applied,
-                            }
-                        )
-
-    diagnostic_table = pd.DataFrame(diagnostics)
-    primary_feature_set: str | None = None
-    primary_fit_cohort: str | None = None
-    if not diagnostic_table.empty:
-        for cohort_name in ("strict", "all_curated", "high_confidence"):
-            for feature_set_name in primary_feature_order:
-                available = diagnostic_table.loc[
-                    diagnostic_table["method"].eq("gmm")
-                    & diagnostic_table["feature_set"].eq(feature_set_name)
-                    & diagnostic_table["fit_cohort"].eq(cohort_name)
-                    & diagnostic_table["converged"].fillna(False)
-                    & diagnostic_table["n_clusters"].eq(1)
-                ]
-                if not available.empty:
-                    primary_feature_set = feature_set_name
-                    primary_fit_cohort = cohort_name
-                    break
-            if primary_feature_set is not None:
-                break
-
-    feature_manifest_rows: list[dict[str, Any]] = []
-    interpolation_backend = (
-        f"cubic_spline_{int(waveform_features.attrs.get('waveform_upsample_factor', 10))}x"
-    )
-    for feature_set_name, feature_names in feature_sets.items():
-        for feature_name in feature_names:
-            # Shared with the modality-diagnostics table so the two exports
-            # cannot disagree about what a given feature is.
-            feature_role = _feature_role(feature_name)
-            feature_manifest_rows.append(
-                {
-                    "feature_set": feature_set_name,
-                    "feature_name": feature_name,
-                    "feature_role": feature_role,
-                    # Every clustering feature is gain-invariant, including the
-                    # spatial block: ``spatial_spread_um`` uses sum-normalized
-                    # channel weights and ``footprint_channel_count_20pct``
-                    # thresholds relative to the main-channel amplitude, so a
-                    # global gain change cancels in both.
-                    "gain_independent": True,
-                    "interpolation_backend": interpolation_backend,
-                    "raw_amplitude_excluded": True,
-                    "configured_primary": feature_set_name == configured_primary,
-                    "selected_primary_feature_set": (feature_set_name == primary_feature_set),
-                    "block_weight": float(
-                        waveform_feature_weights(feature_set_name, feature_names, config)[
-                            feature_names.index(feature_name)
-                        ]
-                    ),
-                }
-            )
-    feature_manifest = pd.DataFrame(feature_manifest_rows)
-
-    if primary_feature_set is None or primary_fit_cohort is None:
-        selected_feature_set = primary_feature_order[0]
-        selected_features = feature_sets[selected_feature_set]
-        valid_assignment = assignment_mask & np.isfinite(table[selected_features].to_numpy(float)).all(axis=1)
-        synthetic_model_id = f"gmm__{selected_feature_set}__all_curated__full__k1_insufficient"
-        synthetic = pd.DataFrame(
-            [
-                {
-                    "model_id": synthetic_model_id,
-                    "method": "gmm",
-                    "feature_set": selected_feature_set,
-                    "fit_cohort": "all_curated",
-                    "n_fit_units": int(valid_assignment.sum()),
-                    "n_clusters": 1,
-                    "covariance_type": "full",
-                    "converged": False,
-                    "selected_primary": True,
-                    "accepted": False,
-                    "selection_reason": "insufficient_units_for_waveform_clustering",
-                }
-            ]
-        )
-        diagnostic_table = pd.concat([diagnostic_table, synthetic], ignore_index=True)
-        table["waveform_cluster"] = pd.NA
-        table["waveform_cluster_model"] = pd.NA
-        table["waveform_cluster_probability"] = np.nan
-        table["waveform_cluster_assignment_status"] = "not_in_assignment_tier"
-        table["waveform_cluster_model_id"] = synthetic_model_id
-        table.loc[valid_assignment, "waveform_cluster"] = "waveform_unresolved_insufficient_units"
-        table.loc[valid_assignment, "waveform_cluster_model"] = "K1_not_fitted"
-        table.loc[valid_assignment, "waveform_cluster_assignment_status"] = (
-            "insufficient_units_for_clustering"
-        )
-        invalid_assignment = assignment_mask & ~valid_assignment
-        table.loc[invalid_assignment, "waveform_cluster"] = "waveform_invalid"
-        table.loc[invalid_assignment, "waveform_cluster_model"] = "not_fitted"
-        table.loc[invalid_assignment, "waveform_cluster_assignment_status"] = (
-            "invalid_morphology_not_clustered"
-        )
-        # The contract columns are not conditional on a model having been fitted:
-        # a consumer reading this table sees ``waveform_unresolved_*`` labels and
-        # must be told, on the same row, what those are not.
-        table["waveform_phenotype_interpretation"] = WAVEFORM_PHENOTYPE_INTERPRETATION
-        table["waveform_phenotype_interpretation_short"] = WAVEFORM_PHENOTYPE_INTERPRETATION_SHORT
-        modality_diagnostics = waveform_feature_modality_diagnostics(
-            table.loc[valid_assignment],
-            selected_features,
-            feature_set_name=selected_feature_set,
-            fit_cohort="all_curated",
-            model_id=synthetic_model_id,
-            config=config,
-        )
-        selection_summary = pd.DataFrame(
-            [
-                {
-                    "outcome": "insufficient_units",
-                    "selection_reason": "insufficient_units_for_waveform_clustering",
-                    "selected_model_id": synthetic_model_id,
-                    "selected_method": "none",
-                    "selected_k": 1,
-                    "selected_feature_set": selected_feature_set,
-                    "selected_fit_cohort": "all_curated",
-                    "stability_group_column": stability_group_column,
-                    "stability_group_column_skipped_missing_values": (
-                        ";".join(stability_columns_skipped)
-                    ),
-                    "gate_statistics_scope": "in_sample_grid_maximum",
-                    "n_candidates_evaluated": int(len(diagnostic_table)),
-                    **_modality_selection_summary_fields(modality_diagnostics, config),
-                }
-            ]
-        )
-        return WaveformClusteringResult(
-            assignments=table,
-            centers=pd.DataFrame(),
-            model_diagnostics=diagnostic_table,
-            sensitivity_assignments=pd.DataFrame(
-                columns=[
-                    "model_id",
-                    "unit_id",
-                    "waveform_cluster",
-                    "assignment_probability",
-                    # Same contract columns as the populated table, so the
-                    # parquet schema does not change with the outcome.
-                    "waveform_phenotype_interpretation",
-                    "waveform_phenotype_interpretation_short",
-                ]
-            ),
-            feature_manifest=feature_manifest,
-            pca_explained_variance=pca_explained_variance,
-            selection_summary=selection_summary,
-            feature_modality_diagnostics=modality_diagnostics,
-        )
-
-    primary_grid = (
-        diagnostic_table["method"].eq("gmm")
-        & diagnostic_table["feature_set"].eq(primary_feature_set)
-        & diagnostic_table["fit_cohort"].eq(primary_fit_cohort)
-        & diagnostic_table["converged"].fillna(False)
-    )
-    best_features = feature_sets[primary_feature_set]
-    finite_primary = np.isfinite(table[best_features].to_numpy(float)).all(axis=1)
-    alt_mask = cohorts[primary_fit_cohort] & finite_primary & fit_eligible_mask
-    alt_indices = table.index[alt_mask]
-    alt_scaler = scaler_factory()
-    alt_weights = waveform_feature_weights(primary_feature_set, best_features, config)
-    alt_raw_values = table.loc[alt_indices, best_features].to_numpy(float)
-    alt_values = alt_scaler.fit_transform(table.loc[alt_indices, best_features]) * alt_weights
-    alt_fold_transform = _scaling_fold_transform(scaler_factory, alt_weights)
-
-    # The k=1 null is the BEST one-component model across covariance families
-    # (always including ``full``), enforced by the shared engine primitive so
-    # both phenotype views apply one contract. Comparing each family only
-    # against its own k=1 lets a diagonal k=2 "beat" a diagonal k=1 on data
-    # that a full-covariance single cluster explains better than either.
-    # ``alt_values`` is exactly the primary grid's fit matrix (identical mask
-    # and deterministic scaler), and k=1 GMM fits are deterministic, so this
-    # reproduces the grid's own k=1 BICs and family choice.
-    diagnostic_table["bic_improvement_vs_k1"] = np.nan
-    diagnostic_table["null_bic"] = np.nan
-    diagnostic_table["null_bic_covariance_type"] = pd.NA
-    gmm_reg = float(config.get("gmm_reg_covar", 1e-6))
-    for (fset_name, cohort_name), grp_idx in diagnostic_table.groupby(
-        ["feature_set", "fit_cohort"], sort=False, observed=True
-    ).groups.items():
-        if fset_name == primary_feature_set and cohort_name == primary_fit_cohort:
-            mat = alt_values
-        else:
-            f_cols = feature_sets.get(str(fset_name))
-            c_mask = cohorts.get(str(cohort_name))
-            if not f_cols or c_mask is None:
-                continue
-            finite_m = np.isfinite(table[f_cols].to_numpy(float)).all(axis=1)
-            sub_mask = c_mask & finite_m & fit_eligible_mask
-            sub_idx = table.index[sub_mask]
-            if len(sub_idx) < 2:
-                continue
-            sub_scaler = scaler_factory()
-            sub_weights = waveform_feature_weights(str(fset_name), f_cols, config)
-            mat = sub_scaler.fit_transform(table.loc[sub_idx, f_cols]) * sub_weights
-        n_bic, n_fam, _ = best_k1_null_bic(
-            mat,
-            covariance_types=covariance_types,
-            seed=random_seed,
-            gmm_reg_covar=gmm_reg,
-            gmm_n_init=20,
-        )
-        if np.isfinite(n_bic):
-            sub_target = (
-                diagnostic_table.index.isin(grp_idx)
-                & diagnostic_table["method"].eq("gmm")
-                & diagnostic_table["bic"].notna()
-            )
-            diagnostic_table.loc[sub_target, "bic_improvement_vs_k1"] = (
-                n_bic - diagnostic_table.loc[sub_target, "bic"]
-            )
-            diagnostic_table.loc[sub_target, "null_bic"] = n_bic
-            diagnostic_table.loc[sub_target, "null_bic_covariance_type"] = n_fam
-
-    diagnostic_table = add_scientific_gates(diagnostic_table, gate_thresholds)
-    min_size = _minimum_cluster_size(len(alt_indices), config)
-    max_alt_k = min(
-        max_clusters_requested,
-        max(1, len(alt_indices) // max(1, min_size)),
-    )
-    alt_groups = (
-        table.loc[alt_indices, stability_group_column].astype(str).to_numpy()
-        if stability_group_column is not None
-        else None
-    )
-    alt_group_gate = bool(alt_groups is not None and len(np.unique(alt_groups)) >= 2)
-    alternative_rows: list[dict[str, Any]] = []
-    hdbscan_min_samples = int(config.get("hdbscan_min_samples", max(2, min_size // 2)))
-
-    for method in ("kmeans", "ward"):
-        for k in range(2, max_alt_k + 1):
-            model_id = f"{method}__{primary_feature_set}__{primary_fit_cohort}__k{k}"
-            labels, confidence = _fit_partition(
-                alt_values,
-                method=method,
-                n_clusters=k,
-                seed=random_seed,
-                min_cluster_size=min_size,
-                hdbscan_min_samples=hdbscan_min_samples,
-            )
-            (
-                stability_mean,
-                stability_p10,
-                stability_successes,
-            ) = _partition_subsample_stability(
-                alt_values,
-                labels,
-                method=method,
-                n_clusters=k,
-                repeats=stability_repeats,
-                seed=random_seed,
-                min_cluster_size=min_size,
-                hdbscan_min_samples=hdbscan_min_samples,
-                raw_values=alt_raw_values,
-                fold_transform=alt_fold_transform,
-            )
-            leave_one_group_out_ari = (
-                _leave_one_group_out_stability(
-                    alt_values,
-                    labels,
-                    alt_groups,
-                    method=method,
-                    n_clusters=k,
-                    seed=random_seed,
-                    min_cluster_size=min_size,
-                    hdbscan_min_samples=hdbscan_min_samples,
-                    raw_values=alt_raw_values,
-                    fold_transform=alt_fold_transform,
-                )
-                if alt_group_gate
-                else np.nan
-            )
-            alternative_rows.append(
-                {
-                    "model_id": model_id,
-                    "method": method,
-                    "feature_set": primary_feature_set,
-                    "fit_cohort": primary_fit_cohort,
-                    "n_fit_units": len(alt_indices),
-                    "n_clusters": k,
-                    "covariance_type": pd.NA,
-                    "bic": np.nan,
-                    "aic": np.nan,
-                    "bic_improvement_vs_k1": np.nan,
-                    "converged": True,
-                    "required_minimum_cluster_size": min_size,
-                    "bootstrap_ari_mean": stability_mean,
-                    "bootstrap_ari_p10": stability_p10,
-                    "bootstrap_successes": stability_successes,
-                    "subsample_ari_mean": stability_mean,
-                    "subsample_ari_p10": stability_p10,
-                    "leave_one_group_out_ari": leave_one_group_out_ari,
-                    "stability_group_column": stability_group_column,
-                    "n_stability_groups": (len(np.unique(alt_groups)) if alt_groups is not None else 0),
-                    "group_gate_applied": alt_group_gate,
-                    # K-means/Ward confidences are remapped silhouettes, not
-                    # posteriors; hold them to the silhouette gate instead of
-                    # silently demanding silhouette >= 2*p - 1.
-                    **_partition_metrics(
-                        alt_values,
-                        labels,
-                        confidence,
-                        confidence_threshold=confidence_threshold_for_method(
-                            method,
-                            minimum_assignment_probability=minimum_assignment_probability,
-                            minimum_silhouette=minimum_silhouette,
-                        ),
-                        groups=alt_groups,
-                    ),
-                }
-            )
-            candidate_partitions[model_id] = (alt_indices, labels)
-            canonical, _ = _canonicalize_labels(labels, table.loc[alt_indices])
-            sensitivity_parts.append(
-                pd.DataFrame(
-                    {
-                        "model_id": model_id,
-                        "unit_id": table.loc[alt_indices, "unit_id"].to_numpy(),
-                        "waveform_cluster": canonical,
-                        "assignment_probability": confidence,
-                    }
-                )
-            )
-
-    if bool(config.get("run_hdbscan", True)) and len(alt_indices) >= 2 * min_size:
-        for density_min_size in sorted({min_size, max(min_size + 1, 2 * min_size)}):
-            model_id = f"hdbscan__{primary_feature_set}__{primary_fit_cohort}__min{density_min_size}"
-            labels, confidence = _fit_partition(
-                alt_values,
-                method="hdbscan",
-                n_clusters=None,
-                seed=random_seed,
-                min_cluster_size=density_min_size,
-                hdbscan_min_samples=hdbscan_min_samples,
-            )
-            (
-                stability_mean,
-                stability_p10,
-                stability_successes,
-            ) = _partition_subsample_stability(
-                alt_values,
-                labels,
-                method="hdbscan",
-                n_clusters=None,
-                repeats=stability_repeats,
-                seed=random_seed,
-                min_cluster_size=density_min_size,
-                hdbscan_min_samples=hdbscan_min_samples,
-                raw_values=alt_raw_values,
-                fold_transform=alt_fold_transform,
-            )
-            leave_one_group_out_ari = (
-                _leave_one_group_out_stability(
-                    alt_values,
-                    labels,
-                    alt_groups,
-                    method="hdbscan",
-                    n_clusters=None,
-                    seed=random_seed,
-                    min_cluster_size=density_min_size,
-                    hdbscan_min_samples=hdbscan_min_samples,
-                    raw_values=alt_raw_values,
-                    fold_transform=alt_fold_transform,
-                )
-                if alt_group_gate
-                else np.nan
-            )
-            n_density_clusters = int(len(np.unique(labels[labels >= 0])))
-            alternative_rows.append(
-                {
-                    "model_id": model_id,
-                    "method": "hdbscan",
-                    "feature_set": primary_feature_set,
-                    "fit_cohort": primary_fit_cohort,
-                    "n_fit_units": len(alt_indices),
-                    "n_clusters": n_density_clusters,
-                    "covariance_type": pd.NA,
-                    "bic": np.nan,
-                    "aic": np.nan,
-                    "bic_improvement_vs_k1": np.nan,
-                    "converged": True,
-                    "required_minimum_cluster_size": density_min_size,
-                    "bootstrap_ari_mean": stability_mean,
-                    "bootstrap_ari_p10": stability_p10,
-                    "bootstrap_successes": stability_successes,
-                    "subsample_ari_mean": stability_mean,
-                    "subsample_ari_p10": stability_p10,
-                    "leave_one_group_out_ari": leave_one_group_out_ari,
-                    "stability_group_column": stability_group_column,
-                    "n_stability_groups": (len(np.unique(alt_groups)) if alt_groups is not None else 0),
-                    "group_gate_applied": alt_group_gate,
-                    **_partition_metrics(
-                        alt_values,
-                        labels,
-                        confidence,
-                        confidence_threshold=minimum_assignment_probability,
-                        groups=alt_groups,
-                    ),
-                }
-            )
-            candidate_partitions[model_id] = (alt_indices, labels)
-            canonical, _ = _canonicalize_labels(labels, table.loc[alt_indices])
-            sensitivity_parts.append(
-                pd.DataFrame(
-                    {
-                        "model_id": model_id,
-                        "unit_id": table.loc[alt_indices, "unit_id"].to_numpy(),
-                        "waveform_cluster": canonical,
-                        "assignment_probability": confidence,
-                    }
-                )
-            )
-
-    if alternative_rows:
-        alternatives = add_scientific_gates(pd.DataFrame(alternative_rows), gate_thresholds)
-        diagnostic_table = pd.concat([diagnostic_table, alternatives], ignore_index=True, sort=False)
-
-    # Consensus partners must be a different method on the same fitted rows
-    # with the SAME realized number of clusters (a k=3 solution must not borrow
-    # agreement from a k=2 partner).
-    diagnostic_table = annotate_method_consensus(
-        diagnostic_table,
-        candidate_partitions,
-        gate_thresholds,
-        eligible_mask=(
-            diagnostic_table["feature_set"].eq(primary_feature_set)
-            & diagnostic_table["fit_cohort"].eq(primary_fit_cohort)
-        ),
-    )
-
-    primary_grid = (
-        diagnostic_table["method"].eq("gmm")
-        & diagnostic_table["feature_set"].eq(primary_feature_set)
-        & diagnostic_table["fit_cohort"].eq(primary_fit_cohort)
-        & diagnostic_table["converged"].fillna(False)
-    )
-    accepted_primary = diagnostic_table.loc[
-        primary_grid & diagnostic_table["n_clusters"].gt(1) & diagnostic_table["accepted"].fillna(False)
-    ].copy()
-
-    if accepted_primary.empty:
-        null_candidates = diagnostic_table.loc[
-            primary_grid & diagnostic_table["n_clusters"].eq(1)
-        ].sort_values(["bic", "covariance_type"])
-        best_row = null_candidates.iloc[0]
-        gated_multi = diagnostic_table.loc[
-            primary_grid
-            & diagnostic_table["n_clusters"].gt(1)
-            & diagnostic_table["accepted_without_method_consensus"].fillna(False)
-        ]
-        if not gated_multi.empty and require_method_consensus:
-            # Distinguish an actually scored partner comparison that came in
-            # below the ARI gate (real disagreement) from the fallback where
-            # NO independent-method partner qualified for scoring at all
-            # (its own gates failed): the latter says nothing about
-            # agreement, and a same-k partner may even have agreed highly.
-            partner_scored = (
-                gated_multi["consensus_partner_status"]
-                .eq("independent_partner_agreement_scored")
-                .fillna(False)
-                if "consensus_partner_status" in gated_multi
-                else pd.Series(False, index=gated_multi.index)
-            )
-            selection_reason = (
-                "single_waveform_continuum_independent_method_disagreement"
-                if partner_scored.any()
-                else (
-                    "single_waveform_continuum_"
-                    "no_qualified_independent_method_partner"
-                )
-            )
-        else:
-            selection_reason = (
-                "single_waveform_continuum_no_multicluster_candidate_passed_all_gates"
-            )
-        selection_outcome = "single_waveform_continuum"
-    else:
-        best_index = max(
-            accepted_primary.index,
-            key=lambda index: robustness_selection_key(
-                accepted_primary.loc[index], gate_thresholds
-            ),
-        )
-        best_row = diagnostic_table.loc[best_index]
-        selection_reason = "multicluster_gmm_passed_all_gates_and_independent_method_consensus"
-        selection_outcome = "stable_multicluster_waveform_phenotype"
-
-    best_model_id = str(best_row["model_id"])
-    (
-        best_model,
-        best_scaler,
-        best_weights,
-        # The rows this model was actually fitted on. Kept (rather than
-        # discarded) so the reported feature marginals describe the population
-        # the selection saw, not the wider assignment cohort.
-        best_fit_indices,
-        best_fit_labels,
-        best_features,
-    ) = fitted_models[best_model_id]
-    selected_k = int(best_row["n_clusters"])
-    diagnostic_table["selected_primary"] = diagnostic_table["model_id"].eq(best_model_id)
-    diagnostic_table["selection_reason"] = selection_reason
-    diagnostic_table["delta_bic_within_primary_grid"] = np.nan
-    same_grid = (
-        diagnostic_table["method"].eq("gmm")
-        & diagnostic_table["feature_set"].eq(primary_feature_set)
-        & diagnostic_table["fit_cohort"].eq(primary_fit_cohort)
-        & diagnostic_table["bic"].notna()
-    )
-    diagnostic_table.loc[same_grid, "delta_bic_within_primary_grid"] = diagnostic_table.loc[
-        same_grid, "bic"
-    ] - float(best_row["bic"])
-
-    valid_assignment = assignment_mask & np.isfinite(table[best_features].to_numpy(float)).all(axis=1)
-    valid_indices = table.index[valid_assignment]
-    valid_values = best_scaler.transform(table.loc[valid_indices, best_features]) * best_weights
-    raw_all = best_model.predict(valid_values)
-    probabilities = np.max(best_model.predict_proba(valid_values), axis=1)
-    _, mapping = _canonicalize_labels(best_fit_labels, table.loc[best_fit_indices])
-    canonical_all = np.array([mapping.get(int(label), "waveform_unmapped") for label in raw_all])
-
-    table["waveform_cluster"] = pd.NA
-    table["waveform_cluster_model"] = pd.NA
-    table["waveform_cluster_probability"] = np.nan
-    table["waveform_cluster_assignment_status"] = "not_in_assignment_tier"
-    table["waveform_cluster_model_id"] = best_model_id
-    if selected_k == 1:
-        table.loc[valid_indices, "waveform_cluster_model"] = "K1_null"
-        table.loc[valid_indices, "waveform_cluster"] = "single_waveform_continuum"
-        table.loc[valid_indices, "waveform_cluster_probability"] = 1.0
-        table.loc[valid_indices, "waveform_cluster_assignment_status"] = "single_waveform_continuum"
-    else:
-        table.loc[valid_indices, "waveform_cluster_model"] = canonical_all
-        table.loc[valid_indices, "waveform_cluster"] = canonical_all
-        table.loc[valid_indices, "waveform_cluster_probability"] = probabilities
-        confident = probabilities >= minimum_assignment_probability
-        table.loc[valid_indices, "waveform_cluster_assignment_status"] = np.where(
-            confident, "assigned", "ambiguous"
-        )
-        ambiguous_indices = valid_indices[~confident]
-        table.loc[ambiguous_indices, "waveform_cluster"] = "waveform_ambiguous"
-
-    invalid_assignment = assignment_mask & ~valid_assignment
-    # Units whose scalar morphology is fine but whose template-PCA scores are
-    # missing were not measured badly — their templates were unavailable. Give
-    # them a distinct status instead of mislabeling them invalid morphology.
-    pca_feature_names = [name for name in best_features if name.startswith("waveform_pc")]
-    if pca_feature_names:
-        morphology_names = [name for name in best_features if not name.startswith("waveform_pc")]
-        morphology_ok = (
-            np.isfinite(table[morphology_names].to_numpy(float)).all(axis=1)
-            if morphology_names
-            else pd.Series(True, index=table.index).to_numpy()
-        )
-        missing_pca = (
-            invalid_assignment
-            & morphology_ok
-            & ~np.isfinite(table[pca_feature_names].to_numpy(float)).all(axis=1)
-        )
-        table.loc[missing_pca, "waveform_cluster"] = "waveform_missing_template_pca"
-        table.loc[missing_pca, "waveform_cluster_model"] = "not_fitted"
-        table.loc[missing_pca, "waveform_cluster_assignment_status"] = (
-            "missing_template_pca_not_clustered"
-        )
-        invalid_assignment = invalid_assignment & ~missing_pca
-    table.loc[invalid_assignment, "waveform_cluster"] = "waveform_invalid"
-    table.loc[invalid_assignment, "waveform_cluster_model"] = "not_fitted"
-    table.loc[invalid_assignment, "waveform_cluster_assignment_status"] = "invalid_morphology_not_clustered"
-    # Interpretation contract on EVERY assignment row (see the module-level
-    # constants for why the prohibitions are enumerated rather than summarized).
-    table["waveform_phenotype_interpretation"] = WAVEFORM_PHENOTYPE_INTERPRETATION
-    table["waveform_phenotype_interpretation_short"] = WAVEFORM_PHENOTYPE_INTERPRETATION_SHORT
-
-    center_rows: list[dict[str, Any]] = []
-    center_labels = ["single_waveform_continuum"] if selected_k == 1 else sorted(set(canonical_all))
-    for canonical_label in center_labels:
-        if selected_k == 1:
-            members = table.loc[valid_indices]
-        else:
-            members = table.loc[
-                valid_indices[table.loc[valid_indices, "waveform_cluster_model"].eq(canonical_label)]
-            ]
-        center_rows.append(
-            {
-                "waveform_cluster": canonical_label,
-                "n_units": len(members),
-                "n_strict": int((members["quality_tier"] == "SUA_strict").sum()),
-                "n_lenient": int((members["quality_tier"] == "SUA_lenient").sum()),
-                "n_ambiguous": int(members["waveform_cluster_assignment_status"].eq("ambiguous").sum()),
-                **{f"median_{name}": float(members[name].median()) for name in best_features},
-                "interpretation": (
-                    "single_continuum_null"
-                    if selected_k == 1
-                    else "anonymous_extracellular_waveform_phenotype"
-                ),
-                "canonical_order": ("median_interpolated_trough_to_peak_then_half_width_narrow_to_broad"),
-                "model_id": best_model_id,
-            }
-        )
-
-    # Save every fitted GMM assignment for k/covariance/cohort sensitivity.
-    for model_id, (
-        model,
-        scaler,
-        weights,
-        fit_indices,
-        _,
-        feature_names,
-    ) in fitted_models.items():
-        model_values = scaler.transform(table.loc[fit_indices, feature_names]) * weights
-        raw = model.predict(model_values)
-        canonical, _ = _canonicalize_labels(raw, table.loc[fit_indices])
-        if int(model.n_components) == 1:
-            canonical[:] = "single_waveform_continuum"
-        sensitivity_parts.append(
-            pd.DataFrame(
-                {
-                    "model_id": model_id,
-                    "unit_id": table.loc[fit_indices, "unit_id"].to_numpy(),
-                    "waveform_cluster": canonical,
-                    "assignment_probability": np.max(model.predict_proba(model_values), axis=1),
-                }
-            )
-        )
-
-    sensitivity = (
-        pd.concat(sensitivity_parts, ignore_index=True)
-        if sensitivity_parts
-        else pd.DataFrame(
-            columns=[
-                "model_id",
-                "unit_id",
-                "waveform_cluster",
-                "assignment_probability",
-                "waveform_phenotype_interpretation",
-                "waveform_phenotype_interpretation_short",
-            ]
-        )
-    )
-    # The sensitivity export is the table most likely to be read in isolation
-    # (someone checking "what would k=3 have looked like?") and the one where a
-    # stray ``waveform_class_2`` is most likely to be mistaken for a cell type.
-    # It carries the same contract as the assignments, never a weaker one.
-    sensitivity["waveform_phenotype_interpretation"] = WAVEFORM_PHENOTYPE_INTERPRETATION
-    sensitivity["waveform_phenotype_interpretation_short"] = WAVEFORM_PHENOTYPE_INTERPRETATION_SHORT
-
-    # Report-only marginal modality for the feature set the selected model
-    # (accepted multi-cluster OR the k=1 null) actually used, on that model's
-    # own fit rows. See ``waveform_feature_modality_diagnostics``: these numbers
-    # answer a figure-reading question and enter no gate above.
-    modality_diagnostics = waveform_feature_modality_diagnostics(
-        table.loc[best_fit_indices],
-        best_features,
-        feature_set_name=primary_feature_set,
-        fit_cohort=primary_fit_cohort,
-        model_id=best_model_id,
-        config=config,
-    )
-    selection_summary = pd.DataFrame(
-        [
-            {
-                "outcome": selection_outcome,
-                "selection_reason": selection_reason,
-                "selected_model_id": best_model_id,
-                "selected_method": "gmm",
-                "selected_k": selected_k,
-                "selected_feature_set": primary_feature_set,
-                "selected_fit_cohort": primary_fit_cohort,
-                "n_fit_units": int(best_row["n_fit_units"]),
-                "stability_group_column": stability_group_column,
-                "stability_group_column_skipped_missing_values": (
-                    ";".join(stability_columns_skipped)
-                ),
-                # Winner's-curse disclosure: gate statistics are in-sample and
-                # the primary model is the maximum over this candidate grid,
-                # so they are optimistic relative to held-out data.
-                "gate_statistics_scope": "in_sample_grid_maximum",
-                "n_candidates_evaluated": int(len(diagnostic_table)),
-                "group_gate_applied": bool(best_row.get("group_gate_applied", False)),
-                "silhouette": float(best_row.get("silhouette", np.nan)),
-                "bic_improvement_vs_k1": float(best_row.get("bic_improvement_vs_k1", np.nan)),
-                "subsample_ari_mean": float(best_row.get("subsample_ari_mean", np.nan)),
-                "leave_one_group_out_ari": float(best_row.get("leave_one_group_out_ari", np.nan)),
-                "method_agreement_ari": float(best_row.get("method_agreement_ari", np.nan)),
-                "minimum_silhouette_required": minimum_silhouette,
-                "minimum_bic_improvement_required": minimum_bic_improvement,
-                "minimum_subsample_ari_required": minimum_subsample_ari,
-                "minimum_leave_one_group_out_ari_required": (minimum_group_stability_ari),
-                "minimum_method_agreement_ari_required": (minimum_method_agreement_ari),
-                "method_consensus_required": require_method_consensus,
-                # Modality context only. ``n_features_bc_above_reference``
-                # hints at whether any single marginal looked bimodal; the
-                # selection above was decided without reading it.
-                **_modality_selection_summary_fields(modality_diagnostics, config),
-            }
-        ]
-    )
-    return WaveformClusteringResult(
-        assignments=table,
-        centers=pd.DataFrame(center_rows),
-        model_diagnostics=diagnostic_table,
-        sensitivity_assignments=sensitivity,
-        feature_manifest=feature_manifest,
-        pca_explained_variance=pca_explained_variance,
-        selection_summary=selection_summary,
-        feature_modality_diagnostics=modality_diagnostics,
-    )
+    return cluster_waveform_features_detailed_impl(waveform_features, quality_metrics, config)
 
 
 def cluster_waveform_features(

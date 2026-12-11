@@ -28,7 +28,7 @@ from test_v202_recheck_fixes import _write_archived_cohort
 # 1. Finding #1 (P1): Stage-Aware Vehicle Matching Guard Inside Core Primitive
 # --------------------------------------------------------------------------- #
 def test_detrend_rundown_vehicle_cohort_enforces_stage_matching_and_reports_unmatched() -> None:
-    assert maxone_mea.__version__ == "2.0.6"
+    assert maxone_mea.__version__ == "2.0.7"
     events = pd.DataFrame(
         [
             {"recording_id": "v1", "event_id": "b1", "phase": "baseline", "role": "baseline", "start_s": 0.0, "stop_s": 30.0},

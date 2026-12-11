@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import stat as stat_mod
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -38,18 +40,20 @@ def candidates(root: Path, minimum_bytes: int) -> list[dict[str, Any]]:
             continue
         if resolved.parent.name != "prepared_ap":
             continue
-        stat = resolved.stat()
-        if stat.st_size < minimum_bytes:
+        st = resolved.lstat()
+        if not stat_mod.S_ISREG(st.st_mode):
+            continue
+        if st.st_size < minimum_bytes:
             continue
         rows.append(
             {
                 "path": str(resolved),
                 "relative_path": str(relative),
-                "size_bytes": stat.st_size,
-                "size_gib": stat.st_size / 1024**3,
-                "inode": stat.st_ino,
-                "hardlink_count": stat.st_nlink,
-                "reclaimable_bytes_estimate": stat.st_size if stat.st_nlink == 1 else 0,
+                "size_bytes": st.st_size,
+                "size_gib": st.st_size / 1024**3,
+                "inode": st.st_ino,
+                "hardlink_count": st.st_nlink,
+                "reclaimable_bytes_estimate": st.st_size if st.st_nlink == 1 else 0,
             }
         )
     return sorted(rows, key=lambda item: item["path"])
@@ -60,14 +64,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     root = args.root.expanduser().resolve()
     if not root.is_dir():
         raise SystemExit(f"root is not a directory: {root}")
+    if not math.isfinite(args.minimum_gib) or args.minimum_gib < 0:
+        raise SystemExit(f"--minimum-gib must be finite and >= 0, got {args.minimum_gib!r}")
     rows = candidates(root, int(args.minimum_gib * 1024**3))
     deleted: list[str] = []
     if args.apply:
-        if args.confirm_root is None or Path(args.confirm_root).expanduser().resolve() != root:
+        if (
+            args.confirm_root is None
+            or not str(args.confirm_root).strip()
+            or Path(args.confirm_root).expanduser().resolve() != root
+        ):
             raise SystemExit("--apply requires --confirm-root equal to the resolved root")
         for item in rows:
             path = Path(item["path"])
-            if path.parent.name != "prepared_ap" or path.name != "recording.dat":
+            resolved = path.resolve()
+            has_symlink_ancestor = False
+            cur = path.parent
+            while cur != cur.parent and cur != root:
+                if cur.is_symlink():
+                    has_symlink_ancestor = True
+                    break
+                cur = cur.parent
+            if (
+                path.parent.name != "prepared_ap"
+                or path.name != "recording.dat"
+                or path.is_symlink()
+                or has_symlink_ancestor
+                or not resolved.is_relative_to(root)
+                or not path.is_file()
+            ):
                 raise RuntimeError(f"safety contract failed for {path}")
             path.unlink()
             deleted.append(item["path"])

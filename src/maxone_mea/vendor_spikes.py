@@ -3,14 +3,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import h5py
 import numpy as np
 import pandas as pd
 
-from .io import _discover_maxwell_datastore, inspect_maxwell_h5, read_mapping, split_recording_paths
+from .io import _discover_maxwell_datastore, _open_h5_read, inspect_maxwell_h5, read_mapping, split_recording_paths
 from .intervals import (
     bad_for_recording,
     mask_times_to_intervals,
+    normalize_id_series,
+    normalize_id_str,
     pulse_blank_intervals,
     subtract_bad_intervals,
     total_interval_duration,
@@ -82,23 +83,32 @@ def export_vendor_spikes(
             "file, so there is nothing to export as vendor MUA."
         )
     selected_recording_id = str(recording_id or info.recording_id)
+    events = events.copy()
     if "recording_id" in events.columns:
-        events = events.loc[events["recording_id"].astype(str) == selected_recording_id].copy()
+        events = events.loc[
+            normalize_id_series(events["recording_id"]) == normalize_id_str(selected_recording_id)
+        ].copy()
         if events.empty:
             raise ValueError(f"No event rows for recording {selected_recording_id!r}")
+    events["event_id"] = events["event_id"].astype(str)
+    events["condition"] = events["condition"].astype(str)
     # The alignment check runs unconditionally per segment: dropped frames shift
     # the vendor frame-number timeline even when no masks are applied, so an
     # unmasked export can silently carry the same drift.
-    seg_infos = [inspect_maxwell_h5(p, hash_mode="none", well=well, rec=rec) for p in parts]
-    seg_alignments = [
-        check_frame_drop_alignment(
-            si_info.raw_frame_stop_exclusive - si_info.raw_frame_start - si_info.n_frames,
-            si_info.sampling_rate_hz,
-            max_offset_s=max_frame_drop_offset_s,
-        )
+    seg_infos = (
+        [info]
+        if len(parts) == 1
+        else [inspect_maxwell_h5(p, hash_mode="none", well=well, rec=rec) for p in parts]
+    )
+    cumulative_extra_frames = sum(
+        abs(int(si_info.raw_frame_stop_exclusive - si_info.raw_frame_start - si_info.n_frames))
         for si_info in seg_infos
-    ]
-    alignment = max(seg_alignments, key=lambda item: float(item["frame_drop_offset_s"]))
+    )
+    alignment = check_frame_drop_alignment(
+        cumulative_extra_frames,
+        info.sampling_rate_hz,
+        max_offset_s=max_frame_drop_offset_s,
+    )
     mapping = read_mapping(h5_path, well=well, rec=rec).set_index("channel_id")
     effective_bad = bad_intervals
     if pulses is not None and not pulses.empty:
@@ -108,7 +118,16 @@ def export_vendor_spikes(
                 effective_bad = pd.concat([effective_bad, pulse_bad], ignore_index=True)
             else:
                 effective_bad = pulse_bad
-    recording_bad = bad_for_recording(effective_bad, selected_recording_id)
+    prelim_analysis_channels = (
+        sorted(channel_qc.loc[channel_qc["is_good"], "channel_id"].astype(str).unique())
+        if channel_qc is not None
+        else sorted(str(item) for item in mapping.index)
+    )
+    recording_bad = bad_for_recording(
+        effective_bad,
+        selected_recording_id,
+        channel_ids=tuple(prelim_analysis_channels),
+    )
     # Check whether dropped-frame segments carry monotonic frame_nos datasets so
     # wall-clock vendor frameno timestamps can be remapped exactly onto the
     # stored-sample timeline used by bad_intervals.
@@ -120,7 +139,7 @@ def export_vendor_spikes(
         if not seg_info.frame_numbers_monotonic:
             remappable_via_frame_nos = False
             break
-        with h5py.File(seg_path, "r") as handle:
+        with _open_h5_read(seg_path) as handle:
             datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
             fn_path = f"{datastore}/groups/routed/frame_nos"
             if fn_path not in handle or len(handle[fn_path]) != int(seg_info.n_frames):
@@ -154,9 +173,12 @@ def export_vendor_spikes(
     if effective_bad is not None and "channel_id" in effective_bad:
         rows = effective_bad
         if "recording_id" in rows:
-            rows = rows.loc[rows.recording_id.astype(str) == selected_recording_id]
-        for ch in rows.channel_id.dropna().astype(str).unique():
-            local_masks[ch] = bad_for_recording(rows, selected_recording_id, (ch,))
+            rows = rows.loc[
+                normalize_id_series(rows["recording_id"]) == normalize_id_str(selected_recording_id)
+            ]
+        for ch in normalize_id_series(rows["channel_id"].dropna()).unique():
+            if ch:
+                local_masks[ch] = bad_for_recording(rows, selected_recording_id, (ch,))
     blocks: list[pd.DataFrame] = []
     outside_raw = 0
     n_spikes_on_dropped_frames = 0
@@ -166,7 +188,7 @@ def export_vendor_spikes(
     for seg_path, seg_info in zip(parts, seg_infos):
         if seg_info.has_vendor_spikes:
             has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
-            with h5py.File(seg_path, "r") as handle:
+            with _open_h5_read(seg_path) as handle:
                 datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
                 dataset = handle[f"{datastore}/spikes"]
                 frame_nos = (
@@ -218,8 +240,9 @@ def export_vendor_spikes(
                     time_is_good = mask_times_to_intervals(times_s, global_clean) & (~on_dropped_frame)
                     if local_masks:
                         for ch, idx in block.groupby("channel_id", sort=False).indices.items():
-                            if str(ch) in local_masks:
-                                clean = subtract_bad_intervals(0.0, info.duration_s, local_masks[str(ch)])
+                            ch_norm = normalize_id_str(ch)
+                            if ch_norm in local_masks:
+                                clean = subtract_bad_intervals(0.0, info.duration_s, local_masks[ch_norm])
                                 time_is_good[idx] = mask_times_to_intervals(times_s[idx], clean) & (~on_dropped_frame[idx])
                     block["time_is_good"] = time_is_good
                     blocks.append(block)
@@ -252,19 +275,20 @@ def export_vendor_spikes(
     # summary, never silent.
     n_rows_before_dedup = len(spikes)
     spikes = spikes.drop_duplicates(
-        subset=["frame_no_relative", "channel_id"], keep="first"
+        subset=["frame_no_relative", "frame_no_absolute", "channel_id"], keep="first"
     ).reset_index(drop=True)
     n_duplicate_vendor_rows_dropped = n_rows_before_dedup - len(spikes)
 
     if channel_qc is not None:
-        good = channel_qc.assign(channel_id=channel_qc["channel_id"].astype(str)).set_index(
+        good = channel_qc.assign(channel_id=normalize_id_series(channel_qc["channel_id"])).set_index(
             "channel_id"
         )["is_good"].to_dict()
         # channel_qc ids and H5 spike channel ids are different namespaces when
         # QC was keyed by electrode numbers. .map(...).fillna(False) would then
         # silently mark every spike bad and drive all condition rates to 0 Hz,
         # so an empty intersection must be a loud error, not a quiet zero.
-        spike_channel_ids = set(spikes["channel_id"].astype(str).unique())
+        norm_spike_ch = normalize_id_series(spikes["channel_id"])
+        spike_channel_ids = set(norm_spike_ch.unique()) - {""}
         qc_channel_ids = set(good)
         matched_ids = spike_channel_ids & qc_channel_ids
         if spike_channel_ids and not matched_ids:
@@ -278,16 +302,16 @@ def export_vendor_spikes(
                 "stream uses."
             )
         qc_channel_match_fraction = float(len(matched_ids) / len(spike_channel_ids)) if spike_channel_ids else 1.0
-        spikes["channel_in_qc"] = spikes["channel_id"].astype(str).isin(qc_channel_ids).astype(bool)
-        spikes["channel_is_good"] = spikes["channel_id"].astype(str).map(good).fillna(False).astype(bool)
+        spikes["channel_in_qc"] = norm_spike_ch.isin(qc_channel_ids).astype(bool)
+        spikes["channel_is_good"] = norm_spike_ch.map(good).fillna(False).astype(bool)
         analysis_channels = sorted(
-            channel_qc.loc[channel_qc["is_good"], "channel_id"].astype(str).unique()
+            normalize_id_series(channel_qc.loc[channel_qc["is_good"], "channel_id"]).unique()
         )
     else:
         qc_channel_match_fraction = None
         spikes["channel_in_qc"] = pd.NA
         spikes["channel_is_good"] = spikes["channel_id"].isin(mapping.index).astype(bool)
-        analysis_channels = sorted(str(item) for item in mapping.index)
+        analysis_channels = sorted(normalize_id_str(item) for item in mapping.index)
 
     # Event windows come from events.csv and may extend beyond the recorded
     # duration (intended endpoint vs. actual H5 end). Clip each window to
@@ -322,7 +346,7 @@ def export_vendor_spikes(
         .rename("n_spikes")
         .reset_index()
     )
-    observed_rates["channel_id"] = observed_rates["channel_id"].astype(str)
+    observed_rates["channel_id"] = normalize_id_series(observed_rates["channel_id"])
     # Preserve zero-count channel/condition combinations.  Dropping them would
     # condition the MUA mean on activity and bias suppressed conditions upward.
     event_table = events[["event_id", "condition"]].drop_duplicates("event_id")
@@ -340,12 +364,13 @@ def export_vendor_spikes(
     rates["n_spikes"] = rates["n_spikes"].fillna(0).astype(int)
     rates["valid_duration_s"] = rates["event_id"].map(event_duration)
     if local_masks:
+        norm_rate_ch = normalize_id_series(rates["channel_id"])
         for row in events.itertuples():
             start, stop = max(0.0, row.start_s), min(info.duration_s, row.stop_s)
             durations = {ch: total_interval_duration(subtract_bad_intervals(start, stop, mask))
                          for ch, mask in local_masks.items()}
-            local = rates.event_id.eq(row.event_id) & rates.channel_id.isin(durations)
-            rates.loc[local, "valid_duration_s"] = rates.loc[local, "channel_id"].map(durations)
+            local = rates.event_id.eq(row.event_id) & norm_rate_ch.isin(durations)
+            rates.loc[local, "valid_duration_s"] = norm_rate_ch.loc[local].map(durations)
     rates["declared_duration_s"] = rates["event_id"].map(declared_duration)
     rates["in_recording_duration_s"] = rates["event_id"].map(in_recording_duration)
     # Events with zero in-recording time carry no evidence: their rate is NaN

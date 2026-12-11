@@ -1,268 +1,268 @@
 <div class="part-title">
   <div class="part-no">PART V</div>
-  <div class="part-name">表型：四个独立视角</div>
-  <div class="part-desc">怎样给单元分组，才不会把连续谱切成假的细胞类型。</div>
+  <div class="part-name">Phenotyping: Four Independent Views</div>
+  <div class="part-desc">How to group sorted units without slicing a continuum into spurious cell types.</div>
 </div>
 
-# 14　为什么是 W/A/P/E 四个独立视角
+# 14 Why Four Independent Views (W/A/P/E)
 
-## 14.1 一个单元有四种被描述的方式
+## 14.1 Four Distinct Ways to Describe a Single Unit
 
-同一个分选出来的单元，可以从四个互不相同的角度描述：
+The same sorted unit can be characterized from four distinct perspectives:
 
-| 视角 | 代号 | 特征来源 | 回答的问题 |
+| View | Code | Feature Source | Question Answered |
 |---|---|---|---|
-| 波形形态 | W | 主通道模板的插值形状 | 它的胞外动作电位长什么样 |
-| 基线活动动力学 | A | 声明基线区间内的率、ISI、burst、ACG | 它在给药前怎样放电 |
-| 药效学反应 | P | 相对基线的分相位速率变化 | 它对药物如何反应 |
-| 诱发反应 | E | 声明的刺激窗内的反应 | 它对刺激如何反应（可选） |
+| Waveform morphology | W | Interpolated shape of the primary-channel template | What does its extracellular action potential look like? |
+| Baseline activity dynamics | A | Firing rate, ISI, burst, and ACG metrics within the declared baseline window | How does it fire before drug application? |
+| Pharmacodynamic response | P | Phase-wise rate changes relative to baseline | How does it respond to the drug? |
+| Evoked response | E | Responses within declared stimulation windows | How does it respond to stimulation (optional)? |
 
-关键在于：**这四个视角不是同一件事的四种测量，而是四个不同的生物学问题。** 一个窄波形单元不一定高频放电；一个被药物抑制的单元不一定属于某个波形类。管线因此把它们完全分开拟合、分开命名、分开保存，除非数据本身证明了对应关系，否则不允许合并解读。
+The essential point is this: **these four views are not four measurements of the same thing, but four distinct biological questions.** A narrow-waveform unit does not necessarily fire at high frequency; a pharmacologically inhibited unit need not belong to any single waveform class. The pipeline therefore fits, names, and stores all four views completely independently, prohibiting merged interpretation unless the data themselves demonstrate a correspondence.
 
-## 14.2 传统做法错在哪
+## 14.2 What Goes Wrong with Conventional Practice
 
-常见的做法是先按 trough-to-peak 宽度把单元切成 narrow/broad 两堆，称之为 FS/RS（快放电中间神经元 / 规则放电锥体细胞），然后在这两堆里做后续所有分析。这一步有三个问题：
+A widespread convention is to first split units into narrow and broad bins by trough-to-peak duration, label them FS/RS (fast-spiking interneurons / regular-spiking pyramidal cells), and perform all subsequent analyses inside those two strata. This practice suffers from three flaws:
 
-第一，胞外波形宽度是一个连续量。在很多制备里它的分布根本不是双峰的，切开的位置由直方图的箱宽决定，而不是由生物学决定。
+First, extracellular waveform duration is a continuous variable. In many preparations its distribution is not bimodal at all, so the cut point is dictated by histogram bin width rather than biology.
 
-第二，即使分布真是双峰的，"窄波形 = 抑制性中间神经元"在多数脑区都只是统计倾向而非等价关系。把它当成细胞类型标注，后面所有基于该标注的结论都继承了这个未经验证的假设。
+Second, even when the distribution is genuinely bimodal, "narrow waveform = inhibitory interneuron" is only a statistical tendency in most brain regions, not a strict equivalence. Treating it as a cell-type annotation causes every downstream claim built on that label to inherit an unverified assumption.
 
-第三，一旦以 FS/RS 为框架，A 视图与 P 视图就退化成"在 FS 里"和"在 RS 里"的子分析，失去了独立发现结构的能力。
+Third, once the FS/RS frame is imposed, View A and View P collapse into sub-analyses "within FS" and "within RS," forfeiting their ability to discover structure independently.
 
-管线的处理是：波形聚类产出的名字叫 `waveform_class_0`、`waveform_class_1`，而不是 FS/RS；每张输出表都带一列
-`waveform_phenotype_interpretation`，写明这只是胞外形态，不是内在放电表型、递质身份或兴奋/抑制归属。
+Instead, the pipeline names waveform clusters neutrally—`waveform_class_0`, `waveform_class_1`—rather than FS/RS, and includes a
+`waveform_phenotype_interpretation` column in every output table explicitly stating that these labels reflect extracellular morphology only, not intrinsic firing phenotype, neurotransmitter identity, or excitatory/inhibitory class.
 
-## 14.3 命名与保留的纪律
+## 14.3 Discipline in Naming and Retention
 
-每个视角的标签体系里都有三类"不是一个类"的标签，它们必须被保留而不能被丢弃或强行归类：
+Every view's taxonomy defines three categories of "non-cluster" labels that must be preserved rather than dropped or force-assigned:
 
-- `*_continuum`：数据不支持多簇，全体单元是一个连续谱。这是一个**有效的科学结果**，不是失败。
-- `*_ambiguous`：多簇解成立，但这个单元的分配置信度不够。
-- `*_invalid` / `insufficient`：这个单元根本不具备该视角所需的特征（例如模板在窗口边缘被截断，或基线 spike 太少）。
+- `*_continuum`: the data do not support multiple clusters; all units form a single continuum. This is a **valid scientific outcome**, not a failure.
+- `*_ambiguous`: a multi-cluster solution is supported, but this particular unit lacks sufficient assignment confidence.
+- `*_invalid` / `insufficient`: the unit lacks the prerequisite features for this view (e.g., a template truncated at the extraction window boundary, or too few baseline spikes).
 
-下游分析必须把它们作为显式成分保留（`unassigned_withheld`），而不是从分母里悄悄抹掉——否则"某组某类占比更高"可能只是因为该组有更多单元被判为不确定。
+Downstream analyses must retain these units as an explicit component (`unassigned_withheld`) rather than silently removing them from the denominator—otherwise an apparently higher proportion of a given class in one group may simply reflect more units in that group being withheld as uncertain.
 
-> **为什么 k=1 是一个结果而不是失败？**
-> 因为报告"这批单元的波形构成一个连续谱"本身就是关于生物学的信息，而且是可证伪的。相反，强行切出两个类并冠以 FS/RS 之名，会让后续每一个组间比较都建立在一个未经检验的分组上。管线宁可输出 `single_waveform_continuum`，也不制造一个看起来更像论文图的假二分。
+> **Why is k=1 a scientific result rather than a failure?**
+> Because reporting that "the waveforms in this dataset form a continuum" is itself informative and falsifiable biology. Conversely, forcing a two-way split and labeling it FS/RS grounds every subsequent group comparison on an untested partition. The pipeline would rather output `single_waveform_continuum` than fabricate a false dichotomy that merely looks more like a textbook figure.
 
 ---
 
-# 15　共享聚类引擎：门控链条与 k=1 零模型
+# 15 The Shared Clustering Engine: Gating Chain and the k=1 Null Model
 
-这一章是全书最重要的一章。W 视图与 A 视图共用同一套聚类引擎（`src/maxone_mea/clustering.py`），两者因此强制适用同一套科学契约；`celltypes.py` 与 `activity_clusters.py` 只负责各自的特征构建与输出表。
+This is the single most important chapter in the manual. View W and View A share the same clustering engine (`src/maxone_mea/clustering.py`) and are therefore governed by an identical scientific contract; `celltypes.py` and `activity_clusters.py` are responsible solely for their respective feature construction and output tables.
 
-## 15.1 无监督聚类的根本困难
+## 15.1 The Fundamental Difficulty of Unsupervised Clustering
 
-任何聚类算法，喂给它一团各向同性的高斯噪声，它都会返回若干个"簇"。算法本身不会告诉你这些簇是不是真的。所以真正的问题从来不是"用哪个聚类算法"，而是"**用什么证据接受一个多簇解**"。
+Feed isotropic Gaussian noise into any clustering algorithm and it will still hand back "clusters." The algorithm itself cannot tell you whether those clusters are real. The real question is therefore never "which clustering algorithm should we use?" but rather "**what evidence justifies accepting a multi-cluster solution?**"
 
-管线的回答是一条门控链：候选模型必须逐项通过下面每一道门，只要有一道不过，就退回 k=1。
+The pipeline answers this with a sequential gating chain: a candidate model must pass every gate below; failure at any single gate falls back to k=1.
 
-## 15.2 门控链条
+## 15.2 The Gating Chain
 
-| 门 | 检查什么 | 默认阈值 |
+| Gate | What It Checks | Default Threshold |
 |---|---|---|
-| 模型证据 | ΔBIC 相对跨族最优的 k=1 零模型 | ≥ 10 |
-| 实际簇大小 | 最小簇的单元数 | ≥ max(10, 5% 总数) |
-| 高置信簇大小 | 按方法适配阈值计的最小簇单元数 | 同上 |
-| 分离度 | silhouette | ≥ 0.25 |
-| 扰动稳定性 | 80% 子采样重拟合的平均 ARI | ≥ 0.80 |
-| 稳定性覆盖 | 成功重拟合的折数占比 | ≥ 80% |
-| 跨个体稳定性 | 留一 subject/recording 重拟合 ARI | ≥ 0.75 |
-| 组覆盖 | 每簇至少来自几个个体、单一个体最大占比 | ≥ 2 个；≤ 80% |
-| 分配率 | 被分配（非噪声）单元占比 | ≥ 0.80 |
-| 跨方法共识 | 与独立方法在**相同 k** 下的 ARI | ≥ 0.75 |
+| Model evidence | ΔBIC relative to the best k=1 null model across covariance families | ≥ 10 |
+| Effective cluster size | Number of units in the smallest cluster | ≥ max(10, 5% of total) |
+| High-confidence cluster size | Number of units in the smallest cluster under method-adapted confidence threshold | Same as above |
+| Separation | Silhouette score | ≥ 0.25 |
+| Perturbation stability | Mean ARI across 80% subsampling refits | ≥ 0.80 |
+| Stability coverage | Fraction of subsampling folds that successfully refit | ≥ 80% |
+| Cross-subject stability | Leave-one-subject/recording-out refit ARI | ≥ 0.75 |
+| Group coverage | Minimum subjects/recordings per cluster; maximum share from any single subject/recording | ≥ 2; ≤ 80% |
+| Assignment rate | Fraction of units assigned (non-noise) | ≥ 0.80 |
+| Cross-method consensus | ARI against an independent clustering method at the **same k** | ≥ 0.75 |
 
-这些门不是并列的装饰。它们分别防住不同的失效：BIC 防过拟合，簇大小防"三个离群点自成一类"，silhouette 防重叠，子采样与留一防"换一批数据就散架"，组覆盖防"这个类其实就是那一张切片"，跨方法共识防"这是 GMM 的假设产物"。
+These gates are not redundant ornaments; each guards against a distinct failure mode. BIC guards against overfitting; cluster size prevents "three outliers forming their own class"; silhouette guards against poorly separated overlap; subsampling and leave-one-out stability guard against partitions that collapse on slightly different data; group coverage prevents a cluster from simply being "that one slice"; and cross-method consensus guards against artifacts of GMM's parametric assumptions.
 
-## 15.3 k=1 零模型必须跨协方差族
+## 15.3 The k=1 Null Model Must Span Covariance Families
 
-这是整条链上最微妙、也最容易做错的一环，值得单独讲。
+This is the subtlest—and most easily bungled—link in the entire chain, and it warrants dedicated explanation.
 
-高斯混合模型的协方差族决定了它能表达什么形状：`diag` 假设各特征在簇内不相关，`full` 允许任意相关。假如你的数据是**一团相关的高斯**——比如 A 视图里 log 放电率、burst 率、burst 内 spike 占比这些天然强相关的特征——那么：
+In a Gaussian mixture model (GMM), the covariance family dictates what cluster geometries can be represented: `diag` assumes features are uncorrelated within each cluster, whereas `full` allows arbitrary correlations. Suppose your data form **a single correlated Gaussian cloud**—as naturally occurs in View A across strongly correlated features such as log firing rate, burst rate, and fraction of spikes in bursts. Then:
 
-- 一个 `full` 协方差的 k=1 模型能很好地描述它；
-- 一个 `diag` 协方差的 k=1 模型**不能**，因为它假设不相关；
-- 而两个 `diag` 的高斯拼起来，可以沿着相关轴一前一后排列，近似出那条斜的分布。
+- a `full`-covariance k=1 model describes the cloud cleanly;
+- a `diag`-covariance k=1 model **cannot**, because it assumes zero correlation;
+- yet two `diag` Gaussians placed end-to-end along the correlation axis approximate that tilted distribution remarkably well.
 
-于是，如果 ΔBIC 只在同一个协方差族内部比较（diag k=2 对 diag k=1），多簇解会轻松获胜——不是因为真有两个簇，而是因为零模型被人为削弱了。
+Consequently, if ΔBIC is computed only within the same covariance family (`diag` k=2 versus `diag` k=1), the multi-cluster model wins effortlessly—not because two clusters exist, but because the null model was artificially handicapped.
 
-这在审计中被数值复现过：对一团 ρ=0.9 的二维相关高斯（真实单簇，n=300），diag k=2 相对 diag k=1 的 ΔBIC 高达 187.6（门槛只要 10），silhouette 0.52，80% 子采样 ARI 0.919，与独立 K-means 的一致性 ARI 0.834——**上表中的每一道门都通过了**。因为 K-means 沿长轴切一刀同样非常稳定，稳定性与共识门根本兜不住这个错误。而真正的最优模型 `full` k=1 的 BIC（1226.7）远好于 diag k=2（1540.5），只是它从未被拟合，也从未参与比较。
+This failure mode was reproduced numerically during auditing: on a single 2D correlated Gaussian cloud with ρ=0.9 (ground-truth k=1, n=300), `diag` k=2 achieved ΔBIC = 187.6 over `diag` k=1 (threshold 10), silhouette = 0.52, 80% subsampling ARI = 0.919, and cross-method consensus ARI = 0.834 against independent K-means—**passing every single gate in the table above**. Because K-means also slices stably right down the major axis, neither stability nor consensus gates can catch this mistake. Meanwhile, the true best model, `full` k=1, had a BIC of 1226.7—vastly better than `diag` k=2 (1540.5)—yet it was never fit and never entered the comparison.
 
-现在的实现是：网格**无条件补拟一个 `full` 协方差的 k=1 模型**（即使配置的候选族里没有 full），ΔBIC 一律对照**跨族最优**的单成分零模型，所选族记录在诊断表的 `null_bic_covariance_type` 列。W 与 A 两个视图同步生效。
+The current implementation **unconditionally fits a `full`-covariance k=1 model** in the model grid (even if `full` is omitted from the configured candidate families), computes ΔBIC strictly against the **best single-component null model across all families**, and records the winning null family in `null_bic_covariance_type` in the diagnostics table. This applies identically to both View W and View A.
 
-> **为什么这一条比其他门都关键？**
-> 因为它是唯一一道能够识别"整团数据本来就是一个簇"的门。其余各门检验的都是"给定要切，切得稳不稳、干不干净"——一刀切在连续谱正中央，往往切得又稳又干净。只有零模型比较能问出"到底该不该切"这个问题，而零模型一旦被削弱，这个问题就永远得到肯定回答。
+> **Why is this gate more critical than all the others?**
+> Because it is the only gate capable of recognizing that "the entire cloud is actually a single cluster." Every other gate tests "given that we make a cut, is the cut stable and clean?"—and slicing straight across the middle of a continuum is often remarkably stable and clean. Only comparison against a proper null model asks "should we cut at all?"—and once the null model is handicapped, that question always receives an affirmative answer.
 
-## 15.4 置信度阈值必须按方法适配
+## 15.4 Confidence Thresholds Must Be Adapted to Each Method
 
-GMM 给出的是后验概率，HDBSCAN 给出的是密度成员概率，两者都是真正的概率，与 `minimum_assignment_probability`（默认 0.80）直接可比。
+GMM returns posterior probabilities and HDBSCAN returns density-based membership probabilities; both are genuine probabilities directly comparable to `minimum_assignment_probability` (default 0.80).
 
-K-means 与 Ward 没有概率输出。管线用逐样本 silhouette 重映射到 [0,1] 作为伪置信度，即 `(silhouette+1)/2`。若拿它去和 0.80 比较，等价于要求逐样本 silhouette ≥ 0.6——这是一个远比 silhouette 门（0.25）严苛得多的标准。实测在两个相距 3σ 的真实簇上，K-means 只有 32.5% 的样本能达到 0.8，而同一份数据的 GMM 后验有 91.5%。
+K-means and Ward clustering produce no probabilistic outputs. The pipeline maps per-sample silhouette scores onto [0, 1] as a pseudo-confidence via `(silhouette+1)/2`. Comparing that score directly against 0.80 is equivalent to requiring per-sample silhouette ≥ 0.6—a far harsher bar than the silhouette gate itself (0.25). In benchmark tests on two genuine clusters separated by 3σ, only 32.5% of K-means samples reached 0.8 under this mapping, compared with 91.5% under GMM posteriors on the exact same data.
 
-后果不是"更严格"这么简单：K-means/Ward 候选因此常常过不了高置信簇大小门，于是 GMM 的多簇解找不到共识伙伴，被判"无独立方法支持"而退回 k=1。方向上偏保守，但这是把两种不可比的标度混用造成的假保守。
+The consequence is not merely "being stricter": K-means and Ward candidates routinely fail the high-confidence cluster-size gate, leaving valid GMM multi-cluster solutions without a consensus partner and forcing fallback to k=1 for "lack of independent method support." Although conservative in direction, this is artificial conservatism caused by conflating two incommensurable scales.
 
-现在的实现是 `confidence_threshold_for_method()`：概率型方法用后验阈值，silhouette 型方法用同一条 silhouette 门在重映射尺度上的等价值（0.25 → 0.625）。每个候选把实际生效的阈值写进 `confidence_threshold_applied` 列。
+The engine now resolves this through `confidence_threshold_for_method()`: probabilistic methods use the posterior probability threshold, whereas silhouette-based methods use the exact remapped equivalent of the silhouette gate (0.25 → 0.625). Each candidate records the effective threshold in `confidence_threshold_applied`.
 
-## 15.5 共识必须同 k
+## 15.5 Cross-Method Consensus Requires the Same k
 
-跨方法共识的含义是"另一种独立算法在同样的数据上得到了实质相同的划分"。如果允许 GMM 的 k=3 解去和 K-means 的 k=2 解比 ARI，那么两者不可能实质相同——ARI 高只能说明它们的粗分层一致，而这并不支持 k=3。
+Cross-method consensus means that "a different, independent algorithm recovered essentially the same partition on the same data." Allowing a GMM k=3 solution to match against a K-means k=2 solution via ARI cannot establish substantive agreement—a high ARI only indicates concordance at a coarser split and provides no support for k=3.
 
-引擎现在要求共识伙伴满足三个条件：不同方法、相同拟合行集、**相同的实际簇数**。
+The engine now requires a consensus partner to satisfy three conditions: a distinct algorithm, the exact same fitted row set, and **the exact same effective number of clusters**.
 
-## 15.6 稳定性折内必须重新缩放
+## 15.6 Rescaling Must Be Refit Inside Every Stability Fold
 
-子采样与留一稳定性审计的目的，是回答"如果当初少了这批数据，还会得到同样的划分吗"。如果折内直接使用在全体数据上拟合好的缩放器（RobustScaler 的中位数与 IQR），那么被留出的行仍然通过缩放参数影响着保留行的坐标——这正是留一审计本该排除的泄漏。
+Subsampling and leave-one-out stability audits ask: "Had this subset of data been absent, would we still obtain the same partition?" If a fold reuses a scaler fit on the full dataset (the global median and IQR of `RobustScaler`), held-out rows still leak into the retained rows' coordinates through the scaling parameters—the exact leakage a leave-one-out audit is meant to prevent.
 
-引擎因此在每一折内部重新拟合缩放，`_fold_values()` 接收原始值与折变换而不是已缩放矩阵。另外，某一折重拟合坍缩成单簇时记为 ARI=0 而不是丢弃：坍缩是不稳定的直接证据，丢弃它会让一个几乎从不重现的划分报出接近完美的平均 ARI。
+The engine therefore refits scaling inside every fold: `_fold_values()` takes raw feature values and the fold transform rather than a pre-scaled matrix. Furthermore, if a fold refit collapses into a single cluster, it is scored as ARI = 0 rather than discarded: collapse is direct evidence of instability, and dropping collapsed folds would allow a partition that almost never reproduces to report a near-perfect mean ARI.
 
-## 15.7 选择顺序：先稳健，后好看
+## 15.7 Selection Order: Robustness First, Aesthetics Second
 
-当有多个候选都通过全部门时，选择顺序是：
+When multiple candidates pass every gate, selection proceeds in strict priority order:
 
-1. 三个稳健性分数（子采样 ARI、留一 ARI、共识 ARI）中的**最小值**最大者；
-2. silhouette 更高者；
-3. Davies-Bouldin 更低者；
-4. k 更小者；
-5. BIC 更优者。
+1. Highest **minimum** across the three robustness scores (subsampling ARI, leave-one-out ARI, and cross-method consensus ARI);
+2. Higher silhouette score;
+3. Lower Davies-Bouldin index;
+4. Smaller k;
+5. Better BIC.
 
-先看最弱的一环，是为了避免选中"某一项极好、另一项勉强及格"的模型。k 更小者优先则是奥卡姆剃刀的直接实现。
+Maximizing the weakest link first prevents selecting a model that excels on one metric while barely scraping past another. Preferring smaller k directly implements Occam's razor.
 
-## 15.8 全部诊断都要落盘
+## 15.8 Every Diagnostic Must Be Written to Disk
 
-每一个候选模型的每一道门的通过与否，都以布尔列写进 `*_model_diagnostics.parquet`；被选中的模型标 `selected_primary`；接受或退回 k=1 的理由写进一行式的 `*_selection_summary.parquet`。这样审稿人可以自己复算"如果把 silhouette 门降到 0.2，结论会不会变"。
-
----
-
-# 16　W 视图：波形形态与组级 PCA 基底
-
-## 16.1 特征必须与增益和电极距离无关
-
-胞外波形的幅值同时取决于神经元本身、它到电极的距离、以及硬件增益。任何把原始幅值放进聚类特征的做法，都会把"这个单元离电极近"变成一个假的表型维度。
-
-W 视图因此只用两类特征：
-
-- **插值形态标量**：在 10 倍三次样条上量的 trough-to-peak 时长、负半宽、峰谷比、幅值归一化的复极化斜率。用插值网格而不是原生采样点，是为了让不同采样率的记录在同一尺度上比较。
-- **增益归一化模板 PCA**：把主通道模板减去基线、除以峰峰值之后做 PCA，取前三个成分。
-
-原生采样网格上的宽度与原始幅值仍然被计算并保存，但只作为审计字段，不进聚类。
-
-## 16.2 组级模型：一个共同基底
-
-多条记录合并分析时有一个陷阱：各条记录的 `waveform_pc1` 来自各自独立拟合的 PCA 基底，坐标轴的方向甚至符号都可能不同。把它们当成同一个特征空间拼起来，会让完全相同的波形群体看起来像"按记录分开的双峰分布"。
-
-`cluster-waveforms-group` 的做法是：读取各记录导出的**模板本身**（`unit_template_waveforms.parquet`），在合并后的模板上重新拟合**一个**共享 PCA 基底，然后所有单元在这个共同基底上取分数。没有模板可用时，整块 PCA 特征被丢弃，退回标量形态特征集——宁可少用信息，也不聚类不可比的坐标。
-
-## 16.3 重网格前必须谷点对齐
-
-模板是从 spike 时刻前后截取的，不同记录的截取窗（谷点前留多少）可以不同。若直接从 `t=0` 开始重网格插值，一条记录整体右移 0.5 ms 就足以让第一主成分主要编码这个时间偏移，而不是波形形状——恰恰是共享基底本该消除的那种按记录分离。
-
-实现上，每条模板先按其插值谷点对齐再重网格，公共网格取对齐后所有单元共享的跨度，诊断表标记 `waveform_pca_alignment=trough_aligned`。
-
-## 16.4 模板缺失时的分寸
-
-如果队列中某条记录完全没有模板文件，整块 PCA 特征降级为标量形态——而不是把该记录的所有单元判为"形态无效"。若只是个别单元缺模板，它们获得专用状态 `waveform_missing_template_pca`，与真正形态无效的 `waveform_invalid` 区分开。理由很简单：它们的形态学测量完全有效，缺的只是模板文件。
-
-## 16.5 极性与三相波形
-
-模板在特征提取前会做极性归一化：若正峰绝对值大于负谷，整条曲线取反。这对绝大多数胞外波形是正确的，但对少见的、复极化正峰强于负谷的轴突型波形会造成反转。这是一个已知的局限，判读少数极端形态时值得回看原始模板。
+Every candidate model's pass/fail status on every gate is written as Boolean columns in `*_model_diagnostics.parquet`; the chosen model is marked `selected_primary`; and the rationale for accepting a multi-cluster solution or falling back to k=1 is recorded in the single-row `*_selection_summary.parquet`. This enables reviewers to independently test questions such as "would the conclusion change if the silhouette gate were lowered to 0.2?"
 
 ---
 
-# 17　A 视图：基线活动动力学
+# 16 View W: Waveform Morphology and the Group-Level PCA Basis
 
-## 17.1 硬门控在声明的基线上
+## 16.1 Features Must Be Invariant to Gain and Electrode Distance
 
-A 视图回答的是"给药之前，这个单元怎样放电"。它的特征**只能**来自实验者用 `--baseline-label` 明确声明的那个相位标签，且标签必须精确相等匹配。药物、洗脱、延迟期的活动在特征计算开始之前就被剔除。
+Extracellular waveform amplitude depends simultaneously on the neuron itself, its distance from the recording electrode, and hardware gain. Including raw amplitude in clustering features turns "this unit sits close to an electrode" into a spurious phenotypic dimension.
 
-这不是效率考虑，而是定义问题：如果药物期的活动进入了 A 特征，那么"A2 类在给药后占比上升"就可能只是同义反复——A2 类本来就是用给药后的行为定义的。
+View W therefore uses only two classes of features:
 
-## 17.2 四个等权特征块
+- **Interpolated morphological scalars**: trough-to-peak duration, negative half-width, peak-to-trough ratio, and amplitude-normalized repolarization slope measured on a 10× cubic-spline upsampled grid. Measuring on an interpolated grid rather than native sample points ensures comparability across recordings acquired at different sampling rates.
+- **Gain-normalized template PCA**: the primary-channel template is baseline-subtracted and divided by its peak-to-peak amplitude prior to PCA, retaining the top three principal components.
 
-特征分四块，每块内部先做稳健缩放，再乘以 1/√(块内特征数)，使四块获得相等的总权重：
+Native-grid durations and raw amplitudes are still computed and saved, but strictly as audit columns excluded from clustering.
 
-| 块 | 特征 |
+## 16.2 Group-Level Models: One Shared Basis
+
+Pooling multiple recordings introduces a classic trap: per-recording `waveform_pc1` scores come from independently fit PCA bases whose axes—and even signs—can differ across recordings. Concatenating them as though they inhabited a single feature space can make an identical population of waveforms appear as a "bimodal distribution separated by recording."
+
+`cluster-waveforms-group` avoids this by reading the **templates themselves** exported from each recording (`unit_template_waveforms.parquet`), fitting **one** shared PCA basis across the pooled templates, and projecting all units onto that common basis. When templates are unavailable, the entire PCA feature block is dropped and clustering falls back to scalar morphological features—preferring less information over clustering incommensurable coordinates.
+
+## 16.3 Trough Alignment Is Mandatory Before Regridding
+
+Templates are extracted around spike timestamps, and extraction windows (how much time precedes the trough) can vary across recordings. Regridding directly from `t=0` allows a mere 0.5 ms horizontal shift in one recording to make PC1 encode timing offset rather than waveform shape—reintroducing the exact recording-driven separation that the shared basis was meant to eliminate.
+
+In implementation, each template is first aligned to its interpolated trough before regridding onto the common time span shared by all aligned units, and the diagnostics table records `waveform_pca_alignment=trough_aligned`.
+
+## 16.4 Proportional Handling of Missing Templates
+
+If an entire recording in a cohort lacks a template file, the PCA block gracefully degrades to scalar morphology rather than flagging all of that recording's units as morphologically invalid. If only isolated units lack templates, they receive the dedicated status `waveform_missing_template_pca`, distinct from genuinely invalid morphology (`waveform_invalid`). The logic is simple: their scalar morphological measurements remain completely valid; only the template waveform file is absent.
+
+## 16.5 Polarity and Triphasic Waveforms
+
+Before feature extraction, templates undergo polarity normalization: if the absolute magnitude of the positive peak exceeds that of the negative trough, the entire waveform is inverted. While appropriate for the vast majority of extracellular somatic spikes, this flips rare axonal waveforms whose positive repolarization peak exceeds their negative trough. This is a known limitation; when interpreting unusual extreme morphologies, inspect the raw unflipped templates.
+
+---
+
+# 17 View A: Baseline Activity Dynamics
+
+## 17.1 Hard Gating on the Declared Baseline
+
+View A answers the question "how does this unit fire before drug administration?" Its features may come **exclusively** from the phase explicitly declared via `--baseline-label`, enforced by exact string equality. Activity during drug, washout, or delayed phases is excluded before feature computation even starts.
+
+This is not about computational efficiency, but about circularity: if drug-phase activity leaks into View A features, then a claim like "class A2 increases after drug application" becomes a tautology—class A2 was defined using post-drug behavior in the first place.
+
+## 17.2 Four Equal-Weight Feature Blocks
+
+Features are organized into four blocks; within each block, features are robustly scaled and then multiplied by 1/√(number of features in block) so that all four blocks carry equal total weight:
+
+| Block | Features |
 |---|---|
-| 活动水平 | log1p 放电率 |
-| ISI 动力学 | ISI CV、CV2、LV、长于 3 倍中位 ISI 的停顿占比 |
-| Burst 动力学 | log1p burst 率、burst 内 spike 占比、log1p 平均 burst 时长、log1p 平均每 burst spike 数 |
-| 自相关 | 正延迟 ACG 的短/长密度比、短延迟对占比 |
+| Activity level | log1p firing rate |
+| ISI dynamics | ISI CV, CV2, LV, pause fraction (ISIs longer than 3× median ISI) |
+| Burst dynamics | log1p burst rate, fraction of spikes in bursts, log1p mean burst duration, log1p mean spikes per burst |
+| Autocorrelation | Short/long density ratio of the positive-lag ACG, short-lag pair fraction |
 
-不做块平衡的话，四个特征的 burst 块会自动获得比单特征的活动水平块四倍的影响力——分块的权重变成了"我为这一块想到了几个指标"的函数，而不是科学判断。
+Without block balancing, the four-feature burst block would automatically exert four times the influence of the single-feature activity-level block—turning domain weighting into an accidental function of "how many metrics I happened to invent for each block" rather than scientific judgment.
 
-## 17.3 gap-safe：跨掩膜的 ISI 是假的
+## 17.3 Gap-Safe Computation: ISIs Spanning Masks Are Spurious
 
-所有 ISI、CV2、LV、burst 与 ACG 统计都在每一段连续清洁区间**内部**计算，然后跨段汇总。跨越掩膜间隙的相邻 spike 之间没有观测，它们的时间差不是一次真实的 ISI。若不做分段，一段被切碎的基线会系统性地产生大量假的长 ISI，把该单元推向"不规则放电"的一侧。
+All ISI, CV2, LV, burst, and ACG statistics are computed strictly **within** each contiguous clean interval and then aggregated across intervals. Adjacent spikes separated by a masked gap were not continuously observed, so their time difference is not a true ISI. Without interval splitting, a fragmented baseline systematically injects spurious long ISIs, pushing units artificially toward the "irregular firing" end of feature space.
 
-## 17.4 静默单元的 ACG 不能报常数
+## 17.4 Silent Units Must Not Report a Constant ACG
 
-ACG 的短/长密度比用 Jeffreys 半计数平滑以避免稀疏序列上的除零。但一个在基线里**一个 spike 都没有**的单元，其自相关根本不存在；报告平滑常数会给它一个看起来像"burst 倾向"的伪值。现在这种情形报 NaN。
+The short/long ACG density ratio uses Jeffreys half-count smoothing to prevent division by zero on sparse spike trains. However, a unit with **zero spikes** during baseline has no autocorrelation whatsoever; returning the smoothing constant would assign it a spurious value resembling a "bursting tendency." Such units now report NaN.
 
-## 17.5 平稳性是审计而不是特征
+## 17.5 Stationarity Is an Audit Metric, Not a Clustering Feature
 
-基线被均分为四个等清洁曝光的子窗，计算率的变异系数与首尾对数比。这些量标记为 `audited_not_used_for_clustering`，**不**进入聚类特征。
+The baseline is partitioned into four sub-windows of equal clean exposure to compute the firing-rate coefficient of variation and the first-to-last log rate ratio. These quantities are tagged `audited_not_used_for_clustering` and are **excluded** from clustering.
 
-理由是：如果把漂移放进特征，聚类很可能产出一个"衰退中的切片"类。那不是神经元表型，而是标本健康度，应该作为排除标准或协变量单独处理，不该混进生物学分组。
+The reason is straightforward: feeding drift into clustering risks discovering a "dying-slice" cluster. That reflects preparation health rather than neuronal phenotype and should be handled separately as an exclusion criterion or covariate rather than folded into biological subtypes.
 
-> **A 视图最容易被破坏的方式是什么？**
-> 是把 `--baseline-label` 指向一个宽泛的标签（比如包含了给药前 5 分钟又包含了洗脱后的"非药物期"）。管线只检查标签精确匹配，不会替你判断这个标签的语义是否纯粹。一旦洗脱期混入基线，A 类就同时编码了"给药前状态"和"洗脱后残留"，而所有下游解释都会默认它只是前者。
+> **What is the easiest way to corrupt View A?**
+> Pointing `--baseline-label` at an overly broad label (such as a generic "no-drug" label spanning both the pre-drug 5 minutes and the post-drug washout). The pipeline checks only exact string equality—it cannot verify semantic purity. Once washout leaks into baseline, View A classes simultaneously encode pre-drug state and post-drug residual effects, while every downstream interpretation assumes they represent only the former.
 
 ---
 
-# 18　P 视图：药效学反应模式
+# 18 View P: Pharmacodynamic Response Patterns
 
-## 18.1 基线参照的恢复语义
+## 18.1 Baseline-Referenced Recovery Semantics
 
-P 视图不做聚类，它按预先定义的规则把每个单元分到一个反应模式。规则建立在两个对数比上：治疗期相对基线、恢复期相对基线。
+View P does not perform clustering; instead, it assigns every unit to a predefined response pattern using rule-based classification grounded in two log rate ratios: treatment relative to baseline, and recovery relative to baseline.
 
-模式清单是固定的十三类，包括抑制/激活各自的"回到基线附近""部分或过冲恢复""持续不恢复"，以及恢复期才被招募或抑制的、基线静默的、以及两个显式的"无法判定"类。
+The taxonomy consists of a fixed list of thirteen classes, covering inhibition and activation each subdivided into "returned near baseline," "partial or overshoot recovery," and "sustained/non-recovering," alongside units recruited or suppressed only during recovery, baseline-silent units, and two explicit "indeterminate" categories.
 
-## 18.2 计数的不确定性必须进判定
+## 18.2 Count Uncertainty Must Enter the Classification
 
-一个基线里 3 个 spike、治疗期 1 个 spike 的单元，其对数比看起来是明显的抑制，但这个数字的不确定性极大。管线用 Jeffreys 先验的 Gamma-Poisson 近似给出对数速率比的后验均值与方差，并要求方向判定得到可信区间支持（`require_credible_direction: true`，95% 水平）。
+A unit firing 3 spikes during baseline and 1 spike during treatment shows an apparently large negative log ratio, yet carries enormous statistical uncertainty. The pipeline uses a Gamma-Poisson approximation with a Jeffreys prior to compute the posterior mean and variance of the log rate ratio, requiring directional calls to be backed by the credible interval (`require_credible_direction: true`, 95% level).
 
-阈值穿越了但可信区间仍然包含"无变化"的单元，被标为 `uncertain_response` 而不是归入某个方向；相位总 spike 数低于 `minimum_total_phase_spikes`（默认 15）的标为 `insufficient_data`。
+Units whose point estimate crosses the fold-change threshold but whose credible interval still spans "no change" are labeled `uncertain_response` rather than assigned a direction; units with fewer total spikes across phases than `minimum_total_phase_spikes` (default 15) are labeled `insufficient_data`.
 
-| 参数 | 默认 | 含义 |
+| Parameter | Default | Meaning |
 |---|---|---|
-| `response_threshold_abs_log2fc` | 0.5 | 判定"有反应"的对数比阈值 |
-| `recovery_tolerance_abs_log2fc` | 0.5 | 判定"回到基线附近"的容差 |
-| `baseline_silent_spike_max` | 4 | 基线 spike 数不超过此值视为基线静默 |
-| `minimum_total_phase_spikes` | 15 | 低于此值判定为数据不足 |
+| `response_threshold_abs_log2fc` | 0.5 | Log2 fold-change threshold for calling a response |
+| `recovery_tolerance_abs_log2fc` | 0.5 | Tolerance band for calling "returned near baseline" |
+| `baseline_silent_spike_max` | 4 | Maximum baseline spike count treated as baseline-silent |
+| `minimum_total_phase_spikes` | 15 | Minimum total spikes required; below this, labeled `insufficient_data` |
 
-## 18.3 敏感性表是产物的一部分
+## 18.3 Sensitivity Tables Are Part of the Standard Output
 
-反应模式对阈值与速率下限的选择敏感。管线因此默认在三个速率下限（1e-4、1e-3、1e-2 Hz）与三个阈值（0.32、0.5、1.0）的网格上重算一遍，输出敏感性汇总。报告结论时应当说明"在声明的阈值下"，并附上这张表。
+Response classifications are sensitive to the chosen fold-change threshold and rate floor. By default, the pipeline therefore recomputes classifications across a grid of three rate floors (1e-4, 1e-3, 1e-2 Hz) and three thresholds (0.32, 0.5, 1.0), emitting a sensitivity summary table. Conclusions should always be qualified as "under the declared thresholds" and accompanied by this table.
 
-## 18.4 一个已知的不对称
+## 18.4 A Known Asymmetry
 
-治疗期的方向判定要求可信区间支持，但"恢复到基线附近"的判定目前只看点估计是否落在容差内，不是一个等效检验。对低计数单元，"已恢复"是一个比"被抑制"更弱的声明。判读时值得注意这个不对称。
+Directional calls during treatment require credible-interval support, whereas "returned near baseline" currently checks only whether the point estimate falls within the tolerance band—it is not a formal equivalence test. For low-count units, "recovered" is therefore a weaker evidentiary claim than "inhibited." Keep this asymmetry in mind during interpretation.
 
 ---
 
-# 19　固定标签下游分析
+# 19 Fixed-Label Downstream Analysis
 
-## 19.1 标签在这里只被读取，从不重拟合
+## 19.1 Labels Are Read-Only Here—Never Refit
 
-`sua-cluster-downstream` 消费已经冻结的 W/A/P/E 标签，回答四层问题：组成是否改变、同一表型内部的生理是否改变、跨视角是否发生重组、多样性是否改变。它**从不**重新拟合任何标签，产物里 `labels_refit_for_cross_view_analysis=False` 明确记录了这一点。
+`sua-cluster-downstream` consumes frozen W/A/P/E labels to address four tiers of questions: whether composition changes, whether physiology shifts within a given phenotype, whether cross-view organization reorganizes, and whether diversity changes. It **never** refits any labels, and outputs explicitly record `labels_refit_for_cross_view_analysis=False`.
 
-如果允许下游重拟合，那么"疾病组的 A2 占比更高"就可能只是因为在疾病组数据上重拟合出的 A2 定义变了。
+If downstream refitting were allowed, a finding that "class A2 makes up a larger fraction in the disease group" could simply mean that refitting on disease-group data shifted the definition of A2 itself.
 
-## 19.2 视角必须显式声明
+## 19.2 Views Must Be Explicitly Declared
 
-主视角与网络分层视角都必须显式指定，`auto` 被明确拒绝。原因在第 1 章讲过：自动选择会静默改变估计量，而且从产物文件上看不出来。
+Both the primary view and the network-stratification view must be specified explicitly; `auto` is rejected outright. As explained in Chapter 1, automatic selection silently changes the estimand in ways invisible in the final output files.
 
-## 19.3 组成分析用 Aitchison 几何
+## 19.3 Compositional Analysis Uses Aitchison Geometry
 
-各类占比是成分数据，受和为一的约束，欧氏距离在这个单纯形上没有意义。管线用中心对数比（CLR）变换后做 PERMANOVA，置换在**推断单位**层级（动物有多张切片时自动升到 subject）而不是记录层级。
+Class proportions are compositional data constrained to sum to one, where Euclidean distance on the simplex is invalid. The pipeline applies a centered log-ratio (CLR) transformation followed by PERMANOVA, permuting at the **inference-unit** level (automatically escalating to `subject` whenever an animal contributes multiple slices) rather than at the recording level.
 
-零占比需要伪计数，当前固定为 1e-6。这是一个任意常数，零较多的组成对它敏感——判读时值得意识到这一点。
+Zero proportions require a pseudocount, currently fixed at 1e-6. Because this is an arbitrary constant, sparse compositions containing many zeros are sensitive to its choice—a caveat worth keeping in mind during interpretation.
 
-## 19.4 withheld 必须留在分母里
+## 19.4 Withheld Units Must Remain in the Denominator
 
-`waveform_ambiguous`、`activity_invalid` 这类单元在组成表里作为 `unassigned_withheld` 显式保留。如果把它们从分母里去掉，那么"疾病组 W1 占比更高"可能只反映疾病组有更多单元被判为不确定，而不是真的有更多 W1。
+Units labeled `waveform_ambiguous`, `activity_invalid`, and similar are explicitly retained in compositional tables as `unassigned_withheld`. Dropping them from the denominator could make "higher W1 proportion in the disease group" reflect nothing more than more units in the disease group being marked uncertain, rather than a genuine enrichment of W1.
 
-## 19.5 配对轨迹用整条轨迹符号翻转
+## 19.5 Paired Trajectories Use Whole-Trajectory Sign Flips
 
-同一张切片给药前后的轨迹，其内部各时间 bin 高度自相关，逐 bin 独立置换会严重高估功效。管线的配对轨迹检验对**每一对**做一次整条轨迹的符号翻转，这是在自相关曲线上正确的可交换性单位。
+Within a single slice's pre- versus post-drug trajectory, consecutive time bins are strongly autocorrelated, so permuting bins independently would severely inflate statistical power. The pipeline's paired trajectory test instead applies a single whole-trajectory sign flip to **each pair**, preserving the proper unit of exchangeability for autocorrelated curves.
 
-不完整配对的样本在置换中固定不动——这是正确的受限置换，但会缩小有效置换空间，单身样本较多时应留意报告的完整配对数。
+Incompletely paired samples are held fixed during permutation—a statistically proper restricted permutation, though one that shrinks the effective permutation space; when many unpaired observations are present, pay close attention to the reported number of complete pairs.

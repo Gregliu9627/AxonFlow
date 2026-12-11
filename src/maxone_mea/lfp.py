@@ -21,7 +21,13 @@ from typing import Any, Iterable, Mapping
 import numpy as np
 import pandas as pd
 
-from .intervals import bad_for_recording, subtract_bad_intervals, total_interval_duration
+from .intervals import (
+    bad_for_recording,
+    normalize_id_series,
+    normalize_id_str,
+    subtract_bad_intervals,
+    total_interval_duration,
+)
 
 
 # Hard, non-configurable ceiling on the eligibility gate. MaxOne acquisition
@@ -138,9 +144,11 @@ def require_lfp_eligibility(verdict: dict[str, Any], enforce: bool = True) -> No
 # Spectral numerical cores (pure; NumPy/SciPy only)
 # --------------------------------------------------------------------------- #
 def _resolve_nperseg(fs: float, segment_s: float, n_samples: int) -> int:
+    n_samples_int = int(n_samples)
+    if n_samples_int <= 0:
+        return 0
     nperseg = int(round(float(segment_s) * float(fs)))
-    nperseg = max(16, min(nperseg, int(n_samples)))
-    return nperseg
+    return min(max(16, nperseg), n_samples_int)
 
 
 def welch_psd(
@@ -677,8 +685,19 @@ def build_lfp_recording(
 
         recording = wrap_stimulus_blanking_recording(recording, pulses, rec_id, config)
 
-    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
+    was_unsigned = bool(np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger))
+    if was_unsigned:
         recording = spre.unsigned_to_signed(recording)
+
+    centered_applied = False
+    if was_unsigned:
+        recording = spre.center(
+            recording,
+            mode="median",
+            dtype="float32",
+            seed=int(config.get("centering_seed", 20260715)),
+        )
+        centered_applied = True
 
     if (
         bad_intervals is not None
@@ -707,12 +726,14 @@ def build_lfp_recording(
             if len(shared_periods) or local_periods:
                 # Subtract static per-channel DC offset before cosine tapering to zero
                 # so blanking a rail/artifact span never creates a DC step into the 0.5 Hz HPF.
-                recording = spre.center(
-                    recording,
-                    mode="median",
-                    dtype="float32",
-                    seed=int(config.get("centering_seed", 20260715)),
-                )
+                if not centered_applied:
+                    recording = spre.center(
+                        recording,
+                        mode="median",
+                        dtype="float32",
+                        seed=int(config.get("centering_seed", 20260715)),
+                    )
+                    centered_applied = True
                 recording = wrap_tapered_blanking_recording(
                     recording,
                     shared_periods=shared_periods,
@@ -756,18 +777,54 @@ def build_lfp_recording(
                 n_total_f = int(recording.get_num_frames())
                 rec_fs = float(recording.sampling_frequency)
                 chunk_f = min(n_total_f, max(16, int(round(2.0 * rec_fs))))
-                n_chunks = 4 if n_total_f >= 4 * chunk_f else 1
-                starts_f = (
-                    np.linspace(0, max(0, n_total_f - chunk_f), n_chunks, dtype=int)
-                    if n_chunks > 1
-                    else np.array([0], dtype=int)
-                )
+                shared_bad_lfp = bad_for_recording(bad_intervals, rec_id, ())
+                clean_lfp_spans = subtract_bad_intervals(0.0, n_total_f / rec_fs, shared_bad_lfp)
+                clean_frame_spans = [
+                    (
+                        max(0, int(np.ceil(s * rec_fs))),
+                        min(n_total_f, int(np.floor(e * rec_fs))),
+                    )
+                    for s, e in clean_lfp_spans
+                ]
+                clean_frame_spans = [(a, b) for a, b in clean_frame_spans if b - a >= 16]
+                sample_ranges: list[tuple[int, int]] = []
+                if clean_frame_spans:
+                    n_chunks = 4
+                    chosen_idx = np.unique(
+                        np.linspace(0, len(clean_frame_spans) - 1, min(n_chunks, len(clean_frame_spans)), dtype=int)
+                    )
+                    if len(clean_frame_spans) == 1:
+                        a, b = clean_frame_spans[0]
+                        span_len = b - a
+                        c_eff = min(chunk_f, span_len)
+                        n_c = 4 if span_len >= 4 * c_eff else 1
+                        s_arr = (
+                            np.linspace(a, max(a, b - c_eff), n_c, dtype=int)
+                            if n_c > 1
+                            else np.array([a], dtype=int)
+                        )
+                        sample_ranges = [(int(sf), int(min(b, sf + c_eff))) for sf in s_arr]
+                    else:
+                        for idx_s in chosen_idx:
+                            a, b = clean_frame_spans[int(idx_s)]
+                            mid = (a + b) // 2
+                            c_eff = min(chunk_f, b - a)
+                            sf = max(a, min(b - c_eff, mid - c_eff // 2))
+                            sample_ranges.append((int(sf), int(min(b, sf + c_eff))))
+                else:
+                    n_chunks = 4 if n_total_f >= 4 * chunk_f else 1
+                    starts_f = (
+                        np.linspace(0, max(0, n_total_f - chunk_f), n_chunks, dtype=int)
+                        if n_chunks > 1
+                        else np.array([0], dtype=int)
+                    )
+                    sample_ranges = [(int(sf), int(min(n_total_f, sf + chunk_f))) for sf in starts_f]
                 rms_samples: list[np.ndarray] = []
-                for sf in starts_f:
+                for sf, ef in sample_ranges:
                     tr_s = np.asarray(
                         recording.get_traces(
                             start_frame=int(sf),
-                            end_frame=int(min(n_total_f, sf + chunk_f)),
+                            end_frame=int(ef),
                             return_in_uV=False,
                         ),
                         dtype=np.float32,
@@ -870,18 +927,30 @@ def compute_condition_psd(
     """Channel power uses each electrode's clean time. The array PSD uses common clean time."""
     recording_id = recording_id or "recording"
     eff_hpf = hardware_hpf_hz if hardware_hpf_hz is not None else config.get("hardware_hpf_hz")
+    rec_channel_ids = tuple(str(item) for item in recording.channel_ids)
+    norm_rec_chs = {normalize_id_str(ch) for ch in rec_channel_ids}
+    events_for_rec = events
+    if "recording_id" in events.columns and recording_id != "recording":
+        matched_ev = events.loc[
+            normalize_id_series(events["recording_id"]) == normalize_id_str(recording_id)
+        ]
+        if not matched_ev.empty:
+            events_for_rec = matched_ev
     has_local = False
     if bad_intervals is not None and "channel_id" in bad_intervals:
         local = bad_intervals.dropna(subset=["channel_id"])
         if "recording_id" in local:
-            local = local.loc[local.recording_id.astype(str) == recording_id]
+            local = local.loc[
+                normalize_id_series(local["recording_id"]) == normalize_id_str(recording_id)
+            ]
+        local = local.loc[normalize_id_series(local["channel_id"]).isin(norm_rec_chs)]
         has_local = not local.empty
 
     if not has_local:
-        union = bad_for_recording(bad_intervals, recording_id)
+        union = bad_for_recording(bad_intervals, recording_id, channel_ids=rec_channel_ids)
         channels, spectrum, summary = _condition_psd_shared(
             recording,
-            events,
+            events_for_rec,
             config,
             union,
             recording_id=recording_id,
@@ -905,11 +974,11 @@ def compute_condition_psd(
     min_window_s = max(segment_s, float(config.get("min_window_s", segment_s)))
     min_frames = max(16, int(round(segment_s * fs)))
     n_frames = int(recording.get_num_frames())
-    channel_ids = [str(item) for item in recording.channel_ids]
+    channel_ids = list(rec_channel_ids)
 
-    union = bad_for_recording(bad_intervals, recording_id)
+    union = bad_for_recording(bad_intervals, recording_id, channel_ids=rec_channel_ids)
     shared = bad_for_recording(bad_intervals, recording_id, ())
-    affected = set(local.channel_id.astype(str))
+    affected = set(normalize_id_series(local["channel_id"])) - {""}
 
     # Group channels with identical bad-interval masks -> (mask_df, col_indices)
     mask_groups: list[tuple[pd.DataFrame, list[int]]] = []
@@ -917,7 +986,7 @@ def compute_condition_psd(
     for col_idx, ch_id in enumerate(channel_ids):
         mask = (
             bad_for_recording(bad_intervals, recording_id, (ch_id,))
-            if ch_id in affected
+            if normalize_id_str(ch_id) in affected
             else shared
         )
         key = tuple(mask.itertuples(index=False, name=None))
@@ -928,7 +997,7 @@ def compute_condition_psd(
     channel_rows: list[dict[str, Any]] = []
     psd_rows: list[dict[str, Any]] = []
 
-    for event in events.itertuples(index=False):
+    for event in events_for_rec.itertuples(index=False):
         ev_start = float(event.start_s)
         ev_stop = float(event.stop_s)
 
@@ -1098,14 +1167,21 @@ def _condition_psd_shared(
     chunk_s = float(config.get("psd_chunk_s", 60.0))
     min_window_s = max(segment_s, float(config.get("min_window_s", segment_s)))
     recording_id = recording_id or "recording"
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
     channel_ids = [str(item) for item in recording.channel_ids]
+    recording_bad = bad_for_recording(bad_intervals, recording_id, channel_ids=tuple(channel_ids))
+    events_for_rec = events
+    if "recording_id" in events.columns and recording_id != "recording":
+        matched_ev = events.loc[
+            normalize_id_series(events["recording_id"]) == normalize_id_str(recording_id)
+        ]
+        if not matched_ev.empty:
+            events_for_rec = matched_ev
 
     channel_rows: list[dict[str, Any]] = []
     psd_rows: list[dict[str, Any]] = []
     n_frames = recording.get_num_frames()
 
-    for event in events.itertuples(index=False):
+    for event in events_for_rec.itertuples(index=False):
         windows = valid_analysis_windows(
             float(event.start_s), float(event.stop_s), recording_bad, chunk_s, min_window_s
         )
@@ -1216,13 +1292,21 @@ def compute_band_timecourse(
     overlap = float(config.get("welch_overlap", 0.5))
     bin_s = float(config.get("timecourse_bin_s", 10.0))
     recording_id = recording_id or "recording"
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
+    rec_channel_ids = tuple(str(item) for item in recording.channel_ids)
+    recording_bad = bad_for_recording(bad_intervals, recording_id, channel_ids=rec_channel_ids)
+    events_for_rec = events
+    if "recording_id" in events.columns and recording_id != "recording":
+        matched_ev = events.loc[
+            normalize_id_series(events["recording_id"]) == normalize_id_str(recording_id)
+        ]
+        if not matched_ev.empty:
+            events_for_rec = matched_ev
     n_frames = recording.get_num_frames()
     recording_duration_s = n_frames / fs if fs > 0 else 0.0
     min_welch_frames = max(16, int(round(segment_s * fs)))
     rows: list[dict[str, Any]] = []
 
-    for event in events.itertuples(index=False):
+    for event in events_for_rec.itertuples(index=False):
         ev_start = max(0.0, float(event.start_s))
         ev_stop = min(recording_duration_s, float(event.stop_s))
         if ev_stop <= ev_start:
@@ -1350,8 +1434,27 @@ def compute_lfp_spectrogram(
         end_frame = min(stop_frame, start_frame + chunk_frames)
         traces = _get_traces(recording, start_frame, end_frame)
         signal[start_frame:end_frame] = traces[:, subset]
+    if stop_frame < 16:
+        return {
+            "frequencies_hz": np.empty(0, dtype=float),
+            "times_s": np.empty(0, dtype=float),
+            "power": np.empty((0, 0), dtype=float),
+            "time_is_masked": np.empty(0, dtype=bool),
+            "bad_interval_start_s": np.empty(0, dtype=float),
+            "bad_interval_stop_s": np.empty(0, dtype=float),
+            "channel_ids": np.asarray(subset_ids, dtype=object),
+            "channel_reduction": np.array(
+                [
+                    "median_power_of_good_channel_subset"
+                    if channel_qc_applied
+                    else "median_power_of_all_channel_subset"
+                ],
+                dtype=object,
+            ),
+            "output_class": np.array([output_class], dtype=object),
+        }
     nperseg = _resolve_nperseg(fs, segment_s, signal.shape[0])
-    noverlap = int(round(np.clip(overlap, 0.0, 0.95) * nperseg))
+    noverlap = min(nperseg - 1, int(round(np.clip(overlap, 0.0, 0.95) * nperseg)))
     frequencies, times, per_channel_power = scipy_spectrogram(
         signal,
         fs=fs,
@@ -1367,7 +1470,9 @@ def compute_lfp_spectrogram(
     band_mask = (frequencies >= freq_min) & (frequencies < freq_max)
     power = np.median(per_channel_power[band_mask], axis=1)
 
-    recording_bad = bad_for_recording(bad_intervals, recording_id or "recording")
+    recording_bad = bad_for_recording(
+        bad_intervals, recording_id or "recording", channel_ids=tuple(str(ch) for ch in subset_ids)
+    )
     half_window_s = 0.5 * nperseg / fs
     time_is_masked = np.zeros(len(times), dtype=bool)
     bad_starts: list[float] = []
@@ -1460,13 +1565,20 @@ def compute_lfp_coherence(
     min_window_s = max(segment_s, float(config.get("min_window_s", segment_s)))
     chunk_s = float(config.get("psd_chunk_s", 60.0))
     recording_id = recording_id or "recording"
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
     n_frames = recording.get_num_frames()
 
     all_ids = [str(item) for item in recording.channel_ids]
     indices = np.linspace(0, len(all_ids) - 1, min(channel_count, len(all_ids)), dtype=int)
     subset = sorted(set(int(i) for i in indices))
     subset_ids = [all_ids[i] for i in subset]
+    recording_bad = bad_for_recording(bad_intervals, recording_id, channel_ids=tuple(subset_ids))
+    events_for_rec = events
+    if "recording_id" in events.columns and recording_id != "recording":
+        matched_ev = events.loc[
+            normalize_id_series(events["recording_id"]) == normalize_id_str(recording_id)
+        ]
+        if not matched_ev.empty:
+            events_for_rec = matched_ev
     pairs = list(combinations(range(len(subset)), 2))
     if len(pairs) > max_pairs:
         raise ValueError(
@@ -1482,7 +1594,7 @@ def compute_lfp_coherence(
     min_segments = int(coherence_cfg.get("min_segments", 5))
 
     rows: list[dict[str, Any]] = []
-    for event in events.itertuples(index=False):
+    for event in events_for_rec.itertuples(index=False):
         windows = valid_analysis_windows(
             float(event.start_s), float(event.stop_s), recording_bad, chunk_s, min_window_s
         )

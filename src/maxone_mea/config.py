@@ -21,6 +21,8 @@ def bundled_config_path(name: str = "default.yaml") -> Path:
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = deepcopy(base)
     for key, value in override.items():
+        if value is None and isinstance(merged.get(key), dict):
+            continue
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _deep_merge(merged[key], value)
         else:
@@ -65,6 +67,8 @@ def resolve_config_path(raw_path: str | Path, *, relative_anchor: Path | None = 
             return cand.resolve()
     if relative_anchor is not None and path.is_file():
         return path.resolve()
+    if relative_anchor is not None:
+        return (relative_anchor / path).resolve()
     return path.resolve()
 
 
@@ -96,6 +100,8 @@ def load_config(
     config = _load_yaml_mapping(resolved)
     parent = config.pop("extends", None)
     if parent is not None:
+        if not isinstance(parent, (str, Path)) or not str(parent).strip():
+            raise ValueError(f"Invalid 'extends' value {parent!r} in pipeline config {resolved}")
         parent_path = _resolve_config_file(parent, relative_anchor=resolved.parent)
         config = _deep_merge(load_config(parent_path, _seen=_seen | {resolved}), config)
     if override_path is not None:

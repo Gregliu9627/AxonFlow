@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -141,6 +142,7 @@ def _baseline_clean_intervals(
     pulse_blank_before_ms: float = 0.2,
     pulse_blank_after_ms: float = 1.5,
     macro_pulses_only: bool = False,
+    channel_ids: tuple[str, ...] | None = (),
 ) -> list[tuple[float, float]]:
     if label_column not in events:
         raise ValueError(f"events table lacks baseline label column {label_column!r}")
@@ -148,7 +150,7 @@ def _baseline_clean_intervals(
         events["recording_id"].astype(str).eq(str(recording_id))
         & events[label_column].astype(str).eq(str(baseline_label))
     ]
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
+    recording_bad = bad_for_recording(bad_intervals, recording_id, channel_ids=channel_ids)
     pulse_bad = pulse_blank_intervals(
         pulses,
         recording_id,
@@ -186,12 +188,24 @@ def _gap_safe_train_features(
     min_burst_spikes: int,
     min_acg_pairs: int = 1,
     valid_duration_s: float | None = None,
+    burst_isi_median_factor: float | None = None,
 ) -> dict[str, float | int]:
     segments = [
         np.sort(spike_times[(spike_times >= start) & (spike_times < stop)])
         for start, stop in intervals
     ]
-    isi_parts: list[np.ndarray] = []
+    clean_n_spikes = int(sum(len(seg) for seg in segments))
+    isi_parts = [np.diff(seg) for seg in segments if len(seg) >= 2]
+    all_isi_pre = np.concatenate(isi_parts) if isi_parts else np.asarray([], dtype=float)
+    eff_burst_isi_s = float(burst_isi_s)
+    if (
+        burst_isi_median_factor is not None
+        and len(all_isi_pre)
+        and np.isfinite(np.median(all_isi_pre))
+        and float(np.median(all_isi_pre)) > 0
+    ):
+        eff_burst_isi_s = min(eff_burst_isi_s, float(burst_isi_median_factor) * float(np.median(all_isi_pre)))
+    isi_parts = []
     cv2_parts: list[np.ndarray] = []
     lv_parts: list[np.ndarray] = []
     burst_durations: list[float] = []
@@ -219,7 +233,7 @@ def _gap_safe_train_features(
                     / np.square(denominator[valid])
                 )
 
-        short_isi = isi <= burst_isi_s
+        short_isi = isi <= eff_burst_isi_s
         run_start: int | None = None
         for index, active in enumerate(np.r_[short_isi, False]):
             if active and run_start is None:
@@ -281,9 +295,9 @@ def _gap_safe_train_features(
             float(len(burst_sizes) / duration * 60.0) if duration > 0 else np.nan
         ),
         "fraction_spikes_in_bursts": (
-            float(spikes_in_bursts / len(spike_times))
-            if len(spike_times)
-            else 0.0
+            float(spikes_in_bursts / clean_n_spikes)
+            if clean_n_spikes > 0
+            else np.nan
         ),
         # Conditional-on-bursting means: these are averages OVER THE BURSTS a
         # unit actually produced, so they are undefined when it produced none.
@@ -319,8 +333,8 @@ def _gap_safe_train_features(
             else np.nan
         ),
         "acg_short_pair_fraction": (
-            float((short_pairs + 0.5) / (acg_pairs + 1.0))
-            if len(spike_times) and acg_pairs >= max(1, int(min_acg_pairs))
+            float((short_pairs + (0.018 / 0.098)) / (acg_pairs + 1.0))
+            if clean_n_spikes > 0 and acg_pairs >= max(1, int(min_acg_pairs))
             else np.nan
         ),
     }
@@ -400,6 +414,7 @@ def compute_baseline_activity_features(
     pulses: pd.DataFrame | None = None,
     pulse_blank_before_ms: float = 0.2,
     pulse_blank_after_ms: float = 1.5,
+    unit_channels: Mapping[tuple[str, str] | str, str] | None = None,
 ) -> pd.DataFrame:
     """Compute group-blind activity features from declared baseline only.
 
@@ -472,11 +487,27 @@ def compute_baseline_activity_features(
             pd.to_numeric(event_table["start_s"], errors="coerce")
             < event_table["stop_s"]
         ].drop(columns="_sorting_duration_s")
-    if "time_is_good" in spike_table:
+    has_time_is_good = "time_is_good" in spike_table
+    if has_time_is_good:
         spike_table = spike_table.loc[
             spike_table["time_is_good"].fillna(False)
         ]
+    inferred_unit_ch: dict[tuple[str, str], str] = {}
+    if unit_channels is not None:
+        for k_u, v_ch in unit_channels.items():
+            if isinstance(k_u, tuple) and len(k_u) == 2:
+                inferred_unit_ch[(str(k_u[0]), str(k_u[1]))] = str(v_ch)
+            else:
+                inferred_unit_ch[("", str(k_u))] = str(v_ch)
+    elif curated_units is not None:
+        for ch_col in ("extremum_channel_id", "main_channel_id", "channel_id"):
+            if ch_col in curated_units.columns:
+                for row_cu in curated_units[["recording_id", "unit_id", ch_col]].dropna().itertuples(index=False):
+                    inferred_unit_ch[(str(row_cu[0]), str(row_cu[1]))] = str(row_cu[2])
+                break
     burst_isi_s = float(config.get("burst_isi_s", 0.1))
+    raw_med_fac = config.get("burst_isi_median_factor")
+    burst_isi_median_factor = float(raw_med_fac) if raw_med_fac is not None else None
     min_burst_spikes = int(config.get("min_burst_spikes", 3))
     min_acg_pairs = int(config.get("min_acg_pairs", 1))
     stationarity_windows = int(config.get("baseline_stationarity_windows", 4))
@@ -485,9 +516,13 @@ def compute_baseline_activity_features(
     for recording_id, recording_units in unit_universe.groupby(
         "recording_id", observed=True
     ):
-        rate_intervals = _baseline_clean_intervals(
+        rec_key = str(recording_id)
+        # Units with resolved home channels use exact per-channel intervals below; units
+        # without channel provenance retain the conservative recording mask union.
+        default_ch_scope: tuple[str, ...] | None = None
+        shared_rate_intervals = _baseline_clean_intervals(
             event_table,
-            recording_id=str(recording_id),
+            recording_id=rec_key,
             baseline_label=baseline_label,
             label_column=label_column,
             bad_intervals=bad_intervals,
@@ -495,10 +530,11 @@ def compute_baseline_activity_features(
             pulse_blank_before_ms=pulse_blank_before_ms,
             pulse_blank_after_ms=pulse_blank_after_ms,
             macro_pulses_only=False,
+            channel_ids=default_ch_scope,
         )
-        isi_intervals = _baseline_clean_intervals(
+        shared_isi_intervals = _baseline_clean_intervals(
             event_table,
-            recording_id=str(recording_id),
+            recording_id=rec_key,
             baseline_label=baseline_label,
             label_column=label_column,
             bad_intervals=bad_intervals,
@@ -506,12 +542,46 @@ def compute_baseline_activity_features(
             pulse_blank_before_ms=pulse_blank_before_ms,
             pulse_blank_after_ms=pulse_blank_after_ms,
             macro_pulses_only=True,
+            channel_ids=default_ch_scope,
         )
-        duration = total_interval_duration(rate_intervals)
+        _ch_iv_cache: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
         recording_spikes = spike_table.loc[
-            spike_table["recording_id"].eq(str(recording_id))
+            spike_table["recording_id"].eq(rec_key)
         ]
         for unit_id in recording_units["unit_id"].astype(str):
+            u_ch = inferred_unit_ch.get((rec_key, unit_id)) or inferred_unit_ch.get(("", unit_id))
+            if u_ch is not None:
+                if u_ch not in _ch_iv_cache:
+                    _ch_iv_cache[u_ch] = (
+                        _baseline_clean_intervals(
+                            event_table,
+                            recording_id=rec_key,
+                            baseline_label=baseline_label,
+                            label_column=label_column,
+                            bad_intervals=bad_intervals,
+                            pulses=pulses,
+                            pulse_blank_before_ms=pulse_blank_before_ms,
+                            pulse_blank_after_ms=pulse_blank_after_ms,
+                            macro_pulses_only=False,
+                            channel_ids=(u_ch,),
+                        ),
+                        _baseline_clean_intervals(
+                            event_table,
+                            recording_id=rec_key,
+                            baseline_label=baseline_label,
+                            label_column=label_column,
+                            bad_intervals=bad_intervals,
+                            pulses=pulses,
+                            pulse_blank_before_ms=pulse_blank_before_ms,
+                            pulse_blank_after_ms=pulse_blank_after_ms,
+                            macro_pulses_only=True,
+                            channel_ids=(u_ch,),
+                        ),
+                    )
+                rate_intervals, isi_intervals = _ch_iv_cache[u_ch]
+            else:
+                rate_intervals, isi_intervals = shared_rate_intervals, shared_isi_intervals
+            duration = total_interval_duration(rate_intervals)
             all_times = recording_spikes.loc[
                 recording_spikes["unit_id"].eq(unit_id), "time_s"
             ].to_numpy(float)
@@ -524,6 +594,7 @@ def compute_baseline_activity_features(
                 min_burst_spikes=min_burst_spikes,
                 min_acg_pairs=min_acg_pairs,
                 valid_duration_s=duration,
+                burst_isi_median_factor=burst_isi_median_factor,
             )
             firing_rate = (
                 float(len(times) / duration) if duration > 0 else np.nan
@@ -914,6 +985,7 @@ def fit_activity_partition_grid(
     # otherwise a diagonal-only grid can "reject" k=1 on data that is one
     # correlated cluster.
     grid_covariance_types = list(dict.fromkeys([*covariance_types, "full"]))
+    gmm_reg_covar = float(config.get("gmm_reg_covar", 1e-6))
     if len(kept) >= 2:
         for covariance in grid_covariance_types:
             component_sweep = (
@@ -929,8 +1001,10 @@ def fit_activity_partition_grid(
                         covariance_type=covariance,
                         random_state=seed,
                         n_init=20,
-                        reg_covar=float(config.get("gmm_reg_covar", 1e-6)),
+                        reg_covar=gmm_reg_covar,
                     ).fit(matrix)
+                    if not getattr(model, "converged_", True):
+                        continue
                     labels = model.predict(matrix)
                     confidence = np.max(model.predict_proba(matrix), axis=1)
                 except (ValueError, np.linalg.LinAlgError):
@@ -953,6 +1027,7 @@ def fit_activity_partition_grid(
                         min_cluster_size=min_size,
                         raw_values=stability_raw_values,
                         fold_transform=stability_fold_transform,
+                        gmm_reg_covar=gmm_reg_covar,
                     )
                     group_stability = (
                         _leave_one_group_out_stability(
@@ -966,6 +1041,7 @@ def fit_activity_partition_grid(
                             min_cluster_size=min_size,
                             raw_values=stability_raw_values,
                             fold_transform=stability_fold_transform,
+                            gmm_reg_covar=gmm_reg_covar,
                         )
                         if group_gate
                         else np.nan
@@ -976,6 +1052,7 @@ def fit_activity_partition_grid(
                     confidence,
                     confidence_threshold=confidence_threshold,
                     groups=groups,
+                    expected_k=k,
                 )
                 candidates.append(
                     {
@@ -1064,6 +1141,7 @@ def fit_activity_partition_grid(
                             ),
                         ),
                         groups=groups,
+                        expected_k=k,
                     ),
                 }
             )
@@ -1301,9 +1379,12 @@ def activity_cluster_label_map(
     # otherwise a partition with noise would be named A2..Ak with no A1. The
     # caller renders unmapped labels as ``activity_noise``.
     assigned = kept.loc[raw_labels >= 0].assign(_raw=raw_labels[raw_labels >= 0])
-    order = (
-        assigned.groupby("_raw")[order_feature].median().sort_values().index
-    )
+    sort_cols = [order_feature]
+    for tie_col in ("log1p_burst_rate_per_min", "isi_cv", "log1p_acg_short_pair_fraction"):
+        if tie_col in assigned.columns and tie_col != order_feature:
+            sort_cols.append(tie_col)
+    meds = assigned.groupby("_raw")[sort_cols].median().reset_index()
+    order = meds.sort_values(sort_cols + ["_raw"], na_position="last")["_raw"].tolist()
     return {int(raw): f"{prefix}{rank + 1}" for rank, raw in enumerate(order)}
 
 
@@ -1331,10 +1412,13 @@ def cluster_baseline_activity(
     ]
     if "recording_id" not in metadata_columns:
         raise ValueError("recordings table lacks recording_id")
-    metadata = recordings[metadata_columns].drop_duplicates("recording_id")
+    metadata = recordings[metadata_columns].drop_duplicates("recording_id").copy()
     metadata["recording_id"] = metadata["recording_id"].astype(str)
     merged = features.copy()
     merged["recording_id"] = merged["recording_id"].astype(str)
+    overlap_meta = [c for c in metadata_columns if c != "recording_id" and c in merged.columns]
+    if overlap_meta:
+        merged = merged.drop(columns=overlap_meta)
     merged = merged.merge(
         metadata,
         on="recording_id",

@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,14 +16,12 @@ import pandas as pd
 from matplotlib.colors import TwoSlopeNorm
 from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
-
-import sys  # noqa: E402
-
 PIPELINE_SRC = Path(__file__).resolve().parents[2]
 if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC) not in sys.path:
     sys.path.insert(0, str(PIPELINE_SRC))
 
 from maxone_mea.bundled_workflows.layout_cli import UNCONFIGURED, parse_layout_args  # noqa: E402
+from maxone_mea.response_patterns import PATTERN_LABELS, PATTERN_ORDER  # noqa: E402
 
 # Directories are resolved through maxone_mea.paths by configure(); nothing
 # here builds a directory name or reads its location from the environment.
@@ -61,51 +63,63 @@ PHASE_COLORS = {
     "treatment": "#D55E52",
     "recovery": "#2A9D8F",
 }
-CLUSTER_COLORS = {
-    "waveform_class_0": "#4C78A8",
-    "waveform_class_1": "#E45756",
-    "waveform_class_2": "#72B7B2",
-}
-CLUSTER_SHORT = {
-    "waveform_class_0": "C0 long",
-    "waveform_class_1": "C1 short",
-    "waveform_class_2": "C2 intermediate",
-}
-PATTERN_ORDER = [
-    "treatment_suppressed_recovered",
-    "treatment_suppressed_persistent",
-    "stable_mixed",
-    "treatment_activated_reversed",
-    "treatment_activated_persistent",
-    "recovery_recruited",
-    "recovery_suppressed",
+CLUSTER_PALETTE = [
+    "#4C78A8",
+    "#E45756",
+    "#72B7B2",
+    "#F58518",
+    "#B279A2",
+    "#54A24B",
+    "#EECA3B",
 ]
 PATTERN_SHORT = {
     "treatment_suppressed_recovered": "Treat↓\nrec.",
+    "treatment_suppressed_partial_recovery": "Treat↓\npart.rec.",
     "treatment_suppressed_persistent": "Treat↓\npers.",
-    "stable_mixed": "Stable/\nmixed",
+    "treatment_suppressed_rebound": "Treat↓\nrebound",
     "treatment_activated_reversed": "Treat↑\nrev.",
+    "treatment_activated_partial_reversal": "Treat↑\npart.rev.",
     "treatment_activated_persistent": "Treat↑\npers.",
+    "treatment_activated_overshoot_suppression": "Treat↑\novershoot",
     "recovery_recruited": "Rec\nrecruit.",
     "recovery_suppressed": "Rec\nsuppress.",
+    "stable_mixed": "Stable/\nmixed",
+    "baseline_silent_recruited": "Silent→\nrecruit.",
+    "low_count_unclassified": "Low-count\nunclass.",
 }
 CLUSTER_FALLBACK_COLOR = "#8A8A8A"
 
 
 def cluster_color(cluster: object) -> str:
-    return CLUSTER_COLORS.get(str(cluster), CLUSTER_FALLBACK_COLOR)
+    text = str(cluster)
+    if text in ("waveform_invalid", "waveform_unclassified"):
+        return CLUSTER_FALLBACK_COLOR
+    if text.startswith("waveform_class_"):
+        suffix = text.removeprefix("waveform_class_")
+        if suffix.isdigit():
+            return CLUSTER_PALETTE[int(suffix) % len(CLUSTER_PALETTE)]
+    return CLUSTER_PALETTE[abs(hash(text)) % len(CLUSTER_PALETTE)]
 
 
 def cluster_short(cluster: object) -> str:
-    return CLUSTER_SHORT.get(str(cluster), str(cluster))
+    text = str(cluster)
+    if text.startswith("waveform_class_"):
+        return f"C{text.removeprefix('waveform_class_')}"
+    if text == "single_waveform_continuum":
+        return "Continuum"
+    if text == "waveform_invalid":
+        return "Invalid (QC)"
+    if text == "waveform_unclassified":
+        return "Unclassified"
+    return text.replace("_", " ")
 
 
 def load_phase_durations() -> dict[str, float]:
-    """Per-phase durations derived from the reviewed events table.
+    """Per-phase valid durations derived from the reviewed events table.
 
     The analysis script writes phase_windows.csv (events-driven, via
-    events_windows.py); reading it back here guarantees the plotted rate
-    normalization uses exactly the windows the analysis actually used.
+    events_windows.py); reading ``valid_duration_s`` (falling back to
+    ``duration_s``) guarantees rate normalization reflects clean exposure.
     """
     path = DATA_DIR / "phase_windows.csv"
     if not path.exists():
@@ -115,10 +129,12 @@ def load_phase_durations() -> dict[str, float]:
         )
     windows = pd.read_csv(path)
     phases = windows.loc[windows["window_kind"] == "phase"]
-    durations = {
-        str(row.window_name): float(row.duration_s)
-        for row in phases.itertuples(index=False)
-    }
+    durations: dict[str, float] = {}
+    for row in phases.itertuples(index=False):
+        valid_dur = getattr(row, "valid_duration_s", np.nan)
+        raw_dur = getattr(row, "duration_s", np.nan)
+        dur = float(valid_dur) if (pd.notna(valid_dur) and float(valid_dur) > 0) else float(raw_dur)
+        durations[str(row.window_name)] = dur
     missing = [
         role for role in ("baseline", "treatment", "recovery") if role not in durations
     ]
@@ -272,17 +288,20 @@ def plot_phase_effect(axis: plt.Axes, summary: pd.Series) -> None:
     axis.set_xticks(x, labels)
     axis.set_ylabel("Mean source-level coupling\nlog₂(observed / expected)")
     axis.set_title("Source-clustered phase estimate", loc="left", pad=3)
-    delta = summary.mean_source_level_treatment_minus_baseline_coupling_log2
-    low = summary.mean_source_level_treatment_minus_baseline_coupling_log2_ci_low
-    high = summary.mean_source_level_treatment_minus_baseline_coupling_log2_ci_high
-    p_value = summary.pair_level_wilcoxon_treatment_vs_baseline_p_descriptive
+    delta = float(summary.mean_source_level_treatment_minus_baseline_coupling_log2)
+    low = float(summary.mean_source_level_treatment_minus_baseline_coupling_log2_ci_low)
+    high = float(summary.mean_source_level_treatment_minus_baseline_coupling_log2_ci_high)
+    p_value = float(summary.pair_level_wilcoxon_treatment_vs_baseline_p_descriptive)
+    delta_txt = f"{delta:+.2f}" if np.isfinite(delta) else "NA"
+    ci_txt = f"[{low:+.2f}, {high:+.2f}]" if (np.isfinite(low) and np.isfinite(high)) else "[NA, NA]"
+    p_txt = f"{p_value:.3f}" if np.isfinite(p_value) else "NA"
     axis.text(
         0.02,
         0.03,
-        f"Treatment − baseline = {delta:+.2f}\n95% source bootstrap CI [{low:+.2f}, {high:+.2f}]\npaired Wilcoxon P = {p_value:.3f}",
+        f"Treatment − baseline = {delta_txt}\n95% source bootstrap CI {ci_txt}\nwithin-slice descriptive pair Wilcoxon P = {p_txt}",
         transform=axis.transAxes,
         va="bottom",
-        fontsize=5.5,
+        fontsize=5.2,
     )
     clean_axis(axis)
 
@@ -372,16 +391,23 @@ def plot_pair_scatter(axis: plt.Axes, motif: pd.DataFrame) -> None:
 
 
 def plot_pattern_heatmap(axis: plt.Axes, network: pd.DataFrame) -> None:
+    observed_patterns = [
+        p for p in PATTERN_ORDER
+        if (
+            p in set(network["source_activity_pattern"].astype(str))
+            or p in set(network["target_activity_pattern"].astype(str))
+        )
+    ] or list(PATTERN_ORDER)
     matrix = network.pivot(
         index="source_activity_pattern",
         columns="target_activity_pattern",
         values="median_treatment_minus_baseline_coupling_log2",
-    ).reindex(index=PATTERN_ORDER, columns=PATTERN_ORDER)
+    ).reindex(index=observed_patterns, columns=observed_patterns)
     counts = network.pivot(
         index="source_activity_pattern",
         columns="target_activity_pattern",
         values="n_analyzable_directed_pairs",
-    ).reindex(index=PATTERN_ORDER, columns=PATTERN_ORDER)
+    ).reindex(index=observed_patterns, columns=observed_patterns)
     values = matrix.to_numpy(float)
     count_values = counts.to_numpy(float)
     display_values = np.where(count_values >= 5, values, np.nan)
@@ -391,13 +417,14 @@ def plot_pattern_heatmap(axis: plt.Axes, network: pd.DataFrame) -> None:
     cmap = mpl.colormaps["RdBu_r"].copy()
     cmap.set_bad("#F1F1F1")
     image = axis.imshow(display_values, cmap=cmap, norm=TwoSlopeNorm(vcenter=0, vmin=-vmax, vmax=vmax), aspect="auto")
-    axis.set_xticks(np.arange(len(PATTERN_ORDER)), [PATTERN_SHORT[p] for p in PATTERN_ORDER], rotation=45, ha="right")
-    axis.set_yticks(np.arange(len(PATTERN_ORDER)), [PATTERN_SHORT[p].replace("\n", " ") for p in PATTERN_ORDER])
+    short_labels = [PATTERN_SHORT.get(p, PATTERN_LABELS.get(p, p)) for p in observed_patterns]
+    axis.set_xticks(np.arange(len(observed_patterns)), short_labels, rotation=45, ha="right")
+    axis.set_yticks(np.arange(len(observed_patterns)), [s.replace("\n", " ") for s in short_labels])
     axis.set_xlabel("Target activity pattern")
     axis.set_ylabel("Source activity pattern")
     axis.set_title("Median treatment − baseline coupling (grey: n<5)", loc="left", pad=3)
-    for i in range(len(PATTERN_ORDER)):
-        for j in range(len(PATTERN_ORDER)):
+    for i in range(len(observed_patterns)):
+        for j in range(len(observed_patterns)):
             if np.isfinite(values[i, j]) and count_values[i, j] >= 5:
                 text_color = "white" if abs(values[i, j]) > 0.63 * vmax else "#222222"
                 axis.text(j, i, f"{values[i, j]:+.1f}\nn={int(counts.iloc[i, j])}", ha="center", va="center", fontsize=4.0, color=text_color)
@@ -464,8 +491,11 @@ def plot_candidate_ccgs(
         )
         return
     phases = [("baseline", "Baseline"), ("treatment", "Treatment"), ("recovery", "Recovery")]
-    fig = plt.figure(figsize=(7.2, 5.8), constrained_layout=True)
-    grid = fig.add_gridspec(len(candidates), 4, width_ratios=[0.72, 1, 1, 1])
+    fig = plt.figure(
+        figsize=(7.2, max(2.6, 1.45 * len(candidates) + 0.9)),
+        constrained_layout=True,
+    )
+    grid = fig.add_gridspec(len(candidates), 4, width_ratios=[0.78, 1, 1, 1])
     label_axes = [fig.add_subplot(grid[row_index, 0]) for row_index in range(len(candidates))]
     axes = np.array(
         [
@@ -478,22 +508,26 @@ def plot_candidate_ccgs(
         label_axis.axis("off")
         source_rate = f"{candidate.source_baseline_rate_hz:.2f}→{candidate.source_treatment_rate_hz:.2f} Hz"
         target_rate = f"{candidate.target_baseline_rate_hz:.2f}→{candidate.target_treatment_rate_hz:.2f} Hz"
+        q_motif_val = getattr(candidate, "baseline_inhibitory_q_motif", np.nan)
+        q_all_val = getattr(candidate, "baseline_inhibitory_q_all", np.nan)
+        q_motif_txt = f"{float(q_motif_val):.3f}" if pd.notna(q_motif_val) else "NA"
+        q_all_txt = f"{float(q_all_val):.3f}" if pd.notna(q_all_val) else "NA"
         label_axis.text(
             0.02,
             0.50,
             (
                 f"{candidate.source_unit_id} → {candidate.target_unit_id}\n"
                 f"{candidate.slice_side}; {candidate.distance_um:.0f} µm\n"
-                f"{cluster_short(candidate.source_waveform_cluster)} →\n"
+                f"{cluster_short(candidate.source_waveform_cluster)} → "
                 f"{cluster_short(candidate.target_waveform_cluster)}\n"
                 f"source {source_rate}\n"
                 f"target {target_rate}\n"
-                f"motif q={candidate.baseline_inhibitory_q_motif:.3f}"
+                f"q_motif={q_motif_txt}; q_all={q_all_txt}"
             ),
             transform=label_axis.transAxes,
             ha="left",
             va="center",
-            fontsize=5.3,
+            fontsize=5.1,
             linespacing=1.18,
         )
         pair_ccg = ccg.loc[
@@ -503,7 +537,8 @@ def plot_candidate_ccgs(
         for column_index, (phase, phase_label) in enumerate(phases):
             axis = axes[row_index, column_index]
             subset = pair_ccg.loc[pair_ccg.phase == phase]
-            scale = 1000.0 / phase_durations[phase]
+            dur_s = float(phase_durations.get(phase, np.nan))
+            scale = 1000.0 / dur_s if (np.isfinite(dur_s) and dur_s > 0) else 0.0
             axis.bar(subset.lag_ms, subset.observed_count * scale, width=0.92, color=PHASE_COLORS[phase], alpha=0.48, linewidth=0)
             axis.plot(subset.lag_ms, subset.hollow_gaussian_expected_count * scale, color="#222222", linewidth=0.85, label="Expected")
             axis.axvspan(2, 10, color="#F2C14E", alpha=0.26, linewidth=0)

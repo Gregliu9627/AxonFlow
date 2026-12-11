@@ -1,100 +1,100 @@
 <div class="cover">
   <div class="cover-kicker">AXONFLOW · MAXONE HD-MEA LEARNING MANUAL</div>
-  <h1>AxonFlow (maxone-mea-analysis)<br>从 HD-MEA 原始记录到可辩护的药理学结论</h1>
-  <div class="subtitle">一份按数据流、科学推理与决策点组织的中文学习手册</div>
+  <h1>AxonFlow (maxone-mea-analysis)<br>From Raw HD-MEA Recordings to Defensible Pharmacological Conclusions</h1>
+  <div class="subtitle">An English Learning Manual Organized by Data Flow, Scientific Reasoning, and Decision Points</div>
   <div class="rule"></div>
-  <div class="meta">适用版本：AxonFlow v2.0.6（Canonical MEA Bundle + 23-stage registry + Human CLI `mea`）<br>
-核心入口：`mea`（`init / precheck / upstream / resume / analyze / report`）及 `maxone_mea.bundled_workflows.run_mea_pipeline`<br>
-产物布局：`derivatives/recordings/&lt;recording_id&gt;/...`、`derivatives/group/&lt;sorter&gt;/...`、`derivatives/bundle_lock.json` 与 `derivatives/recipes/`<br>
-覆盖：Excel 协议契约、闭环 QC 与长时程漂移审计、伪迹与刺激消隐、vendor MUA、Kilosort4 SUA、人工波形审核、Canonical Bundle、标准药理学范式与可逆表型药物筛选<br>
-编制日期：2026-12-09</div>
+  <div class="meta">Applicable Version: AxonFlow v2.0.7 (PyPI: `axonflow-mea` · Canonical MEA Bundle + 23-stage registry + Human CLI `mea`)<br>
+Core Entry Points: `mea` (`init / precheck / upstream / resume / analyze / report`) and `maxone_mea.bundled_workflows.run_mea_pipeline`<br>
+Artifact Layout: `derivatives/recordings/&lt;recording_id&gt;/...`, `derivatives/group/&lt;sorter&gt;/...`, `derivatives/bundle_lock.json`, and `derivatives/recipes/`<br>
+Coverage: Excel protocol contracts, closed-loop QC and long-duration drift auditing, artifact and stimulation blanking, vendor MUA, Kilosort4 SUA, manual waveform review, Canonical Bundle, standard pharmacology paradigms, and reversible-phenotype drug screening<br>
+Date: 2026-12-09</div>
 </div>
 
-# 使用说明
+# How to Use This Manual
 
-这不是一份"照着命令复制即可"的说明书。管线自带的 `SKILL.md` 与 `references/` 已经回答了"跑什么、检查什么"；本手册回答另外三个问题：
+This is not a "copy-and-paste" command guide. The pipeline's bundled `SKILL.md` and `references/` already answer "what to run" and "what to check"; this manual answers three different questions:
 
-1. **管线每一步究竟在测量什么？**
-2. **为什么要这样处理，而不是采用看起来更省事的替代方案？**
-3. **面对真实数据时，哪些选择必须由实验者决定，哪些可以交给自动流程？**
+1. **What is each step of the pipeline actually measuring?**
+2. **Why is it processed this way rather than via seemingly easier alternatives?**
+3. **When facing real data, which choices must be made by the experimenter, and which can be delegated to the automated workflow?**
 
-全文以仓库中的实际代码默认值为准。凡代码与旧文档不一致之处，一律以代码为准，并在相应章节点明。
+Throughout this manual, the actual code defaults in the repository serve as the source of truth. Wherever the code diverges from older documentation, the code takes precedence, and the discrepancy is explicitly noted in the corresponding chapter.
 
-> **最重要的阅读原则**
-> 不要把管线当成一台"输入 H5、输出显著性"的机器。它是一条证据链：输入契约决定谁是实验单位，QC 决定哪些数据仍可被观察，分选与特征提取决定测量对象，表型视角决定怎样给单元分组，只有到最后一步统计才被允许看到实验组别。链条上任何一环被跳过，后面所有数字都会照常产出——只是不再代表你以为的东西。
+> **The Most Important Reading Principle**
+> Do not treat the pipeline as an "H5 in, significance out" machine. It is a chain of evidence: the input contract defines the experimental unit, QC determines which data remain observable, sorting and feature extraction define the objects being measured, phenotype views govern how units are grouped, and only at the final step is statistical testing permitted to see the experimental group labels. If any link in this chain is skipped, every subsequent number will still be generated as usual—it will simply no longer represent what you think it does.
 
-## 这份手册的一个特殊背景
+## A Special Context Behind This Manual
 
-本手册成稿于一轮完整的管线审计之后。那轮审计在约 2.6 万行代码里确认了两个致命缺陷与二十二个重大缺陷，随后全部修复，聚类部分做了引擎级重构。手册因此不只描述"管线做了什么"，还能说明"如果不这样做会发生什么"——绝大多数告诫背后都有一个被实际复现过的失效场景，而不是教科书式的泛论。凡属这类，正文会写明。
+This manual was drafted following a comprehensive audit of the pipeline. Across roughly 26,000 lines of code, that audit confirmed two critical defects and twenty-two major defects, all of which were subsequently fixed, accompanied by an engine-level refactoring of the clustering subsystem. Consequently, this manual does not merely describe "what the pipeline does"; it also explains "what happens if it is not done this way"—behind the vast majority of cautions lies a failure scenario that was actually reproduced in practice, rather than textbook generalities. Wherever that is the case, the text states so explicitly.
 
-## 建议阅读路径
+## Suggested Reading Paths
 
-| 你的情况 | 建议章节 |
+| Your Situation | Recommended Chapters |
 |---|---|
-| 第一次使用这条管线 | 第 1–4、6、7、10、14、23、26 章 |
-| 主要做 SUA 与表型 | 第 9–19 章 |
-| 主要做网络或 LFP | 第 20–22 章，先读第 21 章的资格门 |
-| 准备写论文 / 投稿 | 第 23–25、28 章 |
-| 结果不对，要排错 | 第 27 章与附录 D |
-| 想改代码或加分析 | 第 3、15 章与附录 A |
+| Using this pipeline for the first time | Chapters 1–4, 6, 7, 10, 14, 23, 26 |
+| Focusing primarily on SUA and phenotypes | Chapters 9–19 |
+| Focusing primarily on networks or LFP | Chapters 20–22 (start with the eligibility gate in Chapter 21) |
+| Preparing a manuscript or submission | Chapters 23–25, 28 |
+| Unexpected results / troubleshooting | Chapter 27 and Appendix D |
+| Modifying code or adding analyses | Chapters 3, 15 and Appendix A |
 
-## 目录
+## Table of Contents
 
-**第一部分　认识整个证据链**
+**Part I: Understanding the Full Chain of Evidence**
 
-1. 管线的目标与边界
-2. 从一次记录到动物层级结论
-3. 阶段注册、依赖与重入
-4. 七条贯穿全流程的科学原则
+1. Pipeline Objectives and Boundaries
+2. From a Single Recording to Animal-Level Conclusions
+3. Stage Registry, Dependencies, and Re-Entry
+4. Seven Scientific Principles Across the Entire Workflow
 
-**第二部分　输入契约与协议语义**
+**Part II: Input Contracts and Protocol Semantics**
 
-5. MaxOne H5：路由、采样与硬件高通
-6. 协议表、半开区间与实验单位
+5. MaxOne H5: Routing, Sampling, and Hardware High-Pass Filtering
+6. Protocol Tables, Half-Open Intervals, and Experimental Units
 
-**第三部分　QC 与伪迹：先决定什么还能被观察**
+**Part III: QC and Artifacts: Deciding What Remains Observable First**
 
-7. 通道 QC：先决定什么还能被观察
-8. 全时程伪迹扫描与硬掩膜
+7. Channel QC: Deciding What Remains Observable First
+8. Full-Recording Artifact Scanning and Hard Masking
 
-**第四部分　MUA 与 SUA**
+**Part IV: MUA and SUA**
 
-9. Vendor MUA：电极级活动
-10. AP 准备与 Kilosort4：一次全时程分选
-11. 波形后处理、质量分层与重复单元
-12. 人工波形审核：fail-open 与页面指纹
-13. 条件放电率、ISI 与掩膜分母
+9. Vendor MUA: Electrode-Level Activity
+10. AP Preparation and Kilosort4: Single-Pass Full-Recording Sorting
+11. Waveform Postprocessing, Quality Tiers, and Duplicate Units
+12. Manual Waveform Review: Fail-Open Semantics and Page Fingerprints
+13. Condition Firing Rates, ISIs, and Masked Denominators
 
-**第五部分　表型：四个独立视角**
+**Part V: Phenotypes: Four Independent Views**
 
-14. 为什么是 W/A/P/E 四个独立视角
-15. 共享聚类引擎：门控链条与 k=1 零模型
-16. W 视图：波形形态与组级 PCA 基底
-17. A 视图：基线活动动力学
-18. P 视图：药效学反应模式
-19. 固定标签下游分析
+14. Why Four Independent Views: W/A/P/E
+15. Shared Clustering Engine: Gating Chain and the k=1 Null Model
+16. W View: Waveform Morphology and Group-Level PCA Basis
+17. A View: Baseline Activity Dynamics
+18. P View: Pharmacodynamic Response Patterns
+19. Downstream Analysis with Fixed Labels
 
-**第六部分　网络、LFP 与空间**
+**Part VI: Networks, LFP, and Spatial Organization**
 
-20. STTC、网络爆发与固定节点全集
-21. LFP 资格门：为什么 300 Hz 记录不能做 LFP
-22. 空间波形图与阵列几何的边界
+20. STTC, Network Bursts, and Fixed Node Universes
+21. The LFP Eligibility Gate: Why 300 Hz Recordings Cannot Support LFP
+22. Spatial Waveform Maps and the Boundaries of Array Geometry
 
-**第七部分　从表型到组间结论**
+**Part VII: From Phenotypes to Between-Group Conclusions**
 
-23. 为什么统计单位必须是动物
-24. 可逆表型签名与疾病轴
-25. 多重比较、等效检验与报告边界
+23. Why the Statistical Unit Must Be the Animal
+24. Reversible Phenotype Signatures and the Disease Axis
+25. Multiple Comparisons, Equivalence Testing, and Reporting Boundaries
 
-**第八部分　实际运行与审计**
+**Part VIII: Execution and Auditing in Practice**
 
-26. 一次规范运行的决策顺序
-27. 输出、溯源、失败与排错
-28. 结果解释模板与投稿前检查
+26. Decision Order for a Standard Run
+27. Outputs, Provenance, Failures, and Troubleshooting
+28. Result Interpretation Templates and Pre-Submission Checklist
 
-**附录**
+**Appendices**
 
-A. 阶段与 CLI 命令速查
-B. 重要默认值
-C. 核心术语与公式
-D. 决策速查表
+A. Stage Registry and CLI Command Quick Reference
+B. Key Default Values
+C. Core Terminology and Formulas
+D. Decision Quick-Reference Table

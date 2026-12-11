@@ -18,6 +18,11 @@ from .provenance import fast_file_hash, full_sha256
 DATASTORE = "/data_store/data0000"
 
 
+def _open_h5_read(path: str | Path) -> h5py.File:
+    """Open an HDF5 file read-only with an enlarged chunk cache for MaxWell 200-sample gzip chunks."""
+    return h5py.File(path, "r", rdcc_nbytes=64 << 20, rdcc_nslots=100_003, rdcc_w0=0.75)
+
+
 def _scalar(dataset: h5py.Dataset):
     value = dataset[()] if getattr(dataset, "ndim", 1) == 0 else dataset[0]
     if isinstance(value, bytes):
@@ -95,13 +100,34 @@ class RecordingInfo:
     y_max_um: float
 
 
+def _normalize_well_name(value: str) -> str:
+    text = str(value).strip()
+    return f"well{int(text):03d}" if text.isdigit() else text
+
+
+def _normalize_rec_name(value: str) -> str:
+    text = str(value).strip()
+    return f"rec{int(text):04d}" if text.isdigit() else text
+
+
 def extract_well_rec(reader_kwargs: dict[str, Any] | None) -> tuple[str | None, str | None]:
     """Extract MaxWell well/recording identifiers from SpikeInterface reader_kwargs."""
     if not reader_kwargs:
         return None, None
-    well = reader_kwargs.get("stream_id") or reader_kwargs.get("well") or reader_kwargs.get("well_id")
-    rec = reader_kwargs.get("rec_name") or reader_kwargs.get("rec") or reader_kwargs.get("recording_name")
-    return (str(well) if well is not None else None), (str(rec) if rec is not None else None)
+
+    def _first_present(keys: tuple[str, ...]) -> object | None:
+        for k in keys:
+            val = reader_kwargs.get(k)
+            if val is not None and str(val).strip() != "":
+                return val
+        return None
+
+    well = _first_present(("stream_id", "well", "well_id"))
+    rec = _first_present(("rec_name", "rec", "recording_name"))
+    return (
+        _normalize_well_name(str(well)) if well is not None else None,
+        _normalize_rec_name(str(rec)) if rec is not None else None,
+    )
 
 
 def _discover_maxwell_datastore(
@@ -120,24 +146,25 @@ def _discover_maxwell_datastore(
     if not candidates:
         return DATASTORE
     if well is not None or rec is not None:
-        well_str = str(well) if well is not None else None
-        rec_str = str(rec) if rec is not None else None
+        well_str = _normalize_well_name(str(well)) if well is not None else None
+        rec_str = _normalize_rec_name(str(rec)) if rec is not None else None
+        available_pairs: list[tuple[str, str]] = []
         for key in candidates:
             grp = ds_group[key]
-            g_well = str(_scalar(grp["well_id"])) if "well_id" in grp else "well000"
-            g_rec = str(_scalar(grp["recording_id"])) if "recording_id" in grp else "rec0000"
-            well_match = (
-                well_str is None
-                or g_well == well_str
-                or (g_well.isdigit() and f"well{int(g_well):03d}" == well_str)
-            )
-            rec_match = (
-                rec_str is None
-                or g_rec == rec_str
-                or (g_rec.isdigit() and f"rec{int(g_rec):04d}" == rec_str)
-            )
+            raw_well = str(_scalar(grp["well_id"])) if "well_id" in grp else "well000"
+            raw_rec = str(_scalar(grp["recording_id"])) if "recording_id" in grp else "rec0000"
+            g_well = _normalize_well_name(raw_well)
+            g_rec = _normalize_rec_name(raw_rec)
+            available_pairs.append((g_well, g_rec))
+            well_match = well_str is None or g_well == well_str
+            rec_match = rec_str is None or g_rec == rec_str
             if well_match and rec_match:
                 return f"/data_store/{key}"
+        raise ValueError(
+            f"Requested MaxWell datastore (well={well_str!r}, rec={rec_str!r}) was not found "
+            f"in {getattr(handle, 'filename', '<h5py.File>')}; available (well_id, recording_id) "
+            f"pairs: {available_pairs}"
+        )
     if "data0000" in ds_group:
         return DATASTORE
     return f"/data_store/{candidates[0]}"
@@ -156,9 +183,15 @@ def _validate_routed_branches(
         raise ValueError(f"frame_nos length must match raw frames: {frames.shape} vs {raw.shape}")
     if "wells" not in handle:
         return
-    name = f"wells/{well}/{rec}"
+    norm_well = _normalize_well_name(well)
+    norm_rec = _normalize_rec_name(rec)
+    name = f"wells/{norm_well}/{norm_rec}"
     if name not in handle:
-        raise ValueError(f"Missing Maxwell reader branch {name}")
+        fallback = f"wells/{well}/{rec}"
+        if fallback in handle:
+            name = fallback
+        else:
+            raise ValueError(f"Missing Maxwell reader branch {name}")
     other = handle[name]
     if base.id == other.id:
         return
@@ -169,6 +202,10 @@ def _validate_routed_branches(
         if right is None or right.shape != left.shape or left.dtype != right.dtype:
             raise ValueError(f"Maxwell branches disagree on {key} shape or dtype")
         if left.id == right.id:
+            continue
+        if left.ndim == 0:
+            if not np.array_equal(left[()], right[()]):
+                raise ValueError(f"Maxwell branches disagree on {key}")
             continue
         # Usually hard links. For independent datasets compare bounded blocks,
         # including traces: equal dimensions do not guarantee equal signals.
@@ -276,7 +313,7 @@ def inspect_maxwell_h5(
     path = parts[0]
     fast_hash = fast_file_hash(path) if hash_mode == "fast" else None
     sha256 = full_sha256(path) if hash_mode == "full" else None
-    with h5py.File(path, "r") as handle:
+    with _open_h5_read(path) as handle:
         datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
         # Everything this function dereferences unconditionally belongs here;
         # a path left off the list surfaces as a bare KeyError instead of the
@@ -406,8 +443,17 @@ def inspect_maxwell_h5(
         )
 
 
-def build_inventory(paths: Iterable[str | Path], hash_mode: str = "none") -> pd.DataFrame:
-    rows = [asdict(inspect_maxwell_h5(path, hash_mode=hash_mode)) for path in paths]
+def build_inventory(
+    paths: Iterable[str | Path],
+    hash_mode: str = "none",
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> pd.DataFrame:
+    rows = [
+        asdict(inspect_maxwell_h5(path, hash_mode=hash_mode, well=well, rec=rec))
+        for path in paths
+    ]
     if not rows:
         raise ValueError("No H5 recordings were supplied")
     return pd.DataFrame(rows).sort_values("recording_id").reset_index(drop=True)
@@ -420,7 +466,7 @@ def read_mapping(
     rec: str | None = None,
 ) -> pd.DataFrame:
     parts = split_recording_paths(path)
-    with h5py.File(parts[0], "r") as handle:
+    with _open_h5_read(parts[0]) as handle:
         datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
         mapping = handle[f"{datastore}/settings/mapping"][:]
     return pd.DataFrame(
@@ -467,9 +513,15 @@ def load_recording(
             first_locs = np.asarray(first.get_channel_locations(), dtype=float)
         except Exception:
             first_locs = None
+        first_has_scale = bool(first.has_scaleable_traces())
         first_gains = (
             np.asarray(first.get_channel_gains(), dtype=float)
-            if first.has_scaleable_traces()
+            if first_has_scale
+            else None
+        )
+        first_offsets = (
+            np.asarray(first.get_channel_offsets(), dtype=float)
+            if first_has_scale
             else None
         )
         for idx, seg in enumerate(segments[1:], start=1):
@@ -482,13 +534,30 @@ def load_recording(
                 raise ValueError(
                     f"Cannot concatenate segment {parts[idx].name}: channel_ids do not match {parts[0].name}"
                 )
-            if first_gains is not None and seg.has_scaleable_traces():
+            seg_has_scale = bool(seg.has_scaleable_traces())
+            if seg_has_scale != first_has_scale:
+                raise ValueError(
+                    f"Cannot concatenate segment {parts[idx].name}: has_scaleable_traces "
+                    f"({seg_has_scale}) does not match {parts[0].name} ({first_has_scale})"
+                )
+            if first_gains is not None and seg_has_scale:
                 seg_gains = np.asarray(seg.get_channel_gains(), dtype=float)
                 if seg_gains.shape != first_gains.shape or not np.allclose(
                     seg_gains, first_gains, rtol=1e-4, atol=1e-9, equal_nan=True
                 ):
                     raise ValueError(
                         f"Cannot concatenate segment {parts[idx].name}: channel gains/LSB do not match {parts[0].name}"
+                    )
+                seg_offsets = np.asarray(seg.get_channel_offsets(), dtype=float)
+                if (
+                    first_offsets is not None
+                    and (
+                        seg_offsets.shape != first_offsets.shape
+                        or not np.allclose(seg_offsets, first_offsets, rtol=1e-4, atol=1e-6, equal_nan=True)
+                    )
+                ):
+                    raise ValueError(
+                        f"Cannot concatenate segment {parts[idx].name}: channel offsets do not match {parts[0].name}"
                     )
             if first_locs is not None:
                 try:
@@ -540,12 +609,20 @@ def load_recording(
         )
     if normalized_reader == "maxwell":
         env_plugin = os.environ.get("HDF5_PLUGIN_PATH")
+        has_valid_plugin_dir = bool(
+            env_plugin
+            and any(
+                Path(entry).expanduser().is_dir()
+                for entry in env_plugin.split(os.pathsep)
+                if entry.strip()
+            )
+        )
         plugin_target = (
-            Path(env_plugin).expanduser()
-            if env_plugin
+            Path(env_plugin.split(os.pathsep)[0]).expanduser()
+            if env_plugin and env_plugin.split(os.pathsep)[0].strip()
             else (Path.home() / "hdf5_plugin_path_maxwell")
         )
-        if not plugin_target.is_dir():
+        if not has_valid_plugin_dir and not plugin_target.is_dir():
             check_parent = plugin_target.parent
             while not check_parent.exists() and check_parent != check_parent.parent:
                 check_parent = check_parent.parent
@@ -568,18 +645,19 @@ def load_recording(
                                         pass
                 os.environ["HDF5_PLUGIN_PATH"] = str(fallback_plugin)
         needs_custom_filter = False
+        req_well, req_rec = extract_well_rec(kwargs)
         with h5py.File(source, "r") as handle:
             datastore = _discover_maxwell_datastore(
                 handle,
-                well=kwargs.get("stream_id"),
-                rec=kwargs.get("rec_name"),
+                well=req_well,
+                rec=req_rec,
             )
             if datastore in handle:
                 base = handle[datastore]
-                well_val = kwargs.get("stream_id") or (
+                well_val = req_well or (
                     str(_scalar(base["well_id"])) if "well_id" in base else "well000"
                 )
-                rec_val = kwargs.get("rec_name") or (
+                rec_val = req_rec or (
                     str(_scalar(base["recording_id"])) if "recording_id" in base else "rec0000"
                 )
                 _validate_routed_branches(handle, well=well_val, rec=rec_val, datastore=datastore)
@@ -614,9 +692,11 @@ def recording_channel_table(recording) -> pd.DataFrame:
     except Exception:  # SpikeInterface extractors may legitimately omit geometry.
         locations = np.empty((0, 0), dtype=float)
     if locations.ndim == 2 and len(locations) == len(table):
-        table["x_um"] = locations[:, 0]
-        table["y_um"] = locations[:, 1] if locations.shape[1] > 1 else 0.0
-        table["geometry_available"] = True
+        x_vals = locations[:, 0]
+        y_vals = locations[:, 1] if locations.shape[1] > 1 else np.zeros(len(table), dtype=float)
+        table["x_um"] = x_vals
+        table["y_um"] = y_vals
+        table["geometry_available"] = bool(np.isfinite(x_vals).all() and np.isfinite(y_vals).all())
     else:
         # Do not invent physical coordinates. Channel order remains available
         # for deterministic subsampling, while spatial analyses must stop or

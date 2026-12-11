@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the AxonFlow (v2.0.6) stage flowchart used by the learning manual.
+"""Render the AxonFlow (v2.0.7) stage flowchart used by the learning manual.
 
 The stage list and the default/opt-in split are read from the pipeline driver
 itself, so the figure cannot drift away from the code it documents.
@@ -205,7 +205,7 @@ def render() -> None:
     review_x, review_y = positions["export-waveform-review"]
     axis.text(
         review_x - box_w / 2 - 0.12, review_y - 0.02,
-        "人工审核（必经）\n默认保留，点击才剔除",
+        "Human Review (Mandatory)\nPass by default; click to delete",
         ha="right", va="center", fontsize=8.4, color=HUMAN, linespacing=1.35,
     )
 
@@ -216,16 +216,16 @@ def render() -> None:
         FancyBboxPatch((0, 0), 1, 1, edgecolor=HUMAN, facecolor=HUMAN_FILL, linewidth=1.5),
     ]
     axis.legend(
-        handles, ["默认阶段", "opt-in 阶段", "人工审核（必经）"],
+        handles, ["Default stage", "Opt-in stage", "Human review (mandatory)"],
         loc="upper right", frameon=False, fontsize=9.6, handlelength=2.2, handleheight=1.1,
     )
-    axis.set_title("maxone-mea-analysis 阶段依赖", fontsize=13, color=INK, pad=10, loc="left")
+    axis.set_title("AxonFlow Pipeline Stage Dependencies", fontsize=13, color=INK, pad=10, loc="left")
     axis.text(
         -7.45, -7 * row_gap - 0.85,
-        "只画出决定每个阶段的主要输入；QC 表与伪迹掩膜几乎进入每个阶段，未逐一画出。"
-        "lfp / lfp-pac / spike-field 只在通过 LFP 资格闸门的记录上计算。"
-        "完整依赖见驱动中的 STAGE_PRODUCERS。",
-        ha="left", va="top", fontsize=8.6, color=MUTED,
+        "Only primary stage-determining inputs are drawn; channel QC tables and artifact masks enter nearly every stage.\n"
+        "lfp / lfp-pac / spike-field run exclusively on recordings passing the hardware LFP eligibility gate. "
+        "See STAGE_PRODUCERS in the driver for complete dependencies.",
+        ha="left", va="top", fontsize=8.4, color=MUTED,
     )
     axis.set_xlim(-7.6, 7.6)
     axis.set_ylim(-7 * row_gap - 1.25, 0.75)

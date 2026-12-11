@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
@@ -439,6 +440,9 @@ def _aggregate_mua(
     missing = sorted(required - set(table.columns))
     if missing:
         raise ValueError(f"MUA table is missing: {missing}")
+    table = table.copy()
+    table["recording_id"] = table["recording_id"].astype(str)
+    table["event_id"] = table["event_id"].astype(str)
     if table.duplicated([*KEY_COLUMNS, "channel_id"]).any():
         raise ValueError("MUA table has duplicate recording/event/channel rows")
     require_complete_event_grid(
@@ -490,6 +494,9 @@ def _aggregate_lfp(
     missing = sorted(required - set(table.columns))
     if missing:
         raise ValueError(f"LFP band-power table is missing: {missing}")
+    table = table.copy()
+    table["recording_id"] = table["recording_id"].astype(str)
+    table["event_id"] = table["event_id"].astype(str)
     if "output_class" not in table.columns:
         raise ValueError(
             "LFP band-power table has no output_class column, so standard "
@@ -536,11 +543,15 @@ def _aggregate_recording_endpoints(
     missing = sorted(set(KEY_COLUMNS) - set(table.columns))
     if missing:
         raise ValueError(f"{source} endpoint table is missing: {missing}")
+    table = table.copy()
+    table["recording_id"] = table["recording_id"].astype(str)
+    table["event_id"] = table["event_id"].astype(str)
     numeric = [
         column
         for column in table.columns
         if column not in IDENTIFIER_COLUMNS
         and pd.api.types.is_numeric_dtype(table[column])
+        and not pd.api.types.is_bool_dtype(table[column])
     ]
     excluded = set(config.get("endpoint_exclude_columns", ["valid_duration_s"]))
     numeric = [column for column in numeric if column not in excluded]
@@ -551,26 +562,26 @@ def _aggregate_recording_endpoints(
     )
     rename = {column: f"{source}_{column}" for column in numeric}
     grouped = grouped.rename(columns=rename)
+
+    def _is_technical_qc_col(col: str) -> bool:
+        low = str(col).lower()
+        return (
+            low.startswith("n_")
+            or "duration" in low
+            or "threshold" in low
+            or "estimable" in low
+            or low.endswith("_warning")
+            or low in {"largest_component_nodes", "median_burst_participants"}
+        )
+
     catalog = [
         {
             "feature": rename[column],
             "source": source,
             "source_column": column,
             "statistic": "recording_value_or_median",
-            "recommended_for_model": not (
-                column.startswith("n_")
-                or "duration" in column
-                or "threshold" in column
-                or "estimable" in column
-            ),
-            "role": (
-                "technical_qc"
-                if column.startswith("n_")
-                or "duration" in column
-                or "threshold" in column
-                or "estimable" in column
-                else "biological_endpoint"
-            ),
+            "recommended_for_model": not _is_technical_qc_col(column),
+            "role": "technical_qc" if _is_technical_qc_col(column) else "biological_endpoint",
         }
         for column in numeric
     ]
@@ -592,9 +603,12 @@ def build_phenotype_matrix(
     endpoint_tables: Mapping[str, pd.DataFrame] | None = None,
     label_column: str = "phase",
     inference_unit_column: str = "auto",
+    inference_unit: str | None = None,
     config: Mapping[str, Any] | None = None,
 ) -> PhenotypeTables:
     """Build a fixed-width phenotype table without treating units as replicates."""
+    if inference_unit is not None:
+        inference_unit_column = str(inference_unit)
     config = dict(config or {})
     recordings, events, issues, report = validate_analysis_contracts(
         recordings, events, require_source_files=False
@@ -603,10 +617,21 @@ def build_phenotype_matrix(
         raise ValueError("Invalid experiment contracts: " + "; ".join(issues["message"]))
     if label_column not in events:
         raise ValueError(f"label_column {label_column!r} is absent from events")
-    event_keys = events[
-        ["recording_id", "event_id", "condition", label_column]
-    ].drop_duplicates()
-    event_keys = event_keys.rename(columns={label_column: "analysis_label"})
+    events = events.copy()
+    events["recording_id"] = events["recording_id"].astype(str)
+    events["event_id"] = events["event_id"].astype(str)
+    unit_features = unit_features.copy()
+    if "recording_id" in unit_features.columns:
+        unit_features["recording_id"] = unit_features["recording_id"].astype(str)
+    if "event_id" in unit_features.columns:
+        unit_features["event_id"] = unit_features["event_id"].astype(str)
+    key_cols = ["recording_id", "event_id", "condition"]
+    if label_column not in key_cols:
+        key_cols.append(label_column)
+    event_keys = events[key_cols].drop_duplicates().copy()
+    event_keys["analysis_label"] = event_keys[label_column]
+    if label_column not in {"recording_id", "event_id", "condition"}:
+        event_keys = event_keys.drop(columns=[label_column])
     _require_unique_event_rows(event_keys, "events")
     recording_level = event_keys.copy()
     catalog_rows: list[dict[str, Any]] = []
@@ -800,8 +825,10 @@ def build_phenotype_matrix(
         "experimental_unit_id",
         "subject_id",
         "group",
-        "analysis_label",
     ]
+    if "treatment_arm" in inference_unit_level.columns:
+        ordered_identifiers.append("treatment_arm")
+    ordered_identifiers.append("analysis_label")
     inference_unit_level = inference_unit_level[
         ordered_identifiers + feature_columns
     ]
@@ -854,14 +881,18 @@ def _finite(values: pd.Series) -> np.ndarray:
 def _welch_test(left: np.ndarray, right: np.ndarray) -> float:
     if len(left) < 2 or len(right) < 2:
         return np.nan
-    if np.var(left) <= np.finfo(float).eps and np.var(right) <= np.finfo(
-        float
-    ).eps:
+    scale = max(
+        float(np.max(np.abs(left))) if len(left) else 0.0,
+        float(np.max(np.abs(right))) if len(right) else 0.0,
+        1e-30,
+    )
+    tol = 1e-12 * scale
+    if float(np.ptp(left)) <= tol and float(np.ptp(right)) <= tol:
         # Both groups are constant: with zero within-group variance the t
         # statistic is undefined. Identical means are "no evidence of a
         # difference" (p = 1); differing means must not masquerade as p = 0,
         # which would clear any FDR threshold unconditionally.
-        return 1.0 if np.isclose(np.mean(left), np.mean(right)) else np.nan
+        return 1.0 if abs(float(np.mean(left)) - float(np.mean(right))) <= tol else np.nan
     return float(stats.ttest_ind(left, right, equal_var=False).pvalue)
 
 
@@ -875,11 +906,17 @@ def _paired_wilcoxon(before: np.ndarray, after: np.ndarray) -> float:
     if len(before) < 2 or len(after) != len(before):
         return np.nan
     difference = after - before
-    if np.allclose(difference, 0.0):
+    scale = max(
+        float(np.max(np.abs(before))) if len(before) else 0.0,
+        float(np.max(np.abs(after))) if len(after) else 0.0,
+        1e-30,
+    )
+    tol = 1e-12 * scale
+    if bool(np.all(np.abs(difference) <= tol)):
         return 1.0
     from .downstream.inference import _wilcoxon_two_sided_exact_ties
 
-    return _wilcoxon_two_sided_exact_ties(difference)
+    return _wilcoxon_two_sided_exact_ties(difference, zero_tol=tol)
 
 
 def _pooled_sd(left: np.ndarray, right: np.ndarray) -> float:
@@ -946,12 +983,50 @@ def _intervention_specs(plan: Mapping[str, Any]) -> list[dict[str, Any]]:
             current = dict(item)
             if "label" not in current:
                 raise ValueError("Every signature intervention must define label")
-            current.setdefault("name", current["label"])
+            arm_raw = current.get("treatment_arm")
+            arm_str = str(arm_raw).strip() if arm_raw is not None and str(arm_raw).strip() else None
+            default_name = f"{current['label']}:{arm_str}" if arm_str is not None else current["label"]
+            current.setdefault("name", default_name)
             current.setdefault("reference_signature", False)
             specifications.append(current)
     if not specifications:
         raise ValueError("signature plan must define at least one intervention")
     return specifications
+
+
+def _expand_interventions_for_arms(
+    interventions: list[dict[str, Any]],
+    table: pd.DataFrame,
+    has_arm: bool,
+) -> list[dict[str, Any]]:
+    """Expand multi-arm split-subject interventions lacking an arm filter into per-arm entries."""
+    if not has_arm or table.empty or "treatment_arm" not in table.columns:
+        return interventions
+    expanded: list[dict[str, Any]] = []
+    for item in interventions:
+        arm_spec = item.get("treatment_arm")
+        arm_str = str(arm_spec).strip() if arm_spec is not None and str(arm_spec).strip() else None
+        if arm_str is not None:
+            expanded.append(item)
+            continue
+        lbl = str(item["label"])
+        lbl_rows = table.loc[table["analysis_label"].astype(str) == lbl]
+        lbl_arms = sorted(
+            {a for a in lbl_rows["treatment_arm"].dropna().astype(str).str.strip() if a}
+        )
+        if (
+            len(lbl_arms) > 1
+            and {"group", "inference_unit_id"} <= set(lbl_rows.columns)
+            and lbl_rows.duplicated(["group", "inference_unit_id"]).any()
+        ):
+            for a_val in lbl_arms:
+                cloned = dict(item)
+                cloned["treatment_arm"] = a_val
+                cloned["name"] = f"{item['name']}:{a_val}"
+                expanded.append(cloned)
+        else:
+            expanded.append(item)
+    return expanded
 
 
 def screen_reversible_features(
@@ -982,57 +1057,107 @@ def screen_reversible_features(
         else [feature for feature in recommended if feature in phenotype]
     )
     rows: list[dict[str, Any]] = []
+    has_arm = "treatment_arm" in phenotype.columns and phenotype["treatment_arm"].notna().any()
     index_columns = ["inference_unit_id", "subject_id", "group", "analysis_label"]
+    if has_arm:
+        index_columns = [*index_columns, "treatment_arm"]
+    pair_keys = ["inference_unit_id", "treatment_arm"] if has_arm else ["inference_unit_id"]
     base = phenotype[index_columns + features].copy()
     for feature in features:
+        hb_raw = base.loc[
+            (base["group"].astype(str) == healthy_group)
+            & (base["analysis_label"].astype(str) == baseline_label),
+            ["inference_unit_id", feature],
+        ].copy()
+        hb_raw[feature] = pd.to_numeric(hb_raw[feature], errors="coerce")
         healthy_baseline = _finite(
-            base.loc[
-                (base["group"].astype(str) == healthy_group)
-                & (base["analysis_label"].astype(str) == baseline_label),
-                feature,
-            ]
+            hb_raw.groupby("inference_unit_id", observed=True)[feature].mean()
+        )
+        db_raw = base.loc[
+            (base["group"].astype(str) == disease_group)
+            & (base["analysis_label"].astype(str) == baseline_label),
+            ["inference_unit_id", feature],
+        ].copy()
+        db_raw[feature] = pd.to_numeric(db_raw[feature], errors="coerce")
+        disease_baseline = _finite(
+            db_raw.groupby("inference_unit_id", observed=True)[feature].mean()
         )
         disease_baseline_table = base.loc[
             (base["group"].astype(str) == disease_group)
             & (base["analysis_label"].astype(str) == baseline_label),
-            ["inference_unit_id", feature],
+            [*pair_keys, feature],
         ].rename(columns={feature: "baseline"})
-        disease_baseline = _finite(disease_baseline_table["baseline"])
         disease_effect_all_baseline = (
             float(np.mean(disease_baseline) - np.mean(healthy_baseline))
             if len(disease_baseline) and len(healthy_baseline)
             else np.nan
         )
         pooled = _pooled_sd(disease_baseline, healthy_baseline)
-        for intervention in interventions:
+        feat_scale = max(
+            float(np.max(np.abs(healthy_baseline))) if len(healthy_baseline) else 0.0,
+            float(np.max(np.abs(disease_baseline))) if len(disease_baseline) else 0.0,
+            float(pooled) if np.isfinite(pooled) else 0.0,
+            1e-30,
+        )
+        zero_tol = 1e-12 * feat_scale
+        for intervention in _expand_interventions_for_arms(interventions, base, has_arm):
             label = str(intervention["label"])
+            arm_spec = intervention.get("treatment_arm")
+            arm_str = str(arm_spec).strip() if arm_spec is not None and str(arm_spec).strip() else None
             disease_intervention = base.loc[
                 (base["group"].astype(str) == disease_group)
                 & (base["analysis_label"].astype(str) == label),
-                ["inference_unit_id", feature],
+                [*pair_keys, feature],
             ].rename(columns={feature: "intervention"})
-            paired_disease = disease_baseline_table.merge(
+            d_base_use = disease_baseline_table
+            if has_arm and arm_str is not None:
+                d_base_use = d_base_use.loc[d_base_use["treatment_arm"].astype(str) == arm_str]
+                disease_intervention = disease_intervention.loc[
+                    disease_intervention["treatment_arm"].astype(str) == arm_str
+                ]
+            paired_disease = d_base_use.merge(
                 disease_intervention,
-                on="inference_unit_id",
+                on=pair_keys,
                 how="inner",
                 validate="one_to_one",
-            ).dropna()
+            ).dropna(subset=["baseline", "intervention"])
+            if has_arm and not paired_disease.empty:
+                paired_disease = (
+                    paired_disease.groupby("inference_unit_id", as_index=False, observed=True)[
+                        ["baseline", "intervention"]
+                    ]
+                    .mean()
+                )
             healthy_baseline_table = base.loc[
                 (base["group"].astype(str) == healthy_group)
                 & (base["analysis_label"].astype(str) == baseline_label),
-                ["inference_unit_id", feature],
+                [*pair_keys, feature],
             ].rename(columns={feature: "baseline"})
             healthy_intervention = base.loc[
                 (base["group"].astype(str) == healthy_group)
                 & (base["analysis_label"].astype(str) == label),
-                ["inference_unit_id", feature],
+                [*pair_keys, feature],
             ].rename(columns={feature: "intervention"})
+            if has_arm and arm_str is not None:
+                healthy_baseline_table = healthy_baseline_table.loc[
+                    healthy_baseline_table["treatment_arm"].astype(str) == arm_str
+                ]
+                healthy_intervention = healthy_intervention.loc[
+                    healthy_intervention["treatment_arm"].astype(str) == arm_str
+                ]
             paired_healthy = healthy_baseline_table.merge(
                 healthy_intervention,
-                on="inference_unit_id",
+                on=pair_keys,
                 how="inner",
                 validate="one_to_one",
-            ).dropna()
+            ).dropna(subset=["baseline", "intervention"])
+            if has_arm and not paired_healthy.empty:
+                paired_healthy = (
+                    paired_healthy.groupby("inference_unit_id", as_index=False, observed=True)[
+                        ["baseline", "intervention"]
+                    ]
+                    .mean()
+                )
             disease_before = paired_disease["baseline"].to_numpy(float)
             disease_after = paired_disease["intervention"].to_numpy(float)
             drug_effect_disease = (
@@ -1091,7 +1216,7 @@ def screen_reversible_features(
             )
             reversal_denominator_near_zero = bool(
                 np.isfinite(disease_effect)
-                and np.isclose(disease_effect, 0.0)
+                and abs(float(disease_effect)) <= zero_tol
             )
             reversal_fraction = (
                 1.0
@@ -1131,7 +1256,7 @@ def screen_reversible_features(
                     # Same near-zero guard as the point estimate: a replicate
                     # with a ~0 resampled disease effect has an undefined
                     # reversal fraction and must not blow up the percentile CI.
-                    if np.isclose(sampled_disease_effect, 0.0):
+                    if abs(sampled_disease_effect) <= zero_tol:
                         bootstrap_excluded += 1
                         bootstrap_reversal_values.append(np.nan)
                         continue
@@ -1168,6 +1293,11 @@ def screen_reversible_features(
                     "feature": feature,
                     "intervention_label": label,
                     "intervention_name": str(intervention["name"]),
+                    **(
+                        {"treatment_arm": intervention.get("treatment_arm")}
+                        if has_arm
+                        else {}
+                    ),
                     "reference_signature": bool(
                         intervention.get("reference_signature", False)
                     ),
@@ -1271,10 +1401,10 @@ def screen_reversible_features(
     disease_adjusted = _bh_adjust(disease_unique["disease_effect_welch_p"])
     result["disease_effect_welch_p_bh"] = result["feature"].map(disease_adjusted)
     result["drug_effect_in_disease_wilcoxon_p_bh"] = result.groupby(
-        "intervention_label", observed=True
+        ["intervention_label", "intervention_name"], observed=True
     )["drug_effect_in_disease_wilcoxon_p"].transform(_bh_adjust)
     result["model_by_intervention_interaction_welch_p_bh"] = result.groupby(
-        "intervention_label", observed=True
+        ["intervention_label", "intervention_name"], observed=True
     )["model_by_intervention_interaction_welch_p"].transform(_bh_adjust)
     fdr_alpha = float(config.get("fdr_alpha", 0.10))
     min_reversal = float(config.get("minimum_reversal_fraction", 0.50))
@@ -1324,6 +1454,14 @@ def screen_reversible_features(
             else True
         )
     )
+    if require_specificity and bool(result["specificity_untestable_no_healthy_intervention"].all()):
+        warnings.warn(
+            "require_disease_specificity=True but 0 paired healthy intervention subjects exist; "
+            "all features fail specificity by default. Supply healthy intervention controls or "
+            "set require_disease_specificity=False explicitly.",
+            UserWarning,
+            stacklevel=2,
+        )
     result["selection_is_discovery_not_external_validation"] = True
     return result.sort_values(
         [
@@ -1618,7 +1756,12 @@ def _score_with_artifact(
         direction = coefficient / direction_norm
         projection = displacement @ direction
         residual = displacement - np.outer(projection, direction)
-        off_axis = np.sqrt(np.mean(residual**2, axis=1))
+        raw_off_axis = (
+            np.zeros(len(phenotype), dtype=float)
+            if len(features) <= 1
+            else np.sqrt(np.mean(residual**2, axis=1))
+        )
+        off_axis = np.where(raw_off_axis < 1e-12, 0.0, raw_off_axis)
     else:
         projection = np.full(len(phenotype), np.nan)
         off_axis = np.full(len(phenotype), np.nan)
@@ -1708,8 +1851,11 @@ def summarize_intervention_scores(
         )
         off_axis_ref_label = "in_sample_final_refit"
     rows = []
-    for intervention in _intervention_specs(plan):
+    has_arm_scored = "treatment_arm" in scored.columns and scored["treatment_arm"].notna().any()
+    for intervention in _expand_interventions_for_arms(_intervention_specs(plan), scored, has_arm_scored):
         label = str(intervention["label"])
+        arm_spec = intervention.get("treatment_arm")
+        arm_str = str(arm_spec).strip() if arm_spec is not None and str(arm_spec).strip() else None
         disease = scored.loc[
             (scored["group"].astype(str) == disease_group)
             & (scored["analysis_label"].astype(str) == label)
@@ -1718,6 +1864,9 @@ def summarize_intervention_scores(
             (scored["group"].astype(str) == healthy_group)
             & (scored["analysis_label"].astype(str) == label)
         ]
+        if has_arm_scored and arm_str is not None:
+            disease = disease.loc[disease["treatment_arm"].astype(str) == arm_str]
+            healthy = healthy.loc[healthy["treatment_arm"].astype(str) == arm_str]
         median_rescue = (
             float(disease["phenotypic_rescue_score"].median())
             if len(disease)
@@ -1735,7 +1884,7 @@ def summarize_intervention_scores(
         )
         off_axis_excess = (
             max(0.0, median_off_axis - healthy_q95)
-            / (healthy_q95 + np.finfo(float).eps)
+            / max(healthy_q95, 1e-6)
             if np.isfinite(median_off_axis) and np.isfinite(healthy_q95)
             else np.nan
         )
@@ -1760,11 +1909,24 @@ def summarize_intervention_scores(
             {
                 "intervention_label": label,
                 "intervention_name": str(intervention["name"]),
+                **(
+                    {"treatment_arm": intervention.get("treatment_arm")}
+                    if has_arm_scored
+                    else {}
+                ),
                 "reference_signature": bool(
                     intervention.get("reference_signature", False)
                 ),
-                "n_disease_inference_units": len(disease),
-                "n_healthy_inference_units": len(healthy),
+                "n_disease_inference_units": (
+                    int(disease["inference_unit_id"].nunique())
+                    if "inference_unit_id" in disease.columns
+                    else len(disease)
+                ),
+                "n_healthy_inference_units": (
+                    int(healthy["inference_unit_id"].nunique())
+                    if "inference_unit_id" in healthy.columns
+                    else len(healthy)
+                ),
                 "median_disease_probability": (
                     float(disease["disease_probability"].median())
                     if len(disease)
@@ -1813,8 +1975,35 @@ def fit_disease_signature(
         (phenotype["analysis_label"].astype(str) == baseline_label)
         & phenotype["group"].astype(str).isin([healthy_group, disease_group])
     ].copy()
+    subj_group_counts = baseline.groupby(baseline["subject_id"].astype(str), observed=True)["group"].nunique()
+    if bool((subj_group_counts > 1).any()):
+        mixed_subjs = sorted(subj_group_counts.loc[subj_group_counts > 1].index.tolist())
+        raise ValueError(
+            "fit_disease_signature requires each subject_id to belong to a single disease/healthy "
+            f"group for subject-grouped CV and permutation; subjects spanning multiple groups: {mixed_subjs[:5]}"
+        )
     if baseline.duplicated("inference_unit_id").any():
-        raise ValueError("Baseline phenotype has duplicate inference_unit_id rows")
+        if "treatment_arm" in baseline.columns and not baseline.duplicated(
+            ["inference_unit_id", "group", "treatment_arm"]
+        ).any():
+            # Split-subject multi-arm design: collapse sibling baseline slices of the
+            # same donor into one subject-level baseline vector for disease-axis fitting.
+            id_cols_b = ["inference_unit_id", "subject_id", "group", "analysis_label"]
+            num_cols_b = [
+                c
+                for c in baseline.columns
+                if c not in set(id_cols_b) | {"inference_unit_type", "experimental_unit_id", "treatment_arm"}
+            ]
+            agg_base = (
+                baseline.groupby(id_cols_b, observed=True, dropna=False)[num_cols_b]
+                .mean(numeric_only=True)
+                .reset_index()
+            )
+            if "inference_unit_type" in baseline.columns:
+                agg_base["inference_unit_type"] = baseline["inference_unit_type"].iloc[0]
+            baseline = agg_base
+        else:
+            raise ValueError("Baseline phenotype has duplicate inference_unit_id rows")
     y = (baseline["group"].astype(str) == disease_group).astype(int).to_numpy()
     subjects = baseline["subject_id"].astype(str).to_numpy()
     class_counts = pd.Series(y).value_counts()
@@ -1890,9 +2079,18 @@ def fit_disease_signature(
         probability[test] = model.predict_proba(x_fold.iloc[test])[:, 1]
         fold_number[test] = fold
         outer_fold_features.append(list(fold_features))
-        for subj_id in np.unique(subjects[test]):
-            subject_fold_models[str(subj_id)] = (model, list(fold_features))
+        z_fold_tr = np.asarray(model[:-1].transform(x_fold.iloc[train]), dtype=float)
+        fold_healthy_c = np.median(z_fold_tr[y[train] == 0], axis=0)
         fold_coefficients = model.named_steps["classifier"].coef_[0].astype(float)
+        fold_norm = float(np.linalg.norm(fold_coefficients))
+        fold_dir = fold_coefficients / fold_norm if fold_norm > 0 else None
+        for subj_id in np.unique(subjects[test]):
+            subject_fold_models[str(subj_id)] = (
+                model,
+                list(fold_features),
+                fold_healthy_c,
+                fold_dir,
+            )
         # Align the fold's coefficients onto the final feature list; a feature
         # the fold's own eligibility filter excluded contributes a zero.
         aligned = np.zeros(len(features), dtype=float)
@@ -2138,7 +2336,10 @@ def fit_disease_signature(
         subj_series = scored["subject_id"].astype(str).to_numpy()
         oof_probs = scored["disease_probability"].to_numpy(float).copy()
         oof_logits = scored["disease_axis_logit"].to_numpy(float).copy()
-        for subj_id, (fold_model, fold_feats) in subject_fold_models.items():
+        oof_proj = scored["disease_axis_projection"].to_numpy(float).copy()
+        oof_off_axis = scored["off_axis_distance"].to_numpy(float).copy()
+        oof_overshoot = scored["axis_overshoot_past_healthy"].to_numpy(float).copy()
+        for subj_id, (fold_model, fold_feats, fold_hc, fold_dir) in subject_fold_models.items():
             row_positions = np.flatnonzero(subj_series == subj_id)
             if row_positions.size == 0 or not set(fold_feats).issubset(phenotype.columns):
                 continue
@@ -2146,9 +2347,29 @@ def fit_disease_signature(
             oof_probs[row_positions] = fold_model.predict_proba(sub_x)[:, 1]
             if hasattr(fold_model, "decision_function"):
                 oof_logits[row_positions] = fold_model.decision_function(sub_x)
+            if fold_dir is not None:
+                z_sub = np.asarray(fold_model[:-1].transform(sub_x), dtype=float)
+                disp = z_sub - fold_hc
+                proj = disp @ fold_dir
+                resid = disp - np.outer(proj, fold_dir)
+                raw_oa = (
+                    np.zeros(len(row_positions), dtype=float)
+                    if len(fold_feats) <= 1
+                    else np.sqrt(np.mean(resid**2, axis=1))
+                )
+                oof_proj[row_positions] = proj
+                oof_off_axis[row_positions] = np.where(raw_oa < 1e-12, 0.0, raw_oa)
+                oof_overshoot[row_positions] = np.where(np.isfinite(proj), np.maximum(0.0, -proj), np.nan)
+            else:
+                oof_proj[row_positions] = np.nan
+                oof_off_axis[row_positions] = np.nan
+                oof_overshoot[row_positions] = np.nan
             scoring_sources[row_positions] = "outer_cv_heldout_model"
         scored["disease_probability"] = oof_probs
         scored["disease_axis_logit"] = oof_logits
+        scored["disease_axis_projection"] = oof_proj
+        scored["off_axis_distance"] = oof_off_axis
+        scored["axis_overshoot_past_healthy"] = oof_overshoot
         denom = oof_disease_median - oof_healthy_median
         scored["phenotypic_rescue_score"] = (
             np.nan

@@ -200,9 +200,11 @@ def fit_partition(
             raise ValueError("Ward clustering requires n_clusters")
         labels = AgglomerativeClustering(n_clusters=n_clusters, linkage="ward").fit_predict(values)
     elif method == "hdbscan":
+        eff_min_samples = max(1, min(int(hdbscan_min_samples), max(1, len(values) - 1)))
+        eff_min_cluster = max(2, min(int(min_cluster_size), max(2, len(values) - 1)))
         model = HDBSCAN(
-            min_cluster_size=min_cluster_size,
-            min_samples=hdbscan_min_samples,
+            min_cluster_size=eff_min_cluster,
+            min_samples=eff_min_samples,
             copy=True,
         ).fit(values)
         return (
@@ -279,6 +281,20 @@ def cluster_quality(values: np.ndarray, labels: np.ndarray) -> dict[str, float]:
     }
 
 
+def _ari_noise_safe(labels_a: np.ndarray, labels_b: np.ndarray) -> float:
+    """Compute ARI treating negative HDBSCAN noise labels (-1) as distinct singletons."""
+    from sklearn.metrics import adjusted_rand_score
+
+    def _split_noise(arr: np.ndarray) -> np.ndarray:
+        out = np.asarray(arr, dtype=np.int64).copy()
+        neg = np.flatnonzero(out < 0)
+        if neg.size:
+            out[neg] = -1 - np.arange(neg.size, dtype=np.int64)
+        return out
+
+    return float(adjusted_rand_score(_split_noise(labels_a), _split_noise(labels_b)))
+
+
 def partition_metrics(
     values: np.ndarray,
     labels: np.ndarray,
@@ -286,6 +302,7 @@ def partition_metrics(
     *,
     confidence_threshold: float,
     groups: np.ndarray | None,
+    expected_k: int | None = None,
 ) -> dict[str, Any]:
     """Size/coverage/separation metrics for one fitted partition.
 
@@ -301,6 +318,7 @@ def partition_metrics(
         int(np.sum((labels == label) & np.isfinite(confidence) & (confidence >= confidence_threshold)))
         for label in assigned_labels
     ]
+    missing_expected_component = bool(expected_k is not None and len(assigned_labels) < int(expected_k))
     min_groups_per_cluster = np.nan
     max_single_group_fraction = np.nan
     if groups is not None and len(assigned_labels):
@@ -314,8 +332,14 @@ def partition_metrics(
         min_groups_per_cluster = float(min(group_counts))
         max_single_group_fraction = float(max(dominant_fractions))
     return {
-        "minimum_realized_cluster_size": (int(sizes.min()) if not sizes.empty else 0),
-        "minimum_confident_cluster_size": (int(min(confident_sizes)) if confident_sizes else 0),
+        "minimum_realized_cluster_size": (
+            0 if missing_expected_component else (int(sizes.min()) if not sizes.empty else 0)
+        ),
+        "minimum_confident_cluster_size": (
+            0
+            if missing_expected_component
+            else (int(min(confident_sizes)) if confident_sizes else 0)
+        ),
         "confidence_threshold_applied": float(confidence_threshold),
         "assigned_fraction": float(np.mean(assigned)),
         "noise_fraction": float(np.mean(~assigned)),
@@ -409,8 +433,6 @@ def partition_subsample_stability(
     Cost note: the count matrices are ``n x n`` int64, so ``collect_coassignment``
     is opt-in rather than always-on.
     """
-    from sklearn.metrics import adjusted_rand_score
-
     n_samples = len(values)
     # Allocated only when asked for: two n x n int64 matrices are ~2 * 8 * n^2
     # bytes, which is free for a few hundred units and emphatically not free for
@@ -499,7 +521,7 @@ def partition_subsample_stability(
             # partition that almost never reproduces report a near-perfect mean.
             scores.append(0.0)
             continue
-        scores.append(float(adjusted_rand_score(reference_labels[indices], labels)))
+        scores.append(_ari_noise_safe(reference_labels[indices], labels))
     if not scores:
         return finish(np.nan, np.nan, 0)
     return finish(
@@ -619,8 +641,6 @@ def leave_one_group_out_stability(
     fold_transform: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> float:
     """Refit after removing each subject/recording and compare retained labels."""
-    from sklearn.metrics import adjusted_rand_score
-
     if groups is None:
         return np.nan
     groups = np.asarray(groups).astype(str)
@@ -648,7 +668,7 @@ def leave_one_group_out_stability(
         if len(np.unique(labels[labels >= 0])) < 2:
             scores.append(0.0)
             continue
-        scores.append(float(adjusted_rand_score(reference_labels[keep], labels)))
+        scores.append(_ari_noise_safe(reference_labels[keep], labels))
     return float(np.mean(scores)) if scores else np.nan
 
 
@@ -913,8 +933,11 @@ def add_scientific_gates(
         col("assigned_fraction", 0.0).fillna(0.0) >= thresholds.minimum_assigned_fraction
     )
     frame["passes_model_evidence"] = (~col("method", "").eq("gmm")) | (
-        col("bic_improvement_vs_k1", np.nan).fillna(-np.inf)
-        >= thresholds.minimum_bic_improvement
+        (
+            col("bic_improvement_vs_k1", np.nan).fillna(-np.inf)
+            >= thresholds.minimum_bic_improvement
+        )
+        & col("converged", True).fillna(False).astype(bool)
     )
     required = [
         "meets_minimum_cluster_size",
@@ -946,8 +969,6 @@ def annotate_method_consensus(
     be a different method, the same fitted rows, and the SAME realized number
     of clusters — a k=3 solution must not borrow agreement from a k=2 one.
     """
-    from sklearn.metrics import adjusted_rand_score
-
     diagnostics = diagnostics.copy()
     diagnostics["method_agreement_ari"] = np.nan
     diagnostics["agreement_model_id"] = pd.NA
@@ -985,7 +1006,7 @@ def annotate_method_consensus(
             elif marker != other_marker:
                 continue
             agreements.append(
-                (other_id, float(adjusted_rand_score(labels, other_labels)))
+                (other_id, _ari_noise_safe(labels, other_labels))
             )
         if agreements:
             agreement_model_id, agreement = max(agreements, key=lambda item: item[1])

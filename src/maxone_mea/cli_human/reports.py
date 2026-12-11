@@ -10,8 +10,10 @@ from __future__ import annotations
 
 from html import escape
 import json
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -20,6 +22,23 @@ import pandas as pd
 
 from ..contracts import read_table
 from ..paths import list_recording_ids, run_manifest_path
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 _SHARED_CSS = """
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -87,7 +106,7 @@ _XML_PROLOG_RE = re.compile(
 )
 _URL_CALL_RE = re.compile(r"url\(\s*['\"]?([^)'\"]+)['\"]?\s*\)", re.IGNORECASE)
 _UNSAFE_STYLE_RE = re.compile(
-    r"(?:expression\s*\(|javascript\s*:|@import|@font-face|@charset|@namespace|behavior\s*:|\\)",
+    r"(?:expression\s*\(|javascript\s*:|image-set\s*\(|@import|@font-face|@charset|@namespace|behavior\s*:|\\)",
     re.IGNORECASE,
 )
 _CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -274,10 +293,11 @@ def _sanitize_and_scope_svg(svg_text: str, prefix: str) -> str:
                     del elem.attrib[attr_name]
                 continue
             if local == "style":
-                if _UNSAFE_STYLE_RE.search(val):
+                cleaned_style = _CSS_COMMENT_RE.sub("", val)
+                if _UNSAFE_STYLE_RE.search(cleaned_style):
                     del elem.attrib[attr_name]
                     continue
-                rewritten, ok = _scope_url_refs(val)
+                rewritten, ok = _scope_url_refs(cleaned_style)
                 if not ok:
                     del elem.attrib[attr_name]
                 else:
@@ -303,12 +323,13 @@ def _sanitize_and_scope_svg(svg_text: str, prefix: str) -> str:
 
 def _inline_sparkline_svg(values_a: list[float], values_b: list[float] | None = None, width: int = 150, height: int = 36) -> str:
     """Draw a compact normalized inline SVG sparkline for MUA & Spike Amplitude trajectories."""
-    clean_a = [v for v in values_a if np.isfinite(v)]
+    arr_a = pd.to_numeric(pd.Series(list(values_a), dtype="object"), errors="coerce").to_numpy(float)
+    clean_a = arr_a[np.isfinite(arr_a)]
     if len(clean_a) < 2:
         return '<span style="color:#94a3b8;font-size:11px;">—</span>'
 
     def _poly(vals: list[float], color: str) -> str:
-        arr = np.asarray(vals, dtype=float)
+        arr = pd.to_numeric(pd.Series(list(vals), dtype="object"), errors="coerce").to_numpy(float)
         valid = np.isfinite(arr)
         if np.count_nonzero(valid) < 2:
             return ""
@@ -330,17 +351,17 @@ def _inline_sparkline_svg(values_a: list[float], values_b: list[float] | None = 
 
 def _drift_badge(status: str | None) -> str:
     if not status:
-        return '<span class="badge b-muted">未运行</span>'
+        return '<span class="badge b-muted">Not run</span>'
     if status == "STABLE":
-        return '<span class="badge b-ok">STABLE 稳定</span>'
+        return '<span class="badge b-ok">STABLE</span>'
     if status == "Z_AXIS_COUPLING_DECAY":
-        return '<span class="badge b-warn">Z轴贴壁衰减预警</span>'
+        return '<span class="badge b-warn">Z-Axis Coupling Decay</span>'
     if status == "XY_MECHANICAL_SHIFT":
-        return '<span class="badge b-err">XY平面位移告警</span>'
+        return '<span class="badge b-err">XY Mechanical Shift</span>'
     if status == "THRESHOLD_NOISE_DRIFT":
-        return '<span class="badge b-warn">底噪漂移告警</span>'
+        return '<span class="badge b-warn">Noise Threshold Drift</span>'
     if status == "TRUE_ACTIVITY_RUNDOWN_OR_MODULATION":
-        return '<span class="badge b-info">真实放电下降/药效</span>'
+        return '<span class="badge b-info">Activity Rundown / Modulation</span>'
     return f'<span class="badge b-muted">{escape(str(status))}</span>'
 
 
@@ -354,7 +375,7 @@ def generate_qc_report_html(
     *,
     output_path: str | Path | None = None,
 ) -> Path:
-    """Build single-file Chinese `qc_report.html` summarizing QC, closed-loop demotion, drift, and LFP gates."""
+    """Build single-file English `qc_report.html` summarizing QC, closed-loop demotion, drift, and LFP gates."""
     root = Path(derivatives).expanduser().resolve()
     out_file = Path(output_path).expanduser().resolve() if output_path else (root / "qc_report.html")
     rec_ids = list_recording_ids(root)
@@ -373,8 +394,8 @@ def generate_qc_report_html(
         lfp_elig = _read_json_safe(rec_root / "lfp" / "lfp_eligibility.json")
 
         dur_s = art_sum.get("scan_duration_s") or qc_sum.get("duration_s") or 0.0
-        n_ch = qc_sum.get("n_channels", 0)
-        n_good_init = qc_sum.get("n_good_channels", 0)
+        n_ch = int(qc_sum.get("n_channels", 0) or 0)
+        n_good_init = int(qc_sum.get("n_good_channels", 0) or 0)
         demotion = art_sum.get("closed_loop_demotion") or {}
         n_demoted = int(demotion.get("n_demoted_channels", 0))
         total_demoted += n_demoted
@@ -386,11 +407,11 @@ def generate_qc_report_html(
 
         if lfp_elig.get("eligible"):
             n_lfp_ok += 1
-            lfp_badge = f'<span class="badge b-ok">通过 ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz)</span>'
+            lfp_badge = f'<span class="badge b-ok">Eligible ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz)</span>'
         elif lfp_elig:
-            lfp_badge = f'<span class="badge b-muted">仅AP ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz HPF)</span>'
+            lfp_badge = f'<span class="badge b-muted">AP-only ({escape(str(lfp_elig.get("hardware_hpf_hz", "?")))} Hz HPF)</span>'
         else:
-            lfp_badge = '<span class="badge b-muted">未评估</span>'
+            lfp_badge = '<span class="badge b-muted">Not evaluated</span>'
 
         d_status = drift_sum.get("primary_status")
         if d_status in {"Z_AXIS_COUPLING_DECAY", "XY_MECHANICAL_SHIFT", "THRESHOLD_NOISE_DRIFT"}:
@@ -407,7 +428,7 @@ def generate_qc_report_html(
                 )
 
         demote_txt = (
-            f"-{n_demoted} 通道 (挽回 {saved_frac*100:.1f}% 时长)"
+            f"-{n_demoted} ch (saved {saved_frac*100:.1f}% time)"
             if n_demoted > 0
             else "0"
         )
@@ -435,10 +456,10 @@ def generate_qc_report_html(
                     for r in top_v.itertuples(index=False):
                         t_cls = str(getattr(r, "triage_class", "unknown"))
                         cls_badge = (
-                            '<span class="badge b-info">疑似生物 Network Burst</span>'
+                            '<span class="badge b-info">Likely Biological Network Burst</span>'
                             if t_cls == "likely_biological_burst"
                             else (
-                                '<span class="badge b-warn">疑似灌流/运动共模伪迹</span>'
+                                '<span class="badge b-warn">Likely Perfusion / Motion Artifact</span>'
                                 if t_cls == "likely_non_biological_artifact"
                                 else f'<span class="badge b-muted">{escape(t_cls)}</span>'
                             )
@@ -454,65 +475,65 @@ def generate_qc_report_html(
                         )
 
     cand_section = (
-        "<table><thead><tr><th>记录 ID</th><th>时间窗口</th><th>共模偏移峰值</th>"
-        "<th>高频异步 Spike 伴随率</th><th>物理特征初筛</th></tr></thead><tbody>"
+        "<table><thead><tr><th>Recording ID</th><th>Time Window</th><th>Peak Common-Mode Shift</th>"
+        "<th>HF Async Spike Occupancy</th><th>Physical Triage</th></tr></thead><tbody>"
         + "".join(candidate_rows_html)
         + "</tbody></table>"
         if candidate_rows_html
-        else '<p style="color:#64748b;font-size:13px;">未检出高幅度非饱和跨通道共模候选事件。</p>'
+        else '<p style="color:#64748b;font-size:13px;">No high-amplitude non-saturating cross-channel common-mode candidate events detected.</p>'
     )
 
     placeholder_banner = (
-        '<div class="alert alert-warn"><b>生物学重复 ID 核对提示（Placeholder Subject IDs）：</b>'
-        '<code>metadata/recordings.csv</code> 仍使用默认顺序占位 <code>subject_id</code>（<code>ANIMAL_001..N</code>）。'
-        '若多张脑片/多条记录来自同一动物或供体，请务必在 <code>experiment_sheet.xlsx</code> 中填写真实供体/动物 ID 以避免脑片级伪重复。</div>'
+        '<div class="alert alert-warn"><b>Biological Replicate Check (Placeholder Subject IDs):</b> '
+        '<code>metadata/recordings.csv</code> still uses sequential default placeholder <code>subject_id</code> values (<code>ANIMAL_001..N</code>). '
+        'If multiple slices or recordings come from the same animal/donor, update <code>experiment_sheet.xlsx</code> with true donor IDs to avoid slice-level pseudoreplication.</div>'
         if _has_placeholder_subject_ids(root)
         else ""
     )
 
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>MaxOne MEA 上游质控与漂移预检报告</title>
+<title>MaxOne MEA Pre-Sorting QC &amp; Drift Audit Report</title>
 <style>{_SHARED_CSS}</style>
 </head>
 <body>
 <div class="container">
-  <h1>MaxOne MEA 上游质控与漂移预检报告 (Pre-Sorting QC)</h1>
-  <div class="subtitle">输出目录：{escape(str(root))} · 在启动数小时 GPU Spike Sorting 前请确认好通道比例、局部饱和降级与 MUA 漂移诊断</div>
+  <h1>MaxOne MEA Pre-Sorting QC &amp; Drift Audit Report (Pre-Sorting QC)</h1>
+  <div class="subtitle">Output directory: {escape(str(root))} · Verify good-channel yield, closed-loop bad-channel demotion, and MUA drift diagnostics before launching multi-hour GPU spike sorting</div>
   {placeholder_banner}
 
   <div class="cards">
-    <div class="card"><div class="k">已扫描记录数</div><div class="v">{len(rec_ids)}</div></div>
-    <div class="card"><div class="k">闭环自动降级坏电极</div><div class="v">{total_demoted}</div></div>
-    <div class="card"><div class="k">标准 LFP 合规记录</div><div class="v">{n_lfp_ok} / {len(rec_ids)}</div></div>
-    <div class="card"><div class="k">贴壁/底噪/位移预警</div><div class="v">{n_drift_warn}</div></div>
+    <div class="card"><div class="k">Scanned Recordings</div><div class="v">{len(rec_ids)}</div></div>
+    <div class="card"><div class="k">Closed-Loop Demoted Channels</div><div class="v">{total_demoted}</div></div>
+    <div class="card"><div class="k">Standard LFP Eligible</div><div class="v">{n_lfp_ok} / {len(rec_ids)}</div></div>
+    <div class="card"><div class="k">Drift / Coupling Alerts</div><div class="v">{n_drift_warn}</div></div>
   </div>
 
   <div class="alert alert-info">
-    <b>图表说明：</b>右侧轨迹微图中 <span style="color:#2563eb;font-weight:600;">蓝线为固定 5σ MUA 放电率</span>，<span style="color:#dc2626;font-weight:600;">红线为 Spike 幅度 p90</span>。若两者同步下滑且半峰宽稳定，提示脑片 Z 轴轻微浮起耦合衰减，下游分析建议开启 Rundown 去趋势或同时程 Vehicle 双差分校正。
+    <b>Sparkline Legend:</b> In the right-hand trajectory sparkline, <span style="color:#2563eb;font-weight:600;">blue is fixed 5σ offline MUA rate</span> and <span style="color:#dc2626;font-weight:600;">red is spike amplitude p90</span>. Synchronous decay of both with stable half-width suggests Z-axis tissue-coupling drift; consider rundown detrending or time-matched Vehicle DiD downstream.
   </div>
 
-  <h2>1. 各记录通道质控、掩膜与漂移总览</h2>
+  <h2>1. Per-Recording Channel QC, Masks, and Drift Overview</h2>
   <table>
     <thead>
       <tr>
-        <th>记录 ID</th><th>扫描时长</th><th>最终好通道 / 总通道</th><th>两阶段闭环降级</th>
-        <th>全局掩膜 / 附加局部掩膜</th><th>LFP 硬件门控</th><th>长时程漂移判定</th><th>MUA(蓝) / 幅值(红)</th>
+        <th>Recording ID</th><th>Scanned Duration</th><th>Final Good / Total Ch</th><th>Closed-Loop Demotion</th>
+        <th>Shared Mask / Local Mask</th><th>LFP Hardware Gate</th><th>Longitudinal Drift Verdict</th><th>MUA (Blue) / Amp (Red)</th>
       </tr>
     </thead>
-    <tbody>{"".join(rows_html) or '<tr><td colspan="8">暂无记录</td></tr>'}</tbody>
+    <tbody>{"".join(rows_html) or '<tr><td colspan="8">No recordings found</td></tr>'}</tbody>
   </table>
 
-  <h2>2. 非饱和跨通道大事件初筛（区分生物爆发 vs 灌流/震动伪迹）</h2>
+  <h2>2. Non-Saturating Cross-Channel Candidate Events (Biological Burst vs. Perfusion/Motion Artifact)</h2>
   {cand_section}
 </div>
 </body>
 </html>
 """
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(html, encoding="utf-8")
+    _atomic_write_text(out_file, html)
     return out_file
 
 
@@ -580,7 +601,7 @@ def _discover_recipes_by_freshness(
     resolved_integrity = (
         bundle_integrity if bundle_integrity is not None else _verify_bundle_integrity(root)
     )
-    for rec_dir in sorted(p for p in recipes_root.iterdir() if p.is_dir()):
+    for rec_dir in sorted(p for p in recipes_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
         if not (rec_dir / "recipe_summary.json").is_file():
             continue
         ok, reason = _recipe_binding_status(root, rec_dir, bundle_integrity=resolved_integrity)
@@ -609,7 +630,7 @@ def _discover_custom_analyses_by_freshness(
     )
     seen_dirs: set[Path] = set()
     for custom_root in candidate_roots:
-        for c_dir in sorted(p for p in custom_root.iterdir() if p.is_dir()):
+        for c_dir in sorted(p for p in custom_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
             c_res = c_dir.resolve()
             if c_res in seen_dirs or not run_manifest_path(c_dir).is_file():
                 continue
@@ -965,12 +986,30 @@ def build_methods_draft(derivatives: str | Path) -> str:
             if (n_curation_bypassed == 0 and n_manually_curated == n_recs)
             else f"{sua_total} automated-tier candidate units [manual review bypassed]"
         )
-        n_sua_eval = min(recipe_eval_counts) if recipe_eval_counts else n_subjects
-        if recipe_eval_counts and n_sua_eval < n_subjects:
-            n_zero_sua = n_subjects - n_sua_eval
+        # Compute actual zero-SUA subject count directly from bundle_lock.json + metadata/recordings.csv
+        # so arm-filtered recipes (e.g. drug-arm subset) are never misreported as "zero-SUA subjects".
+        lock_recs_map = lock.get("recordings") if isinstance(lock.get("recordings"), dict) else {}
+        if lock_recs_map:
+            rec_to_subj_map: dict[str, str] = {}
+            if not mdf.empty and {"recording_id", "subject_id"} <= set(mdf.columns):
+                for mr in mdf.itertuples(index=False):
+                    rec_to_subj_map[str(mr.recording_id)] = str(mr.subject_id)
+            subj_sua_totals: dict[str, int] = {}
+            for r_id_k, r_entry_v in lock_recs_map.items():
+                s_k = rec_to_subj_map.get(str(r_id_k), str(r_id_k))
+                n_u_k = int((r_entry_v or {}).get("n_curated_sua_units", 0)) if isinstance(r_entry_v, dict) else 0
+                subj_sua_totals[s_k] = subj_sua_totals.get(s_k, 0) + n_u_k
+            n_zero_sua_actual = sum(1 for total_u in subj_sua_totals.values() if total_u <= 0)
+            n_sua_subjects_actual = max(0, len(subj_sua_totals) - n_zero_sua_actual)
+        else:
+            n_zero_sua_actual = 0
+            n_sua_subjects_actual = n_subjects
+
+        n_eval_max = max(recipe_eval_counts) if recipe_eval_counts else n_sua_subjects_actual
+        if n_zero_sua_actual > 0:
             subj_desc = (
-                f"n = {n_sua_eval} SUA-evaluable subjects of {n_subjects} total subjects across {n_recs} recordings; "
-                f"{n_zero_sua} zero-SUA subject(s) had no curated single units; {curation_qualifier}"
+                f"n = {n_sua_subjects_actual} SUA-evaluable subjects of {n_subjects} total subjects across {n_recs} recordings; "
+                f"{n_zero_sua_actual} zero-SUA subject(s) had no curated single units; {curation_qualifier}"
             )
         else:
             subj_desc = f"n = {n_subjects} subjects across {n_recs} recordings; {curation_qualifier}"
@@ -979,7 +1018,7 @@ def build_methods_draft(derivatives: str | Path) -> str:
             f"All statistical endpoints were aggregated to the independent biological replicate level "
             f"({subj_desc}); "
             "electrodes, sorted units, and time bins were never treated as independent replicates."
-            if n_sua_eval >= 2
+            if n_eval_max >= 2
             else f"Downstream recipes ({recipe_list_str}) were executed on the hash-verified canonical bundle. "
             f"Because this dataset comprises {subj_desc}, "
             "all analyses are reported strictly as descriptive within-slice observations."
@@ -1011,7 +1050,10 @@ def generate_summary_report_html(
     methods_file = html_file.parent / "methods_draft.md"
 
     methods_text = build_methods_draft(root)
-    methods_file.write_text("# Draft Methods (Auto-populated from Run Manifests)\n\n" + methods_text, encoding="utf-8")
+    _atomic_write_text(
+        methods_file,
+        "# Draft Methods (Auto-populated from Run Manifests)\n\n" + methods_text,
+    )
 
     has_lock, lock_verified, integrity_error = _verify_bundle_integrity(root)
     lock = _read_json_safe(root / "bundle_lock.json") if has_lock else {}
@@ -1020,28 +1062,28 @@ def generate_summary_report_html(
     integrity_banner = ""
     if has_lock and not lock_verified:
         integrity_banner = (
-            f'<div class="alert alert-danger"><b>数据包完整性验签失败（BUNDLE INTEGRITY FAILED）：</b>'
-            f'<code>bundle_lock.json</code> 绑定的元数据或上游必需产物已发生变更或缺失（<code>{escape(str(integrity_error))}</code>）。'
-            f'报告已撤回全部依赖该锁的统计表与图表，请先重新运行 <code>mea resume &lt;project&gt;</code> 重新冻结并重跑 <code>mea analyze</code>。</div>'
+            f'<div class="alert alert-danger"><b>Bundle Integrity Verification Failed (BUNDLE INTEGRITY FAILED):</b> '
+            f'Metadata or required upstream artifacts bound by <code>bundle_lock.json</code> have changed or are missing (<code>{escape(str(integrity_error))}</code>). '
+            f'All downstream statistical tables and figures depending on this lock have been withdrawn; re-run <code>mea resume &lt;project&gt;</code> and re-run <code>mea analyze</code>.</div>'
         )
 
     bundle_rows: list[str] = []
     for rid, info in rec_entries.items():
         rev_badge = (
-            '<span class="badge b-err">锁验签已失效</span>'
+            '<span class="badge b-err">Lock Verification Failed</span>'
             if (has_lock and not lock_verified)
             else (
-                '<span class="badge b-ok">人工审核已签字绑定</span>'
+                '<span class="badge b-ok">Human Review Signed &amp; Bound</span>'
                 if info.get("manual_review_applied")
-                else '<span class="badge b-warn">人工审核已显式越过</span>'
+                else '<span class="badge b-warn">Human Review Explicitly Bypassed</span>'
             )
         )
         bundle_rows.append(
             f"<tr><td><b>{escape(rid)}</b></td>"
             f"<td>{escape(str(info.get('sorter', '')))}</td>"
-            f"<td>{info.get('n_good_channels', 0)}</td>"
-            f"<td><b>{info.get('n_curated_sua_units', 0)}</b></td>"
-            f"<td>{info.get('n_stim_pulses', 0)}</td>"
+            f"<td>{int(info.get('n_good_channels', 0) or 0)}</td>"
+            f"<td><b>{int(info.get('n_curated_sua_units', 0) or 0)}</b></td>"
+            f"<td>{int(info.get('n_stim_pulses', 0) or 0)}</td>"
             f"<td>{rev_badge}</td>"
             f"<td>{_drift_badge(info.get('drift_primary_status'))}</td></tr>"
         )
@@ -1057,14 +1099,22 @@ def generate_summary_report_html(
             continue
         r_name = r_sum.get("recipe", rec_dir.name)
         block = [
-            f"<h3>范式：{escape(str(r_name))} （统计推断单位：{escape(str(r_sum.get('inference_unit_type')))}，N = {escape(str(r_sum.get('n_inference_units')))}）</h3>"
+            f"<h3>Recipe: {escape(str(r_name))} (Inference unit: {escape(str(r_sum.get('inference_unit_type')))}, N = {escape(str(r_sum.get('n_inference_units')))})</h3>"
         ]
-        for stat_csv in sorted(rec_dir.glob("*statistics.csv")) + sorted(rec_dir.glob("*contrasts.csv")) + sorted(rec_dir.glob("*subject_kinetics.csv")):
-            full_sdf = read_table(stat_csv)
+        for stat_csv in (
+            sorted(rec_dir.glob("*statistics.csv"))
+            + sorted(rec_dir.glob("*contrasts.csv"))
+            + sorted(rec_dir.glob("*subject_kinetics.csv"))
+            + sorted(rec_dir.glob("*hill_fits.csv"))
+        ):
+            try:
+                full_sdf = read_table(stat_csv)
+            except (pd.errors.EmptyDataError, OSError, ValueError):
+                continue
             sdf = full_sdf.head(100)
             if not sdf.empty:
-                trunc_note = f"（仅展示前 100 / 共 {len(full_sdf)} 行）" if len(full_sdf) > 100 else ""
-                block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
+                trunc_note = f" (showing first 100 of {len(full_sdf)} rows)" if len(full_sdf) > 100 else ""
+                block.append(f"<p style='font-size:12.5px;color:#475569;'>Table: <code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
                 block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
         for svg_path in sorted((rec_dir / "figures").glob("*.svg")) if (rec_dir / "figures").is_dir() else []:
             svg_counter += 1
@@ -1074,15 +1124,15 @@ def generate_summary_report_html(
     for stale_dir, stale_reason in stale_recipe_entries:
         if has_lock and not lock_verified:
             recipe_blocks.append(
-                f'<div class="alert alert-danger"><b>已撤回失效分析结果（INVALID BUNDLE）：</b>范式 <code>{escape(stale_dir.name)}</code> '
-                f'依赖的 <code>bundle_lock.json</code> 验签失败（{escape(stale_reason)}），已隐藏旧统计表与图表，'
-                f'请先重新冻结数据包并重跑 <code>mea analyze &lt;project&gt; --recipe {escape(stale_dir.name)}</code>。</div>'
+                f'<div class="alert alert-danger"><b>Withdrawn Analysis Results (INVALID BUNDLE):</b> Recipe <code>{escape(stale_dir.name)}</code> '
+                f'depends on a <code>bundle_lock.json</code> that failed verification ({escape(stale_reason)}); prior tables and figures are hidden. '
+                f'Re-freeze the bundle and re-run <code>mea analyze &lt;project&gt; --recipe {escape(stale_dir.name)}</code>.</div>'
             )
         else:
             recipe_blocks.append(
-                f'<div class="alert alert-warn"><b>已忽略过期分析结果（STALE）：</b>范式 <code>{escape(stale_dir.name)}</code> '
-                f'未绑定到当前 <code>bundle_lock.json</code>（{escape(stale_reason)}），已隐藏旧统计表与图表，'
-                f'请重新运行 <code>mea analyze &lt;project&gt; --recipe {escape(stale_dir.name)}</code>。</div>'
+                f'<div class="alert alert-warn"><b>Excluded Out-of-Date Analysis (STALE):</b> Recipe <code>{escape(stale_dir.name)}</code> '
+                f'is not bound to the current <code>bundle_lock.json</code> ({escape(stale_reason)}); prior tables and figures are hidden. '
+                f'Re-run <code>mea analyze &lt;project&gt; --recipe {escape(stale_dir.name)}</code>.</div>'
             )
 
     # Also discover verified custom_analysis/* runs (AxonFlow-Agent playbooks or custom analyses)
@@ -1090,7 +1140,7 @@ def generate_summary_report_html(
         root, bundle_integrity=(has_lock, lock_verified, integrity_error)
     )
     for c_dir in current_custom_dirs:
-        c_block = [f"<h3>自定义分析：{escape(c_dir.name)}</h3>"]
+        c_block = [f"<h3>Custom Analysis: {escape(c_dir.name)}</h3>"]
         for stat_csv in sorted(c_dir.glob("*.csv"))[:5]:
             try:
                 full_sdf = read_table(stat_csv)
@@ -1098,8 +1148,8 @@ def generate_summary_report_html(
             except Exception:
                 continue
             if not sdf.empty:
-                trunc_note = f"（仅展示前 100 / 共 {len(full_sdf)} 行）" if len(full_sdf) > 100 else ""
-                c_block.append(f"<p style='font-size:12.5px;color:#475569;'>结果表：<code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
+                trunc_note = f" (showing first 100 of {len(full_sdf)} rows)" if len(full_sdf) > 100 else ""
+                c_block.append(f"<p style='font-size:12.5px;color:#475569;'>Table: <code>{escape(stat_csv.name)}</code>{trunc_note}</p>")
                 c_block.append(sdf.to_html(index=False, border=0, float_format=lambda x: f"{x:.4g}"))
         for svg_path in sorted((c_dir / "figures").glob("*.svg")) if (c_dir / "figures").is_dir() else []:
             svg_counter += 1
@@ -1109,20 +1159,20 @@ def generate_summary_report_html(
     for stale_dir, stale_reason in stale_custom_entries:
         if stale_reason.startswith("exit-contract validation failed"):
             recipe_blocks.append(
-                f'<div class="alert alert-danger"><b>已隔离未通过契约校验的自定义分析（CONTRACT FAILED）：</b>'
-                f'<code>custom_analysis/{escape(stale_dir.name)}</code> 未通过科学出口契约核查（{escape(stale_reason)}），'
-                f'已隐藏未验证统计表与图表。</div>'
+                f'<div class="alert alert-danger"><b>Quarantined Custom Analysis (CONTRACT FAILED):</b> '
+                f'<code>custom_analysis/{escape(stale_dir.name)}</code> failed scientific exit-contract validation ({escape(stale_reason)}); '
+                f'unverified tables and figures are hidden.</div>'
             )
         else:
             recipe_blocks.append(
-                f'<div class="alert alert-warn"><b>已忽略过期自定义分析（STALE）：</b><code>custom_analysis/{escape(stale_dir.name)}</code> '
-                f'未绑定到当前 <code>bundle_lock.json</code>（{escape(stale_reason)}）。</div>'
+                f'<div class="alert alert-warn"><b>Excluded Out-of-Date Custom Analysis (STALE):</b> <code>custom_analysis/{escape(stale_dir.name)}</code> '
+                f'is not bound to the current <code>bundle_lock.json</code> ({escape(stale_reason)}).</div>'
             )
 
     lock_status_str = (
-        "INVALID / 验签失败"
+        "INVALID / Verification Failed"
         if (has_lock and not lock_verified)
-        else (str(lock.get("locked_at", "未锁定")) if has_lock else "未锁定")
+        else (str(lock.get("locked_at", "Unlocked")) if has_lock else "Unlocked")
     )
 
     n_subj_note = ""
@@ -1139,19 +1189,19 @@ def generate_summary_report_html(
         )
         if n_subj < 6 or min_cell_n < 6:
             cell_detail = (
-                f"（最小分组/处理臂单元 n = {min_cell_n} &lt; 6）"
+                f" (smallest group/arm cell n = {min_cell_n} &lt; 6)"
                 if cell_cols and min_cell_n < 6
                 else ""
             )
             n_subj_note = (
-                f'<div class="alert alert-warn"><b>样本量统计边界提示：</b>当前队列独立生物学重复数 N = {n_subj}{cell_detail}，'
-                "管线已按规范将不足 N=6 的检验标记为描述性效应量（<code>descriptive_underpowered</code>），请勿将单元数或电极数报告为样本量 N。</div>"
+                f'<div class="alert alert-warn"><b>Statistical Power Notice:</b> This cohort has N = {n_subj} independent biological replicate(s){cell_detail}. '
+                "Tests below N = 6 are reported strictly as descriptive effect sizes (<code>descriptive_underpowered</code>); never report neuron or electrode counts as N.</div>"
             )
 
     placeholder_banner = (
-        '<div class="alert alert-warn"><b>生物学重复 ID 核对提示（Placeholder Subject IDs）：</b>'
-        '<code>metadata/recordings.csv</code> 仍使用默认顺序占位 <code>subject_id</code>（<code>ANIMAL_001..N</code>）。'
-        '若多条记录来自同一动物/供体，请更正 <code>experiment_sheet.xlsx</code> 并重跑以避免脑片级伪重复。</div>'
+        '<div class="alert alert-warn"><b>Biological Replicate Check (Placeholder Subject IDs):</b> '
+        '<code>metadata/recordings.csv</code> still uses sequential default placeholder <code>subject_id</code> values (<code>ANIMAL_001..N</code>). '
+        'If multiple recordings come from the same animal/donor, update <code>experiment_sheet.xlsx</code> and re-run to avoid slice-level pseudoreplication.</div>'
         if _has_placeholder_subject_ids(root)
         else ""
     )
@@ -1159,36 +1209,36 @@ def generate_summary_report_html(
     from .. import __version__ as _pkg_version
 
     html = f"""<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"/>
-<title>MaxOne MEA 项目结题总览与溯源报告</title>
+<title>MaxOne MEA Project Summary &amp; Provenance Report</title>
 <style>{_SHARED_CSS}</style>
 </head>
 <body>
 <div class="container">
-  <h1>MaxOne MEA 项目结题总览报告 (Project Summary & Provenance)</h1>
-  <div class="subtitle">管线版本：{escape(str(lock.get('pipeline_version', _pkg_version)))} · 锁定状态：{escape(lock_status_str)} · 目录：{escape(str(root))}</div>
+  <h1>MaxOne MEA Project Summary &amp; Provenance Report</h1>
+  <div class="subtitle">Pipeline version: {escape(str(lock.get('pipeline_version', _pkg_version)))} · Lock status: {escape(lock_status_str)} · Directory: {escape(str(root))}</div>
   {integrity_banner}
   {placeholder_banner}
   {n_subj_note}
 
-  <h2>1. 冻结的标准中间数据包清单 (Canonical MEA Bundle)</h2>
+  <h2>1. Frozen Canonical MEA Bundle Inventory</h2>
   <table>
     <thead>
-      <tr><th>记录 ID</th><th>主分选器</th><th>有效好通道</th><th>审核通过 SUA 数</th><th>刺激脉冲数</th><th>人工波形审核门禁</th><th>长时程漂移状态</th></tr>
+      <tr><th>Recording ID</th><th>Primary Sorter</th><th>Good Channels</th><th>Curated SUA Units</th><th>Stimulus Pulses</th><th>Human Waveform Review Gate</th><th>Longitudinal Drift Status</th></tr>
     </thead>
-    <tbody>{"".join(bundle_rows) or '<tr><td colspan="7">尚未冻结 bundle_lock.json</td></tr>'}</tbody>
+    <tbody>{"".join(bundle_rows) or '<tr><td colspan="7">bundle_lock.json has not been frozen yet</td></tr>'}</tbody>
   </table>
 
-  <h2>2. 下游标准分析结果与图表</h2>
-  {"".join(recipe_blocks) if recipe_blocks else '<p style="color:#64748b;">尚未运行标准下游模板（使用 <code>mea analyze &lt;project&gt; --recipe ...</code> 运行）。</p>'}
+  <h2>2. Downstream Analysis Results &amp; Figures</h2>
+  {"".join(recipe_blocks) if recipe_blocks else '<p style="color:#64748b;">No standard downstream recipes have been run yet (run with <code>mea analyze &lt;project&gt; --recipe ...</code>).</p>'}
 
-  <h2>3. 自动填充真实参数的英文 Methods 草稿（已同步保存至 <code>methods_draft.md</code>）</h2>
+  <h2>3. Auto-Populated Methods Draft (Saved to <code>methods_draft.md</code>)</h2>
   <pre class="methods">{escape(methods_text)}</pre>
 </div>
 </body>
 </html>
 """
-    html_file.write_text(html, encoding="utf-8")
+    _atomic_write_text(html_file, html)
     return html_file, methods_file

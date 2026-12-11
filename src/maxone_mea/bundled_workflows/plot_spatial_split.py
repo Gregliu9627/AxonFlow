@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import matplotlib
@@ -73,10 +74,17 @@ def prepare_activityscan(
         }
     )
     activity["electrode_id"] = activity["electrode_id"].astype(int)
-    activity["boundary_x_um"] = boundary.x_at_y_um(activity["y_um"])
+    activity["x_um"] = pd.to_numeric(activity["x_um"], errors="coerce")
+    activity["y_um"] = pd.to_numeric(activity["y_um"], errors="coerce")
+    finite_xy = activity["x_um"].notna() & activity["y_um"].notna()
+    activity["boundary_x_um"] = np.where(
+        finite_xy, boundary.x_at_y_um(activity["y_um"].fillna(0.0)), np.nan
+    )
     activity["signed_x_distance_um"] = activity["x_um"] - activity["boundary_x_um"]
     activity["slice_side"] = np.where(
-        activity["signed_x_distance_um"] < 0, "left", "right"
+        ~finite_xy,
+        "unknown",
+        np.where(activity["signed_x_distance_um"] < 0, "left", "right"),
     )
     return activity
 
@@ -116,10 +124,15 @@ def setup_spatial_axis(
     ax.tick_params(length=2.5, width=0.7, labelsize=6)
 
 
-def add_side_labels(ax: plt.Axes) -> None:
+def add_side_labels(ax: plt.Axes, boundary: ElectrodeBoundary) -> None:
+    x_max, y_max = array_extent_um(boundary)
+    top_x, bottom_x = boundary_endpoints_um(boundary)
+    left_x = max(140.0, 0.5 * min(top_x, bottom_x))
+    right_x = min(x_max - 140.0, 0.5 * (max(top_x, bottom_x) + x_max))
+    label_y = 0.09 * y_max
     ax.text(
-        520,
-        190,
+        left_x,
+        label_y,
         "LEFT SLICE",
         color=LEFT,
         fontsize=8,
@@ -127,8 +140,8 @@ def add_side_labels(ax: plt.Axes) -> None:
         ha="center",
     )
     ax.text(
-        2910,
-        190,
+        right_x,
+        label_y,
         "RIGHT SLICE",
         color=RIGHT,
         fontsize=8,
@@ -140,17 +153,22 @@ def add_side_labels(ax: plt.Axes) -> None:
 def add_boundary_labels(
     ax: plt.Axes, boundary: ElectrodeBoundary, show_endpoints: bool = False
 ) -> None:
-    _, y_max = array_extent_um(boundary)
+    x_max, y_max = array_extent_um(boundary)
     top_x, bottom_x = boundary_endpoints_um(boundary)
+    mid_y = 0.5 * y_max
+    mid_x = float(boundary.x_at_y_um(mid_y))
+    dx = bottom_x - top_x
+    rot_deg = float(np.clip(-np.degrees(np.arctan2(dx, max(y_max, 1.0))), -35.0, 35.0))
+    place_right = (x_max - mid_x) >= mid_x
     ax.text(
-        boundary.x_at_y_um(915) + 55,
-        915,
+        mid_x + (55.0 if place_right else -55.0),
+        mid_y,
         f"{boundary.top_electrode} → {boundary.bottom_electrode} boundary",
         color=BOUNDARY,
         fontsize=6.5,
-        rotation=-7,
+        rotation=rot_deg,
         rotation_mode="anchor",
-        ha="left",
+        ha="left" if place_right else "right",
         va="bottom",
         bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.8, "pad": 1},
         zorder=8,
@@ -203,11 +221,31 @@ def add_panel_label(ax: plt.Axes, label: str) -> None:
 def main() -> int:
     args = parse_args()
     boundary = ElectrodeBoundary(args.top_electrode, args.bottom_electrode)
+    manifest_path = args.split_dir / "run_manifest.json"
+    if manifest_path.is_file():
+        split_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        saved_boundary = (
+            split_manifest.get("boundary")
+            or (split_manifest.get("extra") or {}).get("boundary")
+            or {}
+        )
+        saved_top = saved_boundary.get("top_electrode")
+        saved_bottom = saved_boundary.get("bottom_electrode")
+        if (saved_top is not None and int(saved_top) != int(args.top_electrode)) or (
+            saved_bottom is not None and int(saved_bottom) != int(args.bottom_electrode)
+        ):
+            raise SystemExit(
+                f"CLI boundary ({args.top_electrode} -> {args.bottom_electrode}) does not match "
+                f"{manifest_path} boundary ({saved_top} -> {saved_bottom})."
+            )
     args.output_dir.mkdir(parents=True, exist_ok=True)
     activity = prepare_activityscan(args.activity_metrics, boundary)
     channels = pd.read_csv(args.split_dir / "channel_slice_map.csv")
     units = pd.read_csv(args.split_dir / "unit_slice_map.csv")
-    curated = units.loc[units["quality_tier"].isin(["SUA_strict", "SUA_lenient"])].copy()
+    curated_mask = units["quality_tier"].isin(["SUA_strict", "SUA_lenient"])
+    if "quality_tier_enhanced" in units.columns:
+        curated_mask |= units["quality_tier_enhanced"].isin(["SUA_strict", "SUA_lenient"])
+    curated = units.loc[curated_mask].copy()
 
     # Source data for the hero spatial panel.
     activity.to_csv(args.output_dir / "activityscan_spatial_source_data.csv", index=False)
@@ -244,7 +282,7 @@ def main() -> int:
             linewidths=0.15,
             zorder=4,
         )
-    add_side_labels(ax_a)
+    add_side_labels(ax_a, boundary)
     add_boundary_labels(ax_a, boundary, show_endpoints=True)
     add_panel_label(ax_a, "a")
     n_active = int((activity["is_active"] == 1).sum())
@@ -275,7 +313,7 @@ def main() -> int:
             linewidths=0,
             zorder=3,
         )
-    bad = channels.loc[~channels["is_good"].astype(bool)]
+    bad = channels.loc[~channels["is_good"].fillna(False).astype(bool)]
     ax_b.scatter(
         bad["x_um"],
         bad["y_um"],
@@ -291,7 +329,7 @@ def main() -> int:
     for side in ("left", "right"):
         side_channels = channels.loc[channels["slice_side"] == side]
         n_routed = int(len(side_channels))
-        n_qc_pass = int(side_channels["is_good"].astype(bool).sum())
+        n_qc_pass = int(side_channels["is_good"].fillna(False).astype(bool).sum())
         routed_lines.append(f"{side}: {n_routed} routed ({n_qc_pass} QC pass)")
     ax_b.text(
         0.02,

@@ -8,7 +8,7 @@ set -euo pipefail
 manual_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd "${manual_dir}/.." && pwd)"
 parts_dir="${manual_dir}/parts"
-manual_md="${manual_dir}/maxone_mea_learning_manual_zh.md"
+manual_md="${manual_dir}/maxone_mea_learning_manual.md"
 
 ordered_parts=(
   front.md
@@ -44,15 +44,15 @@ command -v pandoc >/dev/null 2>&1 || { echo "pandoc not found; wrote Markdown on
 pandoc "${manual_md}" \
   --from markdown+raw_html \
   --standalone \
-  --metadata pagetitle="AxonFlow 学习手册 (v2.0.6)" \
+  --metadata pagetitle="AxonFlow Learning Manual (v2.0.7)" \
   --css assets/maxone_mea_learning_manual.css \
   --resource-path=docs \
-  -o "${manual_dir}/maxone_mea_learning_manual_zh.html"
-echo "Wrote ${manual_dir}/maxone_mea_learning_manual_zh.html"
+  -o "${manual_dir}/maxone_mea_learning_manual.html"
+echo "Wrote ${manual_dir}/maxone_mea_learning_manual.html"
 
 command -v weasyprint >/dev/null 2>&1 || { echo "weasyprint not found; skipped PDF." >&2; exit 0; }
 
 weasyprint \
-  "${manual_dir}/maxone_mea_learning_manual_zh.html" \
-  "${manual_dir}/maxone_mea_learning_manual_zh.pdf"
-echo "Wrote ${manual_dir}/maxone_mea_learning_manual_zh.pdf"
+  "${manual_dir}/maxone_mea_learning_manual.html" \
+  "${manual_dir}/maxone_mea_learning_manual.pdf"
+echo "Wrote ${manual_dir}/maxone_mea_learning_manual.pdf"

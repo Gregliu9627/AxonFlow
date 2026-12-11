@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .intervals import bad_for_recording
+from .intervals import bad_for_recording, normalize_id_series, normalize_id_str
 from .io import load_recording
 
 
@@ -127,16 +127,18 @@ def resolve_channel_blanking_periods(
     shared = silence_period_frames(rec_rows, recording_id, fs, n_frames, channel_ids=())
     local_by_col: dict[int, np.ndarray] = {}
     if "channel_id" in rec_rows.columns:
-        col_map = {str(ch): idx for idx, ch in enumerate(retained_channel_ids)}
+        col_map = {normalize_id_str(ch): idx for idx, ch in enumerate(retained_channel_ids)}
         local_rows = rec_rows.loc[rec_rows["channel_id"].notna()]
-        for ch, grp in local_rows.groupby(local_rows["channel_id"].astype(str)):
-            if str(ch) not in col_map:
+        for ch, _grp in local_rows.groupby(normalize_id_series(local_rows["channel_id"])):
+            if not ch or ch not in col_map:
                 # Demoted / QC-excluded channel: never propagate onto healthy channels.
                 continue
-            merged_ch = bad_for_recording(grp, recording_id, channel_ids=(str(ch),))
+            # Build unified (shared U channel-local) mask so overlapping/abutting shared
+            # and local masks share clean outer anchors and remain chunk-invariant.
+            merged_ch = bad_for_recording(rec_rows, recording_id, channel_ids=(ch,))
             periods = _clip_intervals_to_frames(merged_ch, fs, n_frames)
             if len(periods):
-                local_by_col[col_map[str(ch)]] = periods
+                local_by_col[col_map[ch]] = periods
     return shared, local_by_col
 
 
@@ -191,6 +193,29 @@ def _apply_1d_tapered_periods(
     return touched
 
 
+def _coalesce_bridge_periods(periods: np.ndarray, taper_frames: int) -> np.ndarray:
+    """Coalesce adjacent masked periods whose gap is smaller than the anchor+taper span.
+
+    Ensures bridge endpoints never sample voltage from inside a neighboring artifact
+    and keeps chunk overlap checks invariant across arbitrary chunk boundaries.
+    """
+    if len(periods) <= 1:
+        return periods
+    anc = max(1, min(int(taper_frames), 32))
+    min_clean_gap = 2 * int(taper_frames) + anc
+    if min_clean_gap <= 0:
+        return periods
+    merged_p: list[list[int]] = [[int(periods[0, 0]), int(periods[0, 1])]]
+    for idx_p in range(1, len(periods)):
+        s_p, e_p = int(periods[idx_p, 0]), int(periods[idx_p, 1])
+        if s_p - merged_p[-1][1] < min_clean_gap:
+            if e_p > merged_p[-1][1]:
+                merged_p[-1][1] = e_p
+        else:
+            merged_p.append([s_p, e_p])
+    return np.asarray(merged_p, dtype=np.int64)
+
+
 def _build_local_bridge_baseline(
     work: np.ndarray,
     chunk_start: int,
@@ -210,16 +235,18 @@ def _build_local_bridge_baseline(
     n_samples = work.shape[0]
     chunk_end = chunk_start + n_samples
     n_total = chunk_end if total_samples is None else int(total_samples)
+    anc = max(1, min(int(taper_frames), 32))
+    eff_periods = _coalesce_bridge_periods(periods, taper_frames)
+
     weights = np.ones(n_samples, dtype=np.float64)
     touched = _apply_1d_tapered_periods(
-        weights, chunk_start, chunk_end, periods, taper_frames
+        weights, chunk_start, chunk_end, eff_periods, taper_frames
     )
     if not touched:
         return np.zeros_like(work, dtype=np.float32), weights
     baseline = np.zeros_like(work, dtype=np.float32)
-    anc = max(1, min(int(taper_frames), 32))
-    first = int(np.searchsorted(periods[:, 1] + taper_frames, chunk_start, side="right"))
-    last = int(np.searchsorted(periods[:, 0] - taper_frames, chunk_end, side="left"))
+    first = int(np.searchsorted(eff_periods[:, 1] + taper_frames, chunk_start, side="right"))
+    last = int(np.searchsorted(eff_periods[:, 0] - taper_frames, chunk_end, side="left"))
 
     def _fetch_anchor_median(a_start: int, a_end: int):
         a_l = max(0, int(a_start))
@@ -241,7 +268,7 @@ def _build_local_bridge_baseline(
         return None
 
     for idx in range(first, last):
-        s, e = int(periods[idx, 0]), int(periods[idx, 1])
+        s, e = int(eff_periods[idx, 0]), int(eff_periods[idx, 1])
         win_l = max(chunk_start, s - taper_frames)
         win_r = min(chunk_end, e + taper_frames)
         if win_r <= win_l:
@@ -266,6 +293,35 @@ def _build_local_bridge_baseline(
             bridge = (1.0 - alpha) * float(v_left) + alpha * float(v_right)
         baseline[win_l - chunk_start : win_r - chunk_start] = bridge.astype(np.float32)
     return baseline, weights
+
+
+def _union_frame_periods(shared_periods: np.ndarray, local_periods: np.ndarray) -> np.ndarray:
+    """Return sorted, merged union of shared and channel-local frame intervals (idempotent)."""
+    has_shared = len(shared_periods) > 0
+    has_local = len(local_periods) > 0
+    if not has_shared and not has_local:
+        return np.empty((0, 2), dtype=np.int64)
+    if not has_shared:
+        combined = np.asarray(local_periods, dtype=np.int64)
+    elif not has_local:
+        combined = np.asarray(shared_periods, dtype=np.int64)
+    else:
+        combined = np.vstack(
+            [np.asarray(shared_periods, dtype=np.int64), np.asarray(local_periods, dtype=np.int64)]
+        )
+    if len(combined) <= 1:
+        return combined
+    order = np.argsort(combined[:, 0], kind="mergesort")
+    combined = combined[order]
+    merged: list[list[int]] = [[int(combined[0, 0]), int(combined[0, 1])]]
+    for idx in range(1, len(combined)):
+        s_p, e_p = int(combined[idx, 0]), int(combined[idx, 1])
+        if s_p <= merged[-1][1]:
+            if e_p > merged[-1][1]:
+                merged[-1][1] = e_p
+        else:
+            merged.append([s_p, e_p])
+    return np.asarray(merged, dtype=np.int64)
 
 
 def apply_cosine_tapered_blanking(
@@ -299,40 +355,59 @@ def apply_cosine_tapered_blanking(
     is_int = np.issubdtype(orig_dtype, np.integer)
     eff_taper = int(max(0, taper_frames))
     use_bridge = bridge_mode == "local_bridge" and eff_taper > 0
+    eff_shared = (
+        _coalesce_bridge_periods(shared_periods, eff_taper)
+        if use_bridge and len(shared_periods)
+        else shared_periods
+    )
 
     shared_w = np.ones(n_samples, dtype=np.float64)
     shared_touched = _apply_1d_tapered_periods(
-        shared_w, chunk_start_frame, chunk_end, shared_periods, eff_taper
+        shared_w, chunk_start_frame, chunk_end, eff_shared, eff_taper
     )
 
     local_touched_cols: list[tuple[int, np.ndarray, np.ndarray]] = []
+    local_col_set: set[int] = set()
     if local_periods_by_col:
         for col, periods in local_periods_by_col.items():
             if 0 <= col < n_channels and len(periods):
+                local_col_set.add(col)
+                combined_local = _union_frame_periods(shared_periods, periods)
+                eff_local = _coalesce_bridge_periods(combined_local, eff_taper) if use_bridge else combined_local
                 col_w = np.ones(n_samples, dtype=np.float64)
                 if _apply_1d_tapered_periods(
-                    col_w, chunk_start_frame, chunk_end, periods, eff_taper
+                    col_w, chunk_start_frame, chunk_end, eff_local, eff_taper
                 ):
-                    local_touched_cols.append((col, col_w, periods))
+                    local_touched_cols.append((col, col_w, eff_local))
 
     if not shared_touched and not local_touched_cols:
         return traces
 
-    work = traces.astype(np.float32, copy=True)
+    orig_work = traces.astype(np.float32, copy=True)
+    work = orig_work.copy()
     if shared_touched:
-        if use_bridge:
-            shared_base, shared_w_b = _build_local_bridge_baseline(
-                work,
-                chunk_start_frame,
-                shared_periods,
-                eff_taper,
-                anchor_fetcher=anchor_fetcher,
-                total_samples=total_samples,
-            )
-            w32 = shared_w_b[:, None].astype(np.float32)
-            work = w32 * work + (1.0 - w32) * shared_base
-        else:
-            work *= shared_w[:, None].astype(np.float32)
+        shared_only_cols = [c for c in range(n_channels) if c not in local_col_set]
+        if shared_only_cols:
+            if use_bridge:
+                shared_fetcher = (
+                    (lambda a, b, _cols=shared_only_cols: anchor_fetcher(a, b)[:, _cols])
+                    if anchor_fetcher is not None
+                    else None
+                )
+                shared_base, shared_w_b = _build_local_bridge_baseline(
+                    orig_work[:, shared_only_cols],
+                    chunk_start_frame,
+                    eff_shared,
+                    eff_taper,
+                    anchor_fetcher=shared_fetcher,
+                    total_samples=total_samples,
+                )
+                w32 = shared_w_b[:, None].astype(np.float32)
+                work[:, shared_only_cols] = (
+                    w32 * orig_work[:, shared_only_cols] + (1.0 - w32) * shared_base
+                )
+            else:
+                work[:, shared_only_cols] *= shared_w[:, None].astype(np.float32)
     for col, col_w, periods in local_touched_cols:
         if use_bridge:
             col_fetcher = (
@@ -341,7 +416,7 @@ def apply_cosine_tapered_blanking(
                 else None
             )
             col_base, col_w_b = _build_local_bridge_baseline(
-                work[:, col],
+                orig_work[:, col],
                 chunk_start_frame,
                 periods,
                 eff_taper,
@@ -349,7 +424,7 @@ def apply_cosine_tapered_blanking(
                 total_samples=total_samples,
             )
             w32 = col_w_b.astype(np.float32)
-            work[:, col] = w32 * work[:, col] + (1.0 - w32) * col_base
+            work[:, col] = w32 * orig_work[:, col] + (1.0 - w32) * col_base
         else:
             work[:, col] *= col_w.astype(np.float32)
 
@@ -384,11 +459,23 @@ class TaperedBlankingSegment(BasePreprocessorSegment):
         bridge_mode: str = "zero",
     ) -> None:
         super().__init__(parent_recording_segment)
-        self._shared_periods = shared_periods
-        self._local_periods_by_col = local_periods_by_col
         self._taper_frames = int(taper_frames)
         self._num_channels = int(num_channels)
         self._bridge_mode = str(bridge_mode)
+        unioned_local = {
+            col: _union_frame_periods(shared_periods, periods)
+            for col, periods in local_periods_by_col.items()
+            if len(periods) > 0
+        }
+        if self._bridge_mode == "local_bridge" and self._taper_frames > 0:
+            self._shared_periods = _coalesce_bridge_periods(shared_periods, self._taper_frames)
+            self._local_periods_by_col = {
+                col: _coalesce_bridge_periods(periods, self._taper_frames)
+                for col, periods in unioned_local.items()
+            }
+        else:
+            self._shared_periods = shared_periods
+            self._local_periods_by_col = unioned_local
 
     def _has_overlap(self, start: int, end: int, mapped_local: dict[int, np.ndarray]) -> bool:
         tf = self._taper_frames
@@ -582,9 +669,30 @@ def build_ap_recording(
             config=config,
         )
 
-    if np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger):
+    silence_enabled = bool(config.get("silence_artifacts", True)) and bad_intervals is not None and not bad_intervals.empty
+    taper_ms = float(config.get("silence_taper_ms", 3.0))
+    local_scope = str(config.get("local_mask_scope", "per_channel"))
+    raw_bridge_cfg = config.get("native_silence_bridge_mode")
+    if raw_bridge_cfg is None:
+        sm = str(config.get("silence_mode", "")).strip().lower()
+        resolved_native_bridge = "zero" if sm in {"zero", "zeros"} else "local_bridge"
+    else:
+        resolved_native_bridge = (
+            "zero" if str(raw_bridge_cfg).strip().lower() in {"zero", "zeros"} else str(raw_bridge_cfg)
+        )
+    pre_bridge_mode = (
+        resolved_native_bridge
+        if (not apply_signal_processing and taper_ms > 0.0)
+        else "zero"
+    )
+
+    was_unsigned = bool(np.issubdtype(np.dtype(recording.dtype), np.unsignedinteger))
+    if was_unsigned:
         recording = spre.unsigned_to_signed(recording)
-    if bool(config.get("center_before_native_sorter", True)):
+    need_center = bool(config.get("center_before_native_sorter", True)) or (
+        was_unsigned and (apply_signal_processing or (silence_enabled and pre_bridge_mode == "zero"))
+    )
+    if need_center:
         recording = spre.center(
             recording,
             mode="median",
@@ -595,9 +703,6 @@ def build_ap_recording(
     retained_ids = [str(ch) for ch in recording.channel_ids]
     fs = float(recording.sampling_frequency)
     n_frames = int(recording.get_num_frames())
-    silence_enabled = bool(config.get("silence_artifacts", True)) and bad_intervals is not None and not bad_intervals.empty
-    taper_ms = float(config.get("silence_taper_ms", 3.0))
-    local_scope = str(config.get("local_mask_scope", "per_channel"))
 
     shared_periods = np.empty((0, 2), dtype=np.int64)
     local_periods: dict[int, np.ndarray] = {}
@@ -611,11 +716,6 @@ def build_ap_recording(
             local_mask_scope=local_scope,
         )
         if len(shared_periods) or local_periods:
-            pre_bridge_mode = (
-                str(config.get("native_silence_bridge_mode", "local_bridge"))
-                if (not apply_signal_processing and taper_ms > 0.0)
-                else "zero"
-            )
             recording = wrap_tapered_blanking_recording(
                 recording,
                 shared_periods=shared_periods,

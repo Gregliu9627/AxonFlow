@@ -12,6 +12,7 @@ no silent fallback).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 
 import pandas as pd
@@ -79,7 +80,13 @@ def resolve_phase_roles(events: pd.DataFrame) -> dict[str, str]:
             f"three-phase design; could not resolve roles {missing} from phases "
             f"{phases}."
         )
-    return {role: str(roles[role]) for role in ROLES}
+    resolved = {role: str(roles[role]) for role in ROLES}
+    if len(set(resolved.values())) != len(ROLES):
+        raise SystemExit(
+            "Functional-coupling analysis requires baseline/treatment/recovery to map to "
+            f"three distinct phases; resolved {resolved} from phases {phases}."
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
@@ -118,9 +125,9 @@ def resolve_role_windows(events: pd.DataFrame) -> dict[str, RoleWindow]:
             )
         start = float(rows["start_s"].iloc[0])
         stop = float(rows["stop_s"].iloc[0])
-        if not stop > start:
+        if not (math.isfinite(start) and math.isfinite(stop) and stop > start):
             raise SystemExit(
-                f"Resolved {role} phase {phase!r} has a non-positive duration "
+                f"Resolved {role} phase {phase!r} has an invalid or non-positive window "
                 f"({start} .. {stop} s)"
             )
         windows[role] = RoleWindow(

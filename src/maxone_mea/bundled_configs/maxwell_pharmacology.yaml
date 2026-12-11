@@ -65,6 +65,9 @@ waveform_clustering:
   # and are still assigned by the fitted model: in a pharmacology design the
   # cohort must not shrink between conditions.
   exclude_duplicate_candidates: true
+  # Positive-first capacitive/juxtasomal return spikes are kept in the unit
+  # roster and assigned, but excluded from fitting somatic trough-first GMMs.
+  exclude_positive_inverted_from_somatic_fit: true
 
 # Inherited from default.yaml; restated because the depth gate means something
 # specific in THIS design. With events.experimental_unit = slice and

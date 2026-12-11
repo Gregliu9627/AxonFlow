@@ -17,6 +17,10 @@ class ElectrodeBoundary:
     pitch_um: float = 17.5
 
     def __post_init__(self) -> None:
+        if self.n_rows < 2:
+            raise ValueError(f"n_rows must be >= 2 to define a top-to-bottom boundary; got {self.n_rows}")
+        if self.n_columns < 1:
+            raise ValueError(f"n_columns must be >= 1; got {self.n_columns}")
         if self.top_electrode // self.n_columns != 0:
             raise ValueError("top_electrode must lie on the first array row")
         if self.bottom_electrode // self.n_columns != self.n_rows - 1:
@@ -69,7 +73,12 @@ def annotate_channel_sides(
     result["boundary_column"] = boundary.column_at_row(result["array_row"])
     result["boundary_x_um"] = result["boundary_column"] * boundary.pitch_um
     result["signed_x_distance_um"] = result["x_um"] - result["boundary_x_um"]
-    result["slice_side"] = np.where(result["signed_x_distance_um"] < 0, "left", "right")
+    dist_ch = pd.to_numeric(result["signed_x_distance_um"], errors="coerce")
+    result["slice_side"] = pd.Series(
+        np.where(dist_ch.isna(), None, np.where(dist_ch < 0, "left", "right")),
+        index=result.index,
+        dtype="object",
+    )
     return result
 
 
@@ -91,7 +100,12 @@ def annotate_unit_sides(
         raise ValueError("Some unit main channels are absent from the channel-side mapping")
     result["boundary_x_um"] = boundary.x_at_y_um(result["unit_y_um"])
     result["signed_x_distance_um"] = result["unit_x_um"] - result["boundary_x_um"]
-    result["slice_side"] = np.where(result["signed_x_distance_um"] < 0, "left", "right")
-    mismatch = result["slice_side"] != result["main_channel_slice_side"]
+    dist_u = pd.to_numeric(result["signed_x_distance_um"], errors="coerce")
+    result["slice_side"] = pd.Series(
+        np.where(dist_u.isna(), None, np.where(dist_u < 0, "left", "right")),
+        index=result.index,
+        dtype="object",
+    )
+    mismatch = result["slice_side"].isna() | (result["slice_side"] != result["main_channel_slice_side"])
     result["side_assignment_agrees"] = ~mismatch
     return result

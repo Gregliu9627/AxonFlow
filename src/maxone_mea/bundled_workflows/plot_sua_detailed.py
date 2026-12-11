@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 
 import matplotlib
 
@@ -439,7 +441,8 @@ def figure_sua1(t: dict[str, pd.DataFrame]) -> list[Path]:
         ax.text(xx, total + 7, str(int(total)), ha="center", fontsize=6)
     ax.set_xticks(x, [CLUSTER_SHORT_NAMES[cluster] for cluster in CLUSTERS])
     ax.set_ylabel("SUA count")
-    ax.set_ylim(0, summary.n_units.max() * 1.18)
+    max_units = float(summary.n_units.max()) if not summary.empty else 1.0
+    ax.set_ylim(0, max(max_units, 1.0) * 1.18)
     ax.set_title("W / QC assignment", loc="left", fontweight="bold")
     ax.legend(fontsize=5.7)
     panel_label(ax, "b")
@@ -450,15 +453,17 @@ def figure_sua1(t: dict[str, pd.DataFrame]) -> list[Path]:
         (TREATMENT_PHASE, RECOVERY_PHASE, "Recov vs treat"),
         (BASELINE_PHASE, RECOVERY_PHASE, "Recov vs base"),
     ]
-    matrix = np.zeros((len(CLUSTERS), len(contrast_order)))
+    matrix = np.full((len(CLUSTERS), len(contrast_order)), np.nan, dtype=float)
     for i, cluster in enumerate(CLUSTERS):
         for j, (ref, comp, _) in enumerate(contrast_order):
-            matrix[i, j] = contrasts.loc[
+            match = contrasts.loc[
                 (contrasts.waveform_cluster == cluster)
                 & (contrasts.reference == ref)
                 & (contrasts.comparison == comp),
                 "mean_rate_change_percent",
-            ].iloc[0]
+            ]
+            if not match.empty:
+                matrix[i, j] = float(match.iloc[0])
     norm = TwoSlopeNorm(vmin=-80, vcenter=0, vmax=120)
     im = ax.imshow(matrix, cmap="RdBu_r", norm=norm, aspect="auto")
     ax.set_xticks(range(len(contrast_order)), [x[2] for x in contrast_order], rotation=23, ha="right")
@@ -468,7 +473,14 @@ def figure_sua1(t: dict[str, pd.DataFrame]) -> list[Path]:
     )
     for i in range(len(CLUSTERS)):
         for j in range(len(contrast_order)):
-            ax.text(j, i, f"{matrix[i,j]:+.1f}%", ha="center", va="center", fontsize=5.8, color="white" if abs(matrix[i,j]) > 55 else "#272727")
+            val = matrix[i, j]
+            if np.isfinite(val):
+                label_txt = f"{val:+.1f}%"
+                txt_color = "white" if abs(val) > 55 else "#272727"
+            else:
+                label_txt = "NA"
+                txt_color = "#444444"
+            ax.text(j, i, label_txt, ha="center", va="center", fontsize=5.8, color=txt_color)
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     cb.set_label("Mean rate change (%)", fontsize=6)
     ax.set_title("Response by W/QC stratum", loc="left", fontweight="bold")
@@ -628,7 +640,9 @@ def figure_sua3(t: dict[str, pd.DataFrame]) -> list[Path]:
         if running < len(order):
             rax.axhline(running - 0.5, color="white", lw=0.8, zorder=4)
     axes = []
-    ymax = float(psth.smoothed_rate_hz_per_unit.max()) * 1.13
+    smoothed_vals = psth.smoothed_rate_hz_per_unit.to_numpy(float)
+    finite_smoothed = smoothed_vals[np.isfinite(smoothed_vals)]
+    ymax = max(float(finite_smoothed.max()) * 1.13, 0.02) if finite_smoothed.size else 0.02
     for index, cluster in enumerate(CLUSTERS):
         ax = fig.add_subplot(grid[index + 1], sharex=rax)
         axes.append(ax)
@@ -744,8 +758,28 @@ def figure_sua5(t: dict[str, pd.DataFrame]) -> list[Path]:
     raster = spikes.merge(order[["unit_id", "activity_pattern", "activity_pattern_raster_row"]], on="unit_id", how="inner", validate="many_to_one")
     unit_order = order.sort_values("activity_pattern_raster_row").unit_id.tolist()
     heatmap = unit_psth.pivot(index="unit_id", columns="bin_start_s", values="unit_scaled_smoothed_3min").reindex(unit_order)
-    bin_rows = unit_psth[["bin_start_s", "bin_stop_s"]].drop_duplicates().sort_values("bin_start_s")
-    x_edges = np.append(bin_rows.bin_start_s.to_numpy(float) / 60, float(bin_rows.bin_stop_s.iloc[-1]) / 60)
+    bin_rows = unit_psth[["bin_start_s", "bin_stop_s"]].drop_duplicates().sort_values("bin_start_s").reset_index(drop=True)
+    # Build pcolormesh edges inserting explicit NaN separator columns across any
+    # inter-event gaps so a bin never stretches visually over unrecorded time.
+    edge_min: list[float] = []
+    heat_cols: list[np.ndarray] = []
+    raw_matrix = heatmap.reindex(columns=bin_rows["bin_start_s"]).to_numpy(float)
+    for idx, brow in enumerate(bin_rows.itertuples(index=False)):
+        b_start_min = float(brow.bin_start_s) / 60.0
+        b_stop_min = float(brow.bin_stop_s) / 60.0
+        if idx == 0:
+            edge_min.append(b_start_min)
+        elif b_start_min > edge_min[-1] + 1e-6:
+            edge_min.append(b_start_min)
+            heat_cols.append(np.full((len(unit_order), 1), np.nan, dtype=float))
+        edge_min.append(b_stop_min)
+        heat_cols.append(raw_matrix[:, idx : idx + 1])
+    x_edges = np.asarray(edge_min, dtype=float)
+    heat_array = (
+        np.hstack(heat_cols)
+        if heat_cols
+        else np.empty((len(unit_order), 0), dtype=float)
+    )
     ranges = pattern_ranges(order)
 
     pattern_rows = max(1, int(np.ceil(len(PATTERNS) / 2)))
@@ -766,7 +800,7 @@ def figure_sua5(t: dict[str, pd.DataFrame]) -> list[Path]:
     hax = fig.add_subplot(outer[1], sharex=rax)
     cmap = LinearSegmentedColormap.from_list("white_navy", ["#F7F7F7", "#C7D6E8", "#4E79A7", "#18324B"])
     cmap.set_bad("#A8A8A8")
-    mesh = hax.pcolormesh(x_edges, np.arange(len(order) + 1), heatmap.to_numpy(float), cmap=cmap, vmin=0, vmax=1, shading="flat", rasterized=True)
+    mesh = hax.pcolormesh(x_edges, np.arange(len(order) + 1), heat_array, cmap=cmap, vmin=0, vmax=1, shading="flat", rasterized=True)
     for time in PHASE_BOUNDARIES_MIN:
         hax.axvline(time, color="white", lw=0.8, ls="--")
     hax.set_ylim(len(order), 0)
@@ -1102,6 +1136,23 @@ def figure_sua8(t: dict[str, pd.DataFrame]) -> list[Path]:
     return save_figure(fig, "figure_sua8_activity_pattern_baseline_normalized_psth")
 
 
+def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def main() -> int:
     layout = parse_layout_args(__doc__)
     require_current_detailed_analysis(layout)
@@ -1111,6 +1162,10 @@ def main() -> int:
     global BASELINE_PHASE, TREATMENT_PHASE, RECOVERY_PHASE
     global PHASE_COLORS, PHASE_SPANS, PHASE_BOUNDARIES_MIN, RECORDING_END_MIN, XTICKS_MIN
     global TRANSITION_PHASES, TRANSITION_MASKS, TRANSITION_MASK_SPANS, TRANSITION_REALIZED
+
+    TRANSITION_MASKS = []
+    TRANSITION_MASK_SPANS = {}
+    TRANSITION_REALIZED = {}
 
     FIG.mkdir(parents=True, exist_ok=True)
     tables = load_tables()
@@ -1152,6 +1207,31 @@ def main() -> int:
         events = events.loc[events["recording_id"].astype(str) == REC_NAME].copy()
     if events.empty:
         raise ValueError(f"events.csv has no rows for recording_id={REC_NAME!r}")
+    sorting_duration_s: float | None = None
+    sorting_summary_path = SORTING_DIR / "sorting_summary.json"
+    if sorting_summary_path.is_file():
+        ss_payload = json.loads(sorting_summary_path.read_text(encoding="utf-8"))
+        for dur_key in ("duration_s", "total_duration_s", "sorting_duration_s"):
+            raw_dur = ss_payload.get(dur_key)
+            if raw_dur is not None:
+                try:
+                    cand_dur = float(raw_dur)
+                    if np.isfinite(cand_dur) and cand_dur > 0:
+                        sorting_duration_s = cand_dur
+                        break
+                except (TypeError, ValueError):
+                    pass
+    if sorting_duration_s is None and "sorting_duration_s" in tables["sorted_spikes"].columns and not tables["sorted_spikes"].empty:
+        dur_vals = pd.to_numeric(tables["sorted_spikes"]["sorting_duration_s"], errors="coerce").dropna()
+        if not dur_vals.empty and np.isfinite(float(dur_vals.max())) and float(dur_vals.max()) > 0:
+            sorting_duration_s = float(dur_vals.max())
+    if sorting_duration_s is not None:
+        events["start_s"] = pd.to_numeric(events["start_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
+        events["stop_s"] = pd.to_numeric(events["stop_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
     BASELINE_PHASE, TREATMENT_PHASE, RECOVERY_PHASE = resolve_phase_roles(events)
     duplicate_phases = {
         str(phase): group["event_id"].astype(str).tolist()
@@ -1212,6 +1292,8 @@ def main() -> int:
     bad_intervals_path = ARTIFACTS_DIR / "bad_intervals.parquet"
     if bad_intervals_path.exists():
         bad_intervals = pd.read_parquet(bad_intervals_path)
+        if "recording_id" in bad_intervals.columns:
+            bad_intervals = bad_intervals.loc[bad_intervals["recording_id"].astype(str) == REC_NAME].copy()
     else:
         bad_intervals = None
         if onsets_by_transition:
@@ -1254,6 +1336,24 @@ def main() -> int:
             mask_bands_min.append(((onset - 10.0) / 60, (onset + 60.0) / 60))
     if mask_bands_min:
         TRANSITION_MASKS = mask_bands_min
+    if tables["sua_waveform_cluster_assignments"].empty or not CLUSTERS or not PATTERNS:
+        manifest = {
+            "recording_id": REC_NAME,
+            "events_table": str(EVENTS_PATH),
+            "events_table_fingerprint": input_fingerprint(EVENTS_PATH),
+            "backend": "Python/matplotlib",
+            "n_figures": 0,
+            "formats": ["svg", "pdf", "png", "tiff"],
+            "outputs": [],
+            "note": "0 curated SUA units; skipped figure rendering",
+            "statistics_scope": "single-slice descriptive; no unit-level inferential p-values",
+            "svg_text_editable": True,
+            "tiff_dpi": 600,
+        }
+        _atomic_write_json(FIG / "run_manifest.json", manifest)
+        print(json.dumps(manifest, indent=2))
+        return 0
+
     outputs = []
     outputs += figure_sua1(tables)
     outputs += figure_sua2(tables)
@@ -1275,7 +1375,7 @@ def main() -> int:
         "svg_text_editable": True,
         "tiff_dpi": 600,
     }
-    (FIG / "run_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_json(FIG / "run_manifest.json", manifest)
     print(json.dumps(manifest, indent=2))
     return 0
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import warnings
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -206,11 +207,7 @@ def run_sorting(
     saved = sorting.save(folder=output_dir / "sorting")
     from .io import split_recording_paths
 
-    resolved_duration_s = (
-        float(duration_s)
-        if duration_s is not None
-        else float(recording.get_num_frames() / float(recording.sampling_frequency))
-    )
+    resolved_duration_s = float(recording.get_num_frames() / float(recording.sampling_frequency))
     metadata = {
         "sorter_name": sorter_name,
         "sorter_params": params,
@@ -236,6 +233,61 @@ def load_saved_sorting(path: str | Path):
 
     loader = getattr(si, "load", None) or si.load_extractor
     return loader(Path(path))
+
+
+def extract_spike_frames_by_unit(
+    sorting,
+    wanted_unit_ids: Iterable[str] | None = None,
+) -> dict[str, np.ndarray]:
+    """Extract sorted segment-0 spike frame arrays for requested units in one vector pass.
+
+    SpikeInterface's ``get_unit_spike_train`` scans the full spike vector linearly per
+    unit (``O(N_units * N_spikes)``), which costs tens of seconds on 1,000-unit Kilosort4
+    recordings. Reading ``to_spike_vector(concatenated=False)[0]`` once and grouping by
+    ``unit_index`` avoids repeated scans while falling back cleanly for mock sortings.
+    """
+    all_uids = list(sorting.unit_ids)
+    wanted = {str(u) for u in wanted_unit_ids} if wanted_unit_ids is not None else None
+    out: dict[str, np.ndarray] = {
+        str(u): np.empty(0, dtype=np.int64)
+        for u in all_uids
+        if wanted is None or str(u) in wanted
+    }
+    if not out:
+        return out
+
+    to_sv = getattr(sorting, "to_spike_vector", None)
+    if callable(to_sv):
+        try:
+            sv_raw = to_sv(concatenated=False)
+            sv = sv_raw[0] if isinstance(sv_raw, (list, tuple)) else sv_raw
+            names = set(getattr(getattr(sv, "dtype", None), "names", None) or ())
+            if {"sample_index", "unit_index"} <= names:
+                if len(sv) > 0:
+                    u_idx = np.asarray(sv["unit_index"], dtype=np.int64)
+                    s_idx = np.asarray(sv["sample_index"], dtype=np.int64)
+                    order = np.argsort(u_idx, kind="stable")
+                    u_sorted = u_idx[order]
+                    s_sorted = s_idx[order]
+                    uniq_u, split_starts = np.unique(u_sorted, return_index=True)
+                    chunks = np.split(s_sorted, split_starts[1:])
+                    n_all = len(all_uids)
+                    for ui, chunk in zip(uniq_u, chunks, strict=True):
+                        ui_int = int(ui)
+                        if 0 <= ui_int < n_all:
+                            uid_str = str(all_uids[ui_int])
+                            if uid_str in out:
+                                out[uid_str] = np.sort(chunk)
+                return out
+        except (AttributeError, NotImplementedError, TypeError, ValueError, IndexError):
+            pass
+
+    for u in all_uids:
+        uid_str = str(u)
+        if uid_str in out:
+            frames = np.asarray(sorting.get_unit_spike_train(unit_id=u, segment_index=0), dtype=np.int64)
+            out[uid_str] = np.sort(frames)
+    return out
 
 
 def prepare_sorting_binary(
@@ -283,6 +335,29 @@ def prepare_sorting_binary(
         chunk_duration=str(sorting_config.get("chunk_duration", "5s")),
         progress_bar=bool(sorting_config.get("progress_bar", True)),
     )
+    blanking_shared_periods: list[list[int]] = []
+    blanking_local_periods_by_col: dict[str, list[list[int]]] = {}
+    if (
+        bool(preprocessing_config.get("silence_artifacts", True))
+        and bad_intervals is not None
+        and not bad_intervals.empty
+    ):
+        from .io import split_recording_paths as _split_rec_paths
+        from .preprocessing import resolve_channel_blanking_periods
+
+        rec_key = recording_id or _split_rec_paths(h5_path)[0].stem
+        sh_p, loc_p = resolve_channel_blanking_periods(
+            bad_intervals,
+            str(rec_key),
+            [str(ch) for ch in recording.channel_ids],
+            float(recording.sampling_frequency),
+            int(recording.get_num_frames()),
+            local_mask_scope=str(preprocessing_config.get("local_mask_scope", "per_channel")),
+        )
+        blanking_shared_periods = sh_p.astype(int).tolist() if len(sh_p) else []
+        blanking_local_periods_by_col = {
+            str(col): arr.astype(int).tolist() for col, arr in loc_p.items() if len(arr)
+        }
     metadata = write_prepared_binary_metadata(
         binary_path=binary_path,
         metadata_path=output_dir / "recording_metadata.json",
@@ -295,6 +370,8 @@ def prepare_sorting_binary(
             else "external_ap_filtered_referenced_masked"
         ),
         binary_dtype=binary_dtype,
+        blanking_shared_periods=blanking_shared_periods,
+        blanking_local_periods_by_col=blanking_local_periods_by_col,
     )
     return binary_path, metadata
 
@@ -307,6 +384,8 @@ def write_prepared_binary_metadata(
     preprocessing_config: dict[str, Any],
     signal_preprocessing: str = "unspecified",
     binary_dtype: str | None = None,
+    blanking_shared_periods: list[list[int]] | None = None,
+    blanking_local_periods_by_col: dict[str, list[list[int]]] | None = None,
 ) -> dict[str, Any]:
     """Describe and validate a materialized AP binary for a fresh sorter process."""
     binary_path = Path(binary_path).resolve()
@@ -345,6 +424,8 @@ def write_prepared_binary_metadata(
         "offset_to_uV": offset_to_uV,
         "preprocessing_config": preprocessing_config,
         "signal_preprocessing": signal_preprocessing,
+        "blanking_shared_periods": list(blanking_shared_periods or []),
+        "blanking_local_periods_by_col": dict(blanking_local_periods_by_col or {}),
         "expected_bytes": expected_bytes,
         "fast_hash_blake2b": fast_file_hash(binary_path),
     }
@@ -426,6 +507,28 @@ def run_sorting_from_prepared_binary(
         recording = apply_ap_signal_processing(
             recording, prepared["preprocessing_config"]
         )
+        sh_raw = prepared.get("blanking_shared_periods") or []
+        loc_raw = prepared.get("blanking_local_periods_by_col") or {}
+        if sh_raw or loc_raw:
+            from .preprocessing import wrap_tapered_blanking_recording
+
+            sh_arr = (
+                np.asarray(sh_raw, dtype=np.int64).reshape(-1, 2)
+                if sh_raw
+                else np.empty((0, 2), dtype=np.int64)
+            )
+            loc_map = {
+                int(col): np.asarray(periods, dtype=np.int64).reshape(-1, 2)
+                for col, periods in loc_raw.items()
+                if periods
+            }
+            recording = wrap_tapered_blanking_recording(
+                recording,
+                shared_periods=sh_arr,
+                local_periods_by_col=loc_map,
+                taper_ms=0.0,
+                bridge_mode="zero",
+            )
     if sorter_name not in ss.installed_sorters():
         raise RuntimeError(f"Sorter {sorter_name!r} is not installed")
     params = dict(sorting_config.get("sorter_params", {}).get(sorter_name, {}))

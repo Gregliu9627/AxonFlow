@@ -160,6 +160,9 @@ def compute_sampled_qc(
         reader_kwargs=qc_config.get("reader_kwargs"),
     )
     fs = float(recording.sampling_frequency)
+    n_total_frames = int(recording.get_num_frames())
+    if n_total_frames <= 0:
+        raise ValueError(f"Recording {recording_id!r} has 0 frames; cannot compute sampled QC")
     duration_s = recording.get_total_duration()
     chunk_s = float(qc_config["chunk_duration_s"])
     starts = choose_qc_chunks(
@@ -176,7 +179,6 @@ def compute_sampled_qc(
             sub_p = sub_p.loc[sub_p["recording_id"].astype(str) == str(recording_id)]
         t_col = "pulse_time_s" if "pulse_time_s" in sub_p.columns else ("time_s" if "time_s" in sub_p.columns else None)
         if t_col is not None and not sub_p.empty:
-            n_total_frames = int(recording.get_num_frames())
             for row_p in sub_p.to_dict(orient="records"):
                 tp = float(row_p[t_col])
                 if not np.isfinite(tp):
@@ -187,6 +189,13 @@ def compute_sampled_qc(
                 pf1 = min(n_total_frames, int(np.ceil((tp + b_post_s) * fs)))
                 if pf1 > pf0:
                     pulse_frame_spans.append((pf0, pf1))
+                p_dur_ms = float(row_p.get("pulse_duration_ms", 0.0) or 0.0)
+                if np.isfinite(p_dur_ms) and p_dur_ms > 0.0:
+                    t_off = tp + p_dur_ms / 1000.0
+                    of0 = max(0, int(np.floor((t_off - b_pre_s) * fs)))
+                    of1 = min(n_total_frames, int(np.ceil((t_off + b_post_s) * fs)))
+                    if of1 > of0:
+                        pulse_frame_spans.append((of0, of1))
             pulse_frame_spans.sort()
     adc_min = qc_config.get("adc_min_count")
     adc_max = qc_config.get("adc_max_count")
@@ -195,10 +204,13 @@ def compute_sampled_qc(
     chunk_frames = max(2, int(round(chunk_s * fs)))
     metric_chunks: dict[str, list[np.ndarray]] = {}
     chunk_rows: list[dict[str, Any]] = []
+    skipped_pulse_chunks: list[tuple[int, int, int, np.ndarray]] = []
 
     for chunk_index, start_s in enumerate(starts):
         start_frame = int(round(start_s * fs))
-        stop_frame = min(recording.get_num_frames(), start_frame + chunk_frames)
+        stop_frame = min(n_total_frames, start_frame + chunk_frames)
+        if stop_frame <= start_frame:
+            continue
         traces = recording.get_traces(
             start_frame=start_frame,
             end_frame=stop_frame,
@@ -218,6 +230,9 @@ def compute_sampled_qc(
                     km[lo:hi] = False
             if int(np.count_nonzero(km)) >= 64:
                 keep_mask = km
+            else:
+                skipped_pulse_chunks.append((chunk_index, start_frame, stop_frame, traces))
+                continue
         metrics = _channel_metrics(
             traces, adc_min=adc_min, adc_max=adc_max, fs=fs, keep_mask=keep_mask
         )
@@ -240,6 +255,30 @@ def compute_sampled_qc(
                 "max_saturation_fraction": float(np.max(metrics["saturation_fraction"])),
             }
         )
+
+    if not metric_chunks and skipped_pulse_chunks:
+        for chunk_index, start_frame, stop_frame, traces in skipped_pulse_chunks:
+            metrics = _channel_metrics(
+                traces, adc_min=adc_min, adc_max=adc_max, fs=fs, keep_mask=None
+            )
+            for name, values in metrics.items():
+                metric_chunks.setdefault(name, []).append(values)
+            common_median = np.median(traces.astype(np.float64), axis=1)
+            common_median -= np.median(common_median)
+            chunk_rows.append(
+                {
+                    "recording_id": recording_id,
+                    "chunk_index": chunk_index,
+                    "start_s": start_frame / fs,
+                    "stop_s": stop_frame / fs,
+                    "n_frames": stop_frame - start_frame,
+                    "common_median_rms_count": float(np.sqrt(np.mean(common_median**2))),
+                    "channel_median_rms_count": float(np.median(metrics["rms_count"])),
+                    "channel_p95_rms_count": float(np.quantile(metrics["rms_count"], 0.95)),
+                    "median_saturation_fraction": float(np.median(metrics["saturation_fraction"])),
+                    "max_saturation_fraction": float(np.max(metrics["saturation_fraction"])),
+                }
+            )
 
     aggregate = {
         name: np.median(np.stack(chunks, axis=0), axis=0) for name, chunks in metric_chunks.items()

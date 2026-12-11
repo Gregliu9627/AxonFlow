@@ -79,7 +79,7 @@ preprocessing:
   common_reference: median
   common_reference_scope: global
   silence_artifacts: true
-  silence_mode: zeros
+  native_silence_bridge_mode: local_bridge
   silence_taper_ms: 3.0
   local_mask_scope: per_channel
   stim_blank_before_ms: 0.2
@@ -584,7 +584,7 @@ lfp_pac:
   # Dropped at both ends of every filtered window (filter/Hilbert edges).
   edge_trim_s: 2.0
   # Below this much analyzed signal an event is reported as not estimable.
-  min_total_s: 60.0
+  min_total_s: 56.0
   # Bounds runtime on long phases: windows are sampled evenly through the event.
   max_windows_per_event: 20
   random_seed: 20260715

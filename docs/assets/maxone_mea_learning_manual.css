@@ -2,15 +2,15 @@
   size: A4;
   margin: 18mm 17mm 19mm 18mm;
   @top-right {
-    content: "maxone-mea-analysis 学习手册";
+    content: "AxonFlow Learning Manual";
     color: #7a8494;
-    font-family: "Noto Sans CJK SC";
+    font-family: "Inter", "DejaVu Sans", "Segoe UI", sans-serif;
     font-size: 8.5pt;
   }
   @bottom-center {
     content: counter(page);
     color: #7a8494;
-    font-family: "Noto Sans CJK SC";
+    font-family: "Inter", "DejaVu Sans", "Segoe UI", sans-serif;
     font-size: 8.5pt;
   }
 }
@@ -25,15 +25,15 @@
   size: A4 landscape;
   margin: 13mm 15mm 14mm 15mm;
   @top-right {
-    content: "maxone-mea-analysis 学习手册";
+    content: "AxonFlow Learning Manual";
     color: #7a8494;
-    font-family: "Noto Sans CJK SC";
+    font-family: "Inter", "DejaVu Sans", "Segoe UI", sans-serif;
     font-size: 8.5pt;
   }
   @bottom-center {
     content: counter(page);
     color: #7a8494;
-    font-family: "Noto Sans CJK SC";
+    font-family: "Inter", "DejaVu Sans", "Segoe UI", sans-serif;
     font-size: 8.5pt;
   }
 }
@@ -46,7 +46,7 @@ html {
 }
 
 body {
-  font-family: "Noto Serif CJK SC", "Noto Serif CJK TC", serif;
+  font-family: "Georgia", "DejaVu Serif", "Noto Serif", serif;
   margin: 0;
   max-width: none;
 }

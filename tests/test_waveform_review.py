@@ -252,7 +252,7 @@ def test_render_review_html_is_self_contained_and_states_the_semantics() -> None
     assert "<img" not in html and "base64" not in html
     assert "http://" not in html and "https://" not in html
     assert '"key":"r1|1"' in html
-    assert "未标记的单元默认审核通过" in html
+    assert "Unmarked units pass curation by default" in html
     assert "manual_decision" in html
 
 

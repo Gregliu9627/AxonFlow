@@ -44,6 +44,7 @@ __all__ = [
     "MANUAL_CURATION_MANIFEST_NAME",
     "AUTOMATIC_METRICS_NAME",
     "CURATED_METRICS_NAME",
+    "EFFECTIVE_CHANNEL_QC_NAME",
     "RECORDINGS_DIRNAME",
     "GROUP_DIRNAME",
     "SPIKES_DIRNAME",
@@ -191,7 +192,7 @@ class ProjectLayout:
 
     @property
     def recording_root(self) -> Path:
-        return Path(self.derivatives) / RECORDINGS_DIRNAME / self.recording
+        return Path(self.derivatives) / RECORDINGS_DIRNAME / safe_name(self.recording, "recording id")
 
     @property
     def qc(self) -> Path:
@@ -315,7 +316,9 @@ def list_recording_ids(derivatives: Path | str) -> list[str]:
     root = Path(derivatives) / RECORDINGS_DIRNAME
     if not root.is_dir():
         return []
-    return sorted(child.name for child in root.iterdir() if child.is_dir())
+    return sorted(
+        child.name for child in root.iterdir() if child.is_dir() and not child.name.startswith(".")
+    )
 
 
 def detect_sorter(derivatives: Path | str, recording: object | None = None) -> str:
@@ -332,7 +335,9 @@ def detect_sorter(derivatives: Path | str, recording: object | None = None) -> s
         if spikes.is_dir():
             # A sorter tree that only holds sorting/ is a comparison sorter;
             # prefer trees that carry downstream analyses when they exist.
-            found.update(child.name for child in spikes.iterdir() if child.is_dir())
+            found.update(
+                child.name for child in spikes.iterdir() if child.is_dir() and not child.name.startswith(".")
+            )
     if not found:
         raise SystemExit(
             f"no sorter directory under {root / RECORDINGS_DIRNAME}/<recording>/"

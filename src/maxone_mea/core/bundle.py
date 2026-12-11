@@ -22,6 +22,7 @@ import pandas as pd
 
 from .. import __version__
 from ..contracts import read_table, validate_analysis_contracts
+from ..intervals import normalize_id_series
 from ..paths import (
     AUTOMATIC_METRICS_NAME,
     EFFECTIVE_CHANNEL_QC_NAME,
@@ -77,6 +78,11 @@ class CanonicalMEABundle:
         )
         self.recordings: pd.DataFrame = read_table(rec_path)
         self.events: pd.DataFrame = read_table(ev_path)
+        for df_tbl in (self.recordings, self.events):
+            for id_col in ("recording_id", "event_id", "subject_id", "experimental_unit_id", "phase"):
+                if id_col in df_tbl.columns:
+                    col_s = df_tbl[id_col]
+                    df_tbl[id_col] = col_s.where(col_s.isna(), normalize_id_series(col_s))
         self._entries: dict[str, dict[str, Any]] = {
             str(rec_id): dict(info) for rec_id, info in lock_payload["recordings"].items()
         }
@@ -282,15 +288,15 @@ class CanonicalMEABundle:
 
         sorting_path = self._artifact_path(recording_id, "sorting")
         if sorting_path is not None and sorting_path.exists():
-            from ..sorting import load_saved_sorting
+            from ..sorting import extract_spike_frames_by_unit, load_saved_sorting
 
             sorting = load_saved_sorting(sorting_path)
             fs = float(sorting.sampling_frequency)
-            avail = {str(u): u for u in sorting.unit_ids}
+            frames_by_uid = extract_spike_frames_by_unit(sorting, wanted_unit_ids=roster)
             for uid in roster:
-                if uid in avail:
-                    frames = np.asarray(sorting.get_unit_spike_train(unit_id=avail[uid], segment_index=0), dtype=float)
-                    trains[uid] = np.sort(frames / fs)
+                frames = frames_by_uid.get(uid)
+                if frames is not None and len(frames) > 0:
+                    trains[uid] = frames.astype(float) / fs
             if clean_only:
                 trains = self._filter_trains_clean_only(recording_id, trains)
             return trains
@@ -779,10 +785,26 @@ def freeze_canonical_bundle(
         }
 
     # All validations passed: commit canonical metadata snapshots and atomic bundle_lock.json
+    def _atomic_write_csv(df_out: pd.DataFrame, target_path: Path) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd_c, tmp_c = tempfile.mkstemp(prefix=f".{target_path.name}.", dir=str(target_path.parent))
+        try:
+            with os.fdopen(fd_c, "w", encoding="utf-8", newline="") as fh_c:
+                df_out.to_csv(fh_c, index=False)
+                fh_c.flush()
+                os.fsync(fh_c.fileno())
+            os.replace(tmp_c, target_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_c)
+            except OSError:
+                pass
+            raise
+
     if rec_src != canon_rec.resolve():
-        recordings_df.to_csv(canon_rec, index=False)
+        _atomic_write_csv(recordings_df, canon_rec)
     if ev_src != canon_ev.resolve():
-        events_df.to_csv(canon_ev, index=False)
+        _atomic_write_csv(events_df, canon_ev)
 
     payload = {
         "schema_version": "2.0",

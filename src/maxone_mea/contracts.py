@@ -44,10 +44,18 @@ def read_table(path: str | Path) -> pd.DataFrame:
         "event_id",
         "subject_id",
         "experimental_unit_id",
+        "inference_unit_id",
+        "analysis_label",
+        "window_id",
+        "parent_event_id",
+        "challenge_event_id",
+        "donor_id",
         "slice_id",
         "animal_id",
         "unit_id",
         "unit_key",
+        "source_unit_id",
+        "target_unit_id",
         "channel_id",
         "main_channel_id",
         "extremum_channel_id",
@@ -55,7 +63,14 @@ def read_table(path: str | Path) -> pd.DataFrame:
         "train_id",
         "pulse_id",
         "group",
+        "group_a",
+        "group_b",
+        "reference_group",
+        "comparison_group",
+        "group_first",
+        "group_second",
         "treatment_arm",
+        "vehicle_arm",
         "condition",
         "phase",
     )
@@ -122,8 +137,10 @@ def validate_analysis_contracts(
         for column in columns:
             if (table[column].isna() | table[column].eq("")).any():
                 issues.append({"severity": "error", "scope": scope, "message": f"empty {column}"})
-    if recordings["recording_id"].duplicated().any():
-        duplicate = sorted(recordings.loc[recordings["recording_id"].duplicated(False), "recording_id"].unique())
+    valid_rec_ids = recordings["recording_id"].dropna()
+    valid_rec_ids = valid_rec_ids.loc[valid_rec_ids.ne("")]
+    if valid_rec_ids.duplicated().any():
+        duplicate = sorted(str(v) for v in valid_rec_ids.loc[valid_rec_ids.duplicated(False)].unique())
         issues.append({"severity": "error", "scope": "recordings", "message": f"duplicate recording_id: {duplicate}"})
     from .paths import safe_name
 
@@ -154,7 +171,12 @@ def validate_analysis_contracts(
         if not raw_item.strip():
             resolved_paths.append("")
             continue
-        parts = split_recording_paths(raw_item, base_dir=root)
+        try:
+            parts = split_recording_paths(raw_item, base_dir=root)
+        except ValueError as exc:
+            resolved_paths.append(raw_item)
+            issues.append({"severity": "error", "scope": "recordings", "message": f"invalid recording_path {raw_item!r}: {exc}"})
+            continue
         resolved_paths.append(";".join(str(p) for p in parts))
         if require_source_files:
             for source in parts:

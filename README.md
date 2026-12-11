@@ -1,87 +1,101 @@
 # AxonFlow
 
-**版本 2.0.6** · [变更日志](CHANGELOG.md) · [28 章中文学习手册源码](docs/parts/front.md)
+**Version 2.0.7** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
 
-以 **MaxWell MaxOne / MaxTwo 高密度微电极阵列（HD-MEA）** 离体脑片药理学与诱发响应实验为核心支持，同时通过 SpikeInterface 显式 `input.reader`（如 `nwb_recording`、`mcsraw`、`biocam`、`openephys`）兼容多平台胞外记录的**独立科研分析工具包**（CLI 同时支持 `axonflow` 与 `mea` 两个等价命令，Python 同时支持 `import axonflow` 与 `import maxone_mea`）。
+**AxonFlow** is a standalone, reproducible scientific toolkit for extracellular **MaxWell MaxOne / MaxTwo high-density microelectrode array (HD-MEA)** ex vivo slice pharmacology and evoked-response experiments, with explicit SpikeInterface `input.reader` extensibility (`nwb_recording`, `mcsraw`, `biocam`, `openephys`, etc.) across multi-platform extracellular recordings.
 
-无需手写几十份 YAML 配置，也无需记忆底层 23 个阶段参数：用 **1 张 Excel 实验登记表 + 9 条直观的 `mea` 命令**，即可完成从原始 `.raw.h5` 质控、漂移诊断、Kilosort4 全记录分选、强制人工波形审核，到标准药理/刺激挑战统计与英文论文 Methods 草稿生成的完整可溯源分析。
+- **PyPI package**: `axonflow-mea`
+- **CLI aliases**: `axonflow-mea`, `axonflow`, and `mea` (equivalent entry points)
+- **Python imports**: `import axonflow_mea`, `import axonflow`, and `import maxone_mea` (identical single-instance module namespace)
+
+No manual authoring of dozens of YAML configs or memorizing 23 low-level pipeline stages: with **1 Excel protocol sheet + 9 intuitive `mea` commands**, you can run end-to-end, hash-verified analysis from raw `.raw.h5` channel QC, drift auditing, full-recording Kilosort4 spike sorting, and mandatory human waveform curation to standard pharmacology/challenge statistics and an auto-populated Methods draft.
 
 ---
 
-## 一、环境安装与一键体检
+## 1. Installation & Environment Health Check
 
+### Option 1: Install directly from PyPI (recommended for standard & downstream analysis)
+```bash
+pip install axonflow-mea
+
+# Optional: also install Kilosort4 / MountainSort5 sorters
+# (for GPU sorting, install the matching CUDA build of PyTorch first)
+pip install "axonflow-mea[sorting]"
+```
+
+### Option 2: Reproduce the full GPU sorting environment via Conda (recommended for source development)
 ```bash
 conda env create -f environment.yml
 conda activate mea-analysis
 python -m pip install --no-deps -e .
 
-# 开跑前一键检查 Python、PyTorch CUDA GPU、Kilosort4 与磁盘剩余容量
+# One-command preflight check of Python, PyTorch CUDA GPU, Kilosort4, and free disk space
 mea doctor --dir ./my_study
 ```
 
 ---
 
-## 二、湿实验同学 5 步快速上手
+## 2. Five-Step Quickstart for Wet-Lab Researchers
 
-### 第 1 步：自动扫描 H5 并生成 Excel 实验登记表
+### Step 1: Scan raw H5 files and generate the Excel experiment sheet
 ```bash
 mea init --h5-dir /path/to/raw_h5 --out ./my_study --template washin-washout
 ```
-`--template` 可选：`washin-washout`（默认三段药理）、`dose-response`（浓度梯度）、`blocker-challenge`（抑制剂 + 电/光/高钾挑战）、`cohort-compare`（多组队列对比）。
+Available `--template` presets: `washin-washout` (default 3-phase pharmacology), `dose-response` (cumulative concentration series), `blocker-challenge` (antagonist + electrical/optogenetic or High-K+ challenge), and `cohort-compare` (multi-group comparison with Vehicle DiD).
 
-打开生成的 `./my_study/experiment_sheet.xlsx`：
-- **`Recordings` 表**：硬件采样率、真实总秒数、HPF 与预计缓存大小已自动填好；只需核对填写 `subject_id`（动物编号，同鼠多张切片填同一动物号）、`group`（如 `Sham` / `SNI`）和 `treatment_arm`（如 `Vehicle` / `Drug`）。
-- **`Phases` 表**：填写各阶段 `role`、`condition` 与起止时间（推荐直接写秒数 `1200`、分钟 `20m` 或小时 `1.5h`，避免在未设为文本格式的 Excel 单元格中输入 `20:00` 被自动转为 20 小时；**最后一段终止时间直接填 `END` 即可自动精确对齐每条 H5 的真实结尾**）。
-- **`Pulses` 表（仅电刺激/光遗传实验需填）**：支持填单脉冲秒数、规律脉冲串（起止时间 + `frequency_hz` + `n_pulses`），或留空由程序自动从 H5 内置事件表读取。
+Open `./my_study/experiment_sheet.xlsx`:
+- **`Recordings` sheet**: Hardware sampling rate, exact duration in seconds, hardware HPF, and estimated cache footprint are pre-populated automatically; verify `subject_id` (animal/donor ID — assign the same `subject_id` to multiple slices from the same animal), `group` (e.g., `Sham` / `SNI`), and `treatment_arm` (e.g., `Vehicle` / `Drug`).
+- **`Phases` sheet**: Specify `role`, `condition`, and start/stop times for each phase (prefer seconds such as `1200`, minutes `20m`, or hours `1.5h` so Excel does not auto-convert unformatted `20:00` cells into 20 hours; **use `END` as the final stop time to snap automatically to each H5 file's exact recording end**).
+- **`Pulses` sheet (electrical / optogenetic stimulation only)**: Enter explicit pulse timestamps, regular pulse trains (start/stop + `frequency_hz` + `n_pulses`), or leave blank to auto-read MaxWell H5 hardware events.
 
-### 第 2 步：运行几分钟预检并查看中文质控/漂移报告
+### Step 2: Run fast precheck and inspect the offline QC & drift report
 ```bash
 mea precheck ./my_study
 ```
-自动完成采样初筛 QC、全时程两阶段闭环坏通道降级、长时程 MUA/幅值漂移诊断、电极级 MUA 与合规 LFP（仅硬件 HPF $\le 5\text{ Hz}$ 记录产出），并生成单文件离线 **`derivatives/qc_report.html`**。在启动数小时 GPU 分选前先打开该网页确认：
-1. 好通道数量与局部高频饱和通道是否已自动降级剔除；
-2. 右侧微图是否存在 **Z 轴贴壁松弛告警（`Z_AXIS_COUPLING_DECAY`）**；
-3. 非饱和跨通道大事件属于真实生物 Network Burst 还是灌流伪迹。
+Automatically performs sampled initial channel QC, full-recording two-stage closed-loop bad-channel demotion, longitudinal MUA/amplitude drift diagnosis, electrode-level MUA, and hardware-gated LFP (only for recordings with hardware HPF $\le 5\text{ Hz}$), producing a self-contained offline **`derivatives/qc_report.html`**. Before launching multi-hour GPU sorting, open this report to verify:
+1. Good-channel counts and whether chronically saturating/drifting electrodes were demoted cleanly;
+2. Whether the inline sparkline flags **Z-axis tissue-coupling decay (`Z_AXIS_COUPLING_DECAY`)**;
+3. Whether non-saturating cross-channel common-mode events correspond to biological network bursts or perfusion/mechanical artifacts.
 
-### 第 3 步：全记录一次 Spike Sorting 与人工波形审核
+### Step 3: Full-recording Spike Sorting and mandatory human waveform review
 ```bash
 mea upstream ./my_study
 ```
-整段记录一次分选以保持跨条件神经元身份连续。运行结束后在浏览器打开终端提示的 `spike_waveform_review.html`（默认全部保留，**点击异常波形卡片标记剔除**），点击下载审核 CSV 后签字锁定标准中间数据包：
+Sorts the entire recording in a single pass to preserve neuron identity across experimental phases. Once complete, open the `spike_waveform_review.html` path printed in the terminal (all candidate units pass by default — **click abnormal waveform cards to mark them for deletion**), download the signed review CSV, and freeze the canonical intermediate bundle:
 ```bash
 mea resume ./my_study --review-csv ~/Downloads/manual_waveform_review.csv
 ```
 
-### 第 4 步：秒级运行 4 大标准下游模板
-标准数据包（`bundle_lock.json`）锁定后，下游分析完全在 CPU 上秒级运行，可反复切换无需重跑分选：
+### Step 4: Run four standard downstream recipes in seconds on CPU
+Once `bundle_lock.json` is frozen, downstream statistical analyses execute in seconds on CPU and can be re-run freely without re-sorting:
 ```bash
-# 1. 经典给药-洗脱（默认 `--no-detrend` 保留真实持久药效并执行末端高钾存活核验；若存在漂移可显式加 `--detrend`）
+# 1. Classic washin-washout (default `--no-detrend` preserves sustained drug effects and audits terminal High-K+ viability; pass `--detrend` when rundown correction is needed)
 mea analyze ./my_study --recipe washin-washout
 
-# 2. 累积多浓度量效曲线
+# 2. Cumulative multi-concentration dose-response curve (3PL Hill fit + monotonic trend)
 mea analyze ./my_study --recipe dose-response
 
-# 3. 抑制剂预处理 + 电/光脉冲诱发阻断 或 高钾去极化挑战（自动识别子模式）
+# 3. Blocker pretreatment + electrical/optogenetic evoked pulses OR High-K+ depolarizing challenge (submode auto-detected)
 mea analyze ./my_study --recipe blocker-challenge
 
-# 4. 双组/多组队列基线对比 + 同时程溶剂对照组双差分（Vehicle DiD）
+# 4. Two-/multi-group baseline cohort comparison + time-matched Vehicle Difference-in-Differences (DiD)
 mea analyze ./my_study --recipe cohort-compare --vehicle-arm Vehicle
 ```
 
-### 第 5 步：生成结题报告、英文 Methods 草稿与安全释放大缓存
+### Step 5: Generate the project summary report, Methods draft, and safely reclaim cache space
 ```bash
-mea status ./my_study              # 随时查看队列各记录进度与红黄灯
-mea report ./my_study              # 生成 summary_report.html 与填入实测参数的 methods_draft.md
-mea clean ./my_study               # 先预览可回收的 prepared_ap/recording.dat 大小
-mea clean ./my_study --apply       # 验证 bundle_lock.json 存在后安全释放数百 GB 缓存
+mea status ./my_study              # Check per-recording pipeline progress and traffic-light status
+mea report ./my_study              # Generate summary_report.html and auto-populated methods_draft.md
+mea clean ./my_study               # Preview reclaimable prepared_ap/recording.dat disk usage
+mea clean ./my_study --apply       # Safely delete hundreds of GB of sorting caches after verifying bundle_lock.json
 ```
 
 ---
 
-## 三、核心科学保障（内置不可绕过的防错机制）
+## 3. Core Scientific Safeguards (Built-In Non-Bypassable Guardrails)
 
-1. **两阶段闭环通道 QC**：全时程扫描自动将局部间歇饱和 $>0.5\%$ 或持续噪声漂移的个别坏电极回退剔除，避免单个不稳定电极抹掉全脑片公共干净时间；掩膜边界施加 `3 ms` 余弦过渡窗消除滤波振铃。
-2. **长时程 MUA 下滑机制拆解**：联合追踪背景底噪 `MAD(t)`、`-4σ/-5σ/-6σ` 离线 MUA 与峰值幅度/半峰宽，明确区分 **Z 轴贴壁松弛（假性跌破固定阈值）** 与 **真实生理 Rundown / 药理抑制**。
-3. **电/光脉冲与高钾去极化保护**：已知脉冲豁免 `[-1, +5] ms` 饱和外扩，在零相位带通滤波前对 `[-0.2, +1.5] ms` 做平滑桥接插值，完整保住 `2–50 ms` 突触诱发响应；高钾挑战期自动按基线锚定评估单元在线率与幅值稳定性，防止去极化阻滞真神经元被误剔除。
-4. **分频段参考与 LFP 硬门控**：AP 频段采用全局中位数参考（CMR）；LFP 严格限制在连续流且硬件高通 $\le 5\text{ Hz}$ 的记录上运行，并支持片外安静液体电极参考（`off_tissue`）与局部环状参考（`local_annulus`），防止全局参考抵消全脑片同步慢波。
-5. **严禁伪重复与基线污染**：所有下游检验强制聚合至独立动物（`subject_id`）或独立切片层级，严禁拿神经元/电极数充当生物学样本量 $N$；$N < 6$ 时仅输出效应量并标记 `descriptive_underpowered`。
+1. **Two-Stage Closed-Loop Channel QC**: Full-recording scanning automatically demotes individual electrodes with chronic intermittent saturation ($>0.5\%$) or persistent noise drift so a single unstable channel never erases the shared clean exposure of the entire slice; mask boundaries apply a `3 ms` cosine taper to suppress filter ringing.
+2. **Longitudinal MUA Decline Decomposition**: Jointly tracks background noise `MAD(t)`, `-4σ / -5σ / -6σ` offline MUA, and spike amplitude/half-width to distinguish **Z-axis tissue-coupling decay (threshold-crossing artifact)** from **true physiological rundown or pharmacological suppression**.
+3. **Electrical/Optogenetic Pulse & High-K+ Depolarization Protection**: Known stimulus pulses are exempted from `[-1, +5] ms` saturation expansion and bridged smoothly over `[-0.2, +1.5] ms` prior to zero-phase bandpass filtering, preserving `2–50 ms` synaptic evoked responses; depolarizing High-K+ windows use baseline-anchored presence and amplitude stability metrics so real neurons entering depolarization block are never falsely discarded.
+4. **Band-Specific Referencing & Hard LFP Gate**: AP band uses global common median referencing (CMR); standard LFP is strictly gated to continuous recordings with hardware HPF $\le 5\text{ Hz}$ and supports quiet off-tissue fluid referencing (`off_tissue`) and local annulus referencing (`local_annulus`) to avoid cancelling whole-slice slow oscillations.
+5. **Anti-Pseudoreplication & Baseline Integrity**: All downstream inferential tests aggregate strictly to independent animals (`subject_id`) or independent slices (`experimental_unit_id`) — never treating neurons or electrodes as independent biological replicates $N$. Underpowered cells ($N < 6$) report descriptive effect sizes tagged `descriptive_underpowered` without emitting misleading p-values.

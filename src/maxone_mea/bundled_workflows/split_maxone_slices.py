@@ -13,7 +13,7 @@ import pandas as pd
 from maxone_mea.contracts import read_table
 
 from maxone_mea.config import load_config
-from maxone_mea.io import read_mapping
+from maxone_mea.io import extract_well_rec, read_mapping
 from maxone_mea.paths import AUTOMATIC_METRICS_NAME, ProjectLayout
 from maxone_mea.network import detect_network_bursts, summarize_network
 from maxone_mea.provenance import write_run_manifest
@@ -143,35 +143,40 @@ def _rate_contrasts(
     pairs = _phase_contrast_pairs(list(pivot.columns), events)
     rows: list[dict[str, object]] = []
     for reference, comparison in pairs:
-        reference_rate = pivot[reference]
-        comparison_rate = pivot[comparison]
-        difference = comparison_rate - reference_rate
-        nonzero = reference_rate > 0
-        mean_change = _percent_change(
-            float(comparison_rate.mean()), float(reference_rate.mean())
-        )
-        median_change = _percent_change(
-            float(comparison_rate.median()), float(reference_rate.median())
-        )
+        reference_rate = pd.to_numeric(pivot[reference], errors="coerce")
+        comparison_rate = pd.to_numeric(pivot[comparison], errors="coerce")
+        finite_pair = reference_rate.notna() & comparison_rate.notna()
+        ref_v = reference_rate.loc[finite_pair]
+        comp_v = comparison_rate.loc[finite_pair]
+        difference = comp_v - ref_v
+        nonzero = finite_pair & (reference_rate > 0)
+        mean_ref = float(ref_v.mean()) if not ref_v.empty else float("nan")
+        mean_comp = float(comp_v.mean()) if not comp_v.empty else float("nan")
+        median_ref = float(ref_v.median()) if not ref_v.empty else float("nan")
+        median_comp = float(comp_v.median()) if not comp_v.empty else float("nan")
+        mean_change = _percent_change(mean_comp, mean_ref)
+        median_change = _percent_change(median_comp, median_ref)
         rows.append(
             {
                 "slice_side": slice_side,
                 "signal": signal,
                 "reference": reference,
                 "comparison": comparison,
-                "n_entities": len(pivot),
-                "mean_reference_rate_hz": float(reference_rate.mean()),
-                "mean_comparison_rate_hz": float(comparison_rate.mean()),
+                "n_entities": int(len(ref_v)),
+                "mean_reference_rate_hz": mean_ref,
+                "mean_comparison_rate_hz": mean_comp,
                 "mean_rate_change_percent": mean_change,
                 "median_rate_change_percent": median_change,
                 # Percent change against a zero/near-zero reference is
                 # undefined and reported as NaN; these flags say so explicitly.
                 "mean_rate_change_percent_defined": bool(np.isfinite(mean_change)),
                 "median_rate_change_percent_defined": bool(np.isfinite(median_change)),
-                "fraction_decreased": float((difference < 0).mean()),
-                "fraction_increased": float((difference > 0).mean()),
-                "median_ratio_nonzero_reference": float(
-                    (comparison_rate[nonzero] / reference_rate[nonzero]).median()
+                "fraction_decreased": float((difference < 0).mean()) if not difference.empty else float("nan"),
+                "fraction_increased": float((difference > 0).mean()) if not difference.empty else float("nan"),
+                "median_ratio_nonzero_reference": (
+                    float((comparison_rate[nonzero] / reference_rate[nonzero]).median())
+                    if nonzero.any()
+                    else float("nan")
                 ),
             }
         )
@@ -187,8 +192,13 @@ def main() -> int:
     boundary = ElectrodeBoundary(args.top_electrode, args.bottom_electrode)
     config = load_config(args.config)
     events = read_table(args.events)
+    if "recording_id" in events.columns:
+        events = events.loc[events["recording_id"].astype(str) == str(args.recording_id)].copy()
+    if events.empty:
+        raise ValueError(f"events table has no rows for recording_id={args.recording_id!r}")
 
-    channel_map = annotate_channel_sides(read_mapping(args.recording), boundary)
+    well, rec = extract_well_rec(config.get("input", {}).get("reader_kwargs"))
+    channel_map = annotate_channel_sides(read_mapping(args.recording, well=well, rec=rec), boundary)
     eff_qc_path = LAYOUT.artifacts / "channel_qc_effective.parquet"
     qc_path = eff_qc_path if eff_qc_path.is_file() else (LAYOUT.qc / "channel_qc.parquet")
     qc = pd.read_parquet(qc_path)
@@ -220,6 +230,12 @@ def main() -> int:
     curated_unit_ids = set(quality.loc[curated_tier_mask, "unit_id"].astype(str))
 
     waveforms = pd.read_parquet(LAYOUT.sua / "putative_waveform_classes.parquet")
+    waveforms["unit_id"] = waveforms["unit_id"].astype(str)
+    tier_cols = [c for c in ("quality_tier", "quality_tier_enhanced") if c in quality.columns and c in waveforms.columns]
+    if tier_cols:
+        q_idx = quality.set_index("unit_id")[tier_cols].reindex(waveforms["unit_id"])
+        for col in tier_cols:
+            waveforms[col] = np.where(q_idx[col].notna().to_numpy(), q_idx[col].to_numpy(), waveforms[col].to_numpy())
     unit_map = annotate_unit_sides(waveforms, channel_map, boundary)
     all_units_agree = bool(unit_map["side_assignment_agrees"].all())
     disagreeing_units = unit_map.loc[~unit_map["side_assignment_agrees"]].copy()
@@ -272,6 +288,45 @@ def main() -> int:
         if bad_path.is_file()
         else pd.DataFrame(columns=["recording_id", "start_s", "stop_s"])
     )
+    pulses_path: Path | None = None
+    for cand in (
+        LAYOUT.artifacts.parent / "pulses" / "stim_pulses.parquet",
+        LAYOUT.artifacts / "stim_pulses.parquet",
+        LAYOUT.metadata / "pulses.csv",
+    ):
+        if cand.is_file():
+            pulses_path = cand
+            break
+    pulses_df = read_table(pulses_path) if pulses_path is not None else None
+    sorting_duration_s: float | None = None
+    sorting_summary_path = LAYOUT.sorting / "sorting_summary.json"
+    if sorting_summary_path.is_file():
+        ss_payload = json.loads(sorting_summary_path.read_text(encoding="utf-8"))
+        for dur_key in ("duration_s", "total_duration_s", "sorting_duration_s"):
+            raw_dur = ss_payload.get(dur_key)
+            if raw_dur is not None:
+                try:
+                    cand_dur = float(raw_dur)
+                    if np.isfinite(cand_dur) and cand_dur > 0:
+                        sorting_duration_s = cand_dur
+                        break
+                except (TypeError, ValueError):
+                    pass
+    if sorting_duration_s is None and "sorting_duration_s" in sorted_spikes.columns and not sorted_spikes.empty:
+        dur_vals = pd.to_numeric(sorted_spikes["sorting_duration_s"], errors="coerce").dropna()
+        if not dur_vals.empty and np.isfinite(float(dur_vals.max())) and float(dur_vals.max()) > 0:
+            sorting_duration_s = float(dur_vals.max())
+    if sorting_duration_s is not None:
+        events["start_s"] = pd.to_numeric(events["start_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
+        events["stop_s"] = pd.to_numeric(events["stop_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
+    duplicate_flagged_units: set[str] = set()
+    if "duplicate_candidate_exclude" in quality.columns:
+        dup_mask = quality["duplicate_candidate_exclude"].fillna(False).astype(bool)
+        duplicate_flagged_units = set(quality.loc[dup_mask, "unit_id"].astype(str))
 
     if has_vendor_mua:
         vendor_rates["channel_id"] = vendor_rates["channel_id"].astype(str)
@@ -358,6 +413,13 @@ def main() -> int:
                 side_bins["n_spikes"] / side_bins["valid_duration_s"],
                 np.nan,
             )
+            n_good_side = int(side_qc["is_good"].fillna(False).astype(bool).sum())
+            if "mean_channel_rate_hz" in side_bins.columns or n_good_side >= 0:
+                side_bins["mean_channel_rate_hz"] = np.where(
+                    (side_bins["valid_duration_s"] > 0) & (n_good_side > 0),
+                    side_bins["population_rate_hz"] / max(n_good_side, 1),
+                    np.nan,
+                )
             _write_table(side_bins, side_dir / "vendor_population_rate_1s.parquet")
         else:
             side_vendor_rates = pd.DataFrame()
@@ -369,34 +431,56 @@ def main() -> int:
         if has_vendor_mua and not side_vendor_rates.empty:
             mua_summary = _phase_rate_summary(
                 side_vendor_rates, "channel_id", events, "mua"
-            ).drop(columns="valid_duration_s")
+            ).rename(columns={"valid_duration_s": "_mua_valid_duration_s"})
             combined = mua_summary.merge(
                 sua_summary,
                 on=["recording_id", "event_id", "condition", "phase"],
                 how="outer",
                 validate="one_to_one",
             )
+            combined["valid_duration_s"] = combined["valid_duration_s"].combine_first(
+                combined["_mua_valid_duration_s"]
+            )
+            combined = combined.drop(columns=["_mua_valid_duration_s"])
         else:
             combined = sua_summary.copy()
 
         if has_network:
+            side_dup_excl = (
+                duplicate_flagged_units & side_units_curated
+                if len(side_units_curated - duplicate_flagged_units) > 0
+                else set()
+            )
             if not all_edges.empty:
                 side_edges = all_edges.loc[
                     (all_edges["source_slice_side"] == side)
                     & (all_edges["target_slice_side"] == side)
                 ].drop(columns=["source_slice_side", "target_slice_side"])
+                if side_dup_excl:
+                    side_edges = side_edges.loc[
+                        ~(
+                            side_edges["source"].isin(side_dup_excl)
+                            | side_edges["target"].isin(side_dup_excl)
+                        )
+                    ].copy()
             else:
                 side_edges = all_edges.copy()
             # n_nodes_universe is the edge computation's own eligible-node universe
             # and must survive the split unchanged; the curated-SUA cohort size is
             # a different count and gets its own column.
             side_edges["n_curated_side_units"] = len(side_units_curated)
+            side_spikes_net = (
+                side_sorted_spikes.loc[~side_sorted_spikes["unit_id"].isin(side_dup_excl)].copy()
+                if side_dup_excl
+                else side_sorted_spikes
+            )
             side_bursts = detect_network_bursts(
-                side_sorted_spikes,
+                side_spikes_net,
                 events,
                 config["network"],
                 node_column="unit_id",
                 bad_intervals=bad_intervals,
+                pulses=pulses_df,
             )
             network_summary, node_metrics = summarize_network(
                 side_edges,
@@ -404,6 +488,7 @@ def main() -> int:
                 descriptive_threshold=float(config["network"]["descriptive_edge_threshold"]),
                 events=events,
                 bad_intervals=bad_intervals,
+                pulses=pulses_df,
             )
             _write_table(side_edges, side_dir / "sttc_edges.parquet")
             _write_table(side_bursts, side_dir / "network_bursts.parquet")
@@ -412,7 +497,7 @@ def main() -> int:
             combined = combined.merge(
                 network_summary,
                 on=["recording_id", "event_id", "condition"],
-                how="left",
+                how="outer",
                 validate="one_to_one",
                 suffixes=("", "_network"),
             )
@@ -453,31 +538,52 @@ def main() -> int:
         cross = all_edges.loc[
             all_edges["source_slice_side"] != all_edges["target_slice_side"]
         ].copy()
-        cross_summary = (
-            cross.groupby(["recording_id", "event_id", "condition"], observed=True)
-            .apply(
-                lambda group: pd.Series(
-                    {
-                        "n_cross_slice_pairs": len(group),
-                        "n_estimable_pairs": int(group["value"].notna().sum()),
-                        "mean_sttc": float(group["value"].mean()),
-                        "median_sttc": float(group["value"].median()),
-                        "sttc_q95": float(group["value"].quantile(0.95)),
-                        "sttc_q99": float(group["value"].quantile(0.99)),
-                        "n_edges_at_0_05": int((group["value"] >= 0.05).sum()),
-                    }
-                ),
-                include_groups=False,
+        if cross.empty:
+            cross_summary = pd.DataFrame(
+                {
+                    "recording_id": pd.Series(dtype="object"),
+                    "event_id": pd.Series(dtype="object"),
+                    "condition": pd.Series(dtype="object"),
+                    "n_cross_slice_pairs": pd.Series(dtype="int64"),
+                    "n_estimable_pairs": pd.Series(dtype="int64"),
+                    "mean_sttc": pd.Series(dtype="float64"),
+                    "median_sttc": pd.Series(dtype="float64"),
+                    "sttc_q95": pd.Series(dtype="float64"),
+                    "sttc_q99": pd.Series(dtype="float64"),
+                    "n_edges_at_0_05": pd.Series(dtype="int64"),
+                }
             )
-            .reset_index()
-        )
+        else:
+            cross_summary = (
+                cross.groupby(["recording_id", "event_id", "condition"], observed=True)
+                .apply(
+                    lambda group: pd.Series(
+                        {
+                            "n_cross_slice_pairs": len(group),
+                            "n_estimable_pairs": int(group["value"].notna().sum()),
+                            "mean_sttc": float(group["value"].mean()),
+                            "median_sttc": float(group["value"].median()),
+                            "sttc_q95": float(group["value"].quantile(0.95)),
+                            "sttc_q99": float(group["value"].quantile(0.99)),
+                            "n_edges_at_0_05": int((group["value"] >= 0.05).sum()),
+                        }
+                    ),
+                    include_groups=False,
+                )
+                .reset_index()
+            )
         _write_table(cross_summary, args.output_dir / "cross_slice_sttc_summary.parquet", csv=True)
 
     curated_in_map = unit_map.loc[unit_map["unit_id"].astype(str).isin(curated_unit_ids)]
-    min_curated_dist = (
+    min_curated_dist: float | None = (
         float(curated_in_map["signed_x_distance_um"].abs().min())
         if not curated_in_map.empty
-        else float("nan")
+        else None
+    )
+    min_channel_dist: float | None = (
+        float(channel_map["signed_x_distance_um"].abs().min())
+        if not channel_map.empty
+        else None
     )
     report_fields = {
         "recording": str(args.recording.resolve()),
@@ -494,9 +600,7 @@ def main() -> int:
         "all_unit_side_assignment_agreement": all_units_agree,
         "on_side_disagreement": args.on_side_disagreement,
         "n_boundary_disagreement_units_excluded": len(excluded_unit_ids),
-        "minimum_absolute_channel_distance_to_boundary_um": float(
-            channel_map["signed_x_distance_um"].abs().min()
-        ),
+        "minimum_absolute_channel_distance_to_boundary_um": min_channel_dist,
         "minimum_absolute_curated_unit_distance_to_boundary_um": min_curated_dist,
         "side_counts": side_counts,
         "n_unassigned_vendor_spikes_without_routed_coordinates": len(
@@ -516,6 +620,8 @@ def main() -> int:
     ]
     if bad_path.is_file():
         manifest_inputs.append(bad_path)
+    if pulses_path is not None and pulses_path.is_file():
+        manifest_inputs.append(pulses_path)
     if has_vendor_mua:
         manifest_inputs.extend([vendor_rates_path, vendor_spikes_path, vendor_bins_path])
     if has_network:

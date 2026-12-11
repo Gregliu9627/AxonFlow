@@ -149,18 +149,18 @@ def input_fingerprint(path: str | Path) -> dict[str, Any]:
 # output. A stage is out of date when one of these differs from the
 # configuration it ran with, even if every input file is unchanged.
 STAGE_CONFIG_SECTIONS: dict[str, tuple[str, ...]] = {
-    "qc": ("qc", "input"),
-    "scan-artifacts": ("artifact_scan", "events", "input"),
-    "drift-audit": ("drift_audit", "input"),
-    "vendor-mua": ("vendor_mua",),
-    "lfp": ("lfp", "input"),
-    "lfp-pac": ("lfp", "lfp_pac", "input"),
-    "spike-field": ("lfp", "spike_field", "input"),
-    "prepare": ("preprocessing", "sorting", "input"),
-    "sort": ("preprocessing", "sorting", "input"),
+    "qc": ("qc", "artifact_scan", "preprocessing", "input"),
+    "scan-artifacts": ("artifact_scan", "preprocessing", "events", "input"),
+    "drift-audit": ("drift_audit", "artifact_scan", "input"),
+    "vendor-mua": ("vendor_mua", "input"),
+    "lfp": ("lfp", "artifact_scan", "input"),
+    "lfp-pac": ("lfp", "lfp_pac", "artifact_scan", "input"),
+    "spike-field": ("lfp", "spike_field", "artifact_scan", "input"),
+    "prepare": ("preprocessing", "artifact_scan", "sorting", "input"),
+    "sort": ("preprocessing", "artifact_scan", "sorting", "input"),
     "sort-prepared": ("sorting",),
     "compare-sorters": (),
-    "postprocess": ("preprocessing", "curation", "postprocessing", "waveform_clustering", "input"),
+    "postprocess": ("preprocessing", "artifact_scan", "curation", "postprocessing", "waveform_clustering", "input"),
     "export-waveform-review": ("waveform_review", "postprocessing"),
     "apply-waveform-curation": ("waveform_review",),
     "sua-detailed": ("activity_patterns", "waveform_clustering"),
@@ -313,6 +313,13 @@ def stale_manifest_inputs(manifest_path: str | Path) -> list[dict[str, str]]:
     problems: list[dict[str, str]] = []
     for input_path, expected in recorded.items():
         if not isinstance(expected, dict):
+            problems.append(
+                {
+                    "status": "unverifiable",
+                    "path": str(input_path),
+                    "reason": "malformed input fingerprint entry",
+                }
+            )
             continue
         current = input_fingerprint(input_path)
         if current.get("kind") == "missing":
@@ -399,7 +406,7 @@ def write_run_manifest(
                 if tok:
                     resolved_inputs.append(str(Path(tok).expanduser().resolve()))
         else:
-            resolved_inputs.append(str(Path(item).resolve()))
+            resolved_inputs.append(str(Path(item).expanduser().resolve()))
     resolved_inputs.extend(path for path in metadata_paths.values() if path not in resolved_inputs)
     payload = {
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -420,6 +427,7 @@ def write_run_manifest(
         "platform": platform.platform(),
         "packages": package_versions(
             [
+                "axonflow-mea",
                 "axonflow",
                 "mea-analysis-pipeline",
                 "numpy",

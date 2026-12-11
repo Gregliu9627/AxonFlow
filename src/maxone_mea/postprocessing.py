@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
 
 from .features import assign_quality_tiers
-from .intervals import bad_for_recording, mask_times_to_intervals, subtract_bad_intervals, total_interval_duration
+from .intervals import (
+    bad_for_recording,
+    mask_times_to_intervals,
+    pulse_blank_intervals,
+    subtract_bad_intervals,
+    total_interval_duration,
+)
 from .preprocessing import (
     apply_ap_signal_processing,
     build_ap_recording,
@@ -154,14 +160,23 @@ def analyze_sorting(
                 "amplitude_cutoff",
                 "total_duration_s",
                 "valid_duration_s",
+                "masked_fraction",
+                "n_spikes_in_bad_intervals",
                 "snr_valid_noise",
                 "isi_violations_ratio_valid_time",
                 "presence_ratio_valid_time",
                 "quality_tier",
+                "quality_tier_reason",
+                "passes_sua_strict",
+                "passes_sua_lenient",
                 "quality_tier_enhanced",
+                "quality_tier_enhanced_reason",
+                "tier_metric_basis",
                 "duplicate_candidate_exclude",
                 "duplicate_candidate_partner_count",
                 "duplicate_unevaluated_partner_count",
+                "split_drift_partner_count",
+                "duplicate_resolution_order",
             ]
         )
         empty_dups = pd.DataFrame(
@@ -184,6 +199,7 @@ def analyze_sorting(
                 "n_coincident_spikes",
                 "n_coincident_spikes_in_overlap",
                 "duplicate_candidate",
+                "split_drift_candidate",
                 "recommended_keep_unit_id",
                 "recommended_exclude_unit_id",
                 "final_excluded_unit_id",
@@ -214,6 +230,7 @@ def analyze_sorting(
         "sparsity_radius_um",
         "sparsity_spikes_per_unit",
         "random_spikes_per_unit",
+        "quality_metric_seed",
         "waveform_ms_before",
         "waveform_ms_after",
         "compute_spike_locations",
@@ -277,11 +294,13 @@ def analyze_sorting(
         if analyzer.get_extension(extension_name) is None:
             analyzer.compute(extension_name, **kwargs)
 
+    qm_seed = int(postprocessing_config.get("quality_metric_seed", 0))
     compute_if_missing(
         "random_spikes",
         max_spikes_per_unit=int(
             postprocessing_config.get("random_spikes_per_unit", 500)
         ),
+        seed=qm_seed,
     )
     compute_if_missing(
         "waveforms",
@@ -289,7 +308,7 @@ def analyze_sorting(
         ms_after=float(postprocessing_config.get("waveform_ms_after", 2.0)),
     )
     compute_if_missing("templates")
-    compute_if_missing("noise_levels")
+    compute_if_missing("noise_levels", seed=qm_seed)
     compute_if_missing("spike_amplitudes")
     compute_if_missing("unit_locations")
     if (
@@ -335,12 +354,32 @@ def analyze_sorting(
     # Do not materialize the full N x N correlogram tensor before curation.
     # With ~2,000 candidates it is multi-GB and mostly consists of rejected
     # pairs; curated pairwise structure is handled by the network stage.
+    qm_params: dict[str, Any] = {}
+    if hasattr(sqm, "get_default_qm_params"):
+        default_qm = sqm.get_default_qm_params()
+        isi_key = (
+            "isi_violation"
+            if "isi_violation" in default_qm
+            else ("isi_violations" if "isi_violations" in default_qm else None)
+        )
+        if isi_key is not None:
+            isi_cfg = dict(default_qm.get(isi_key) or {})
+            if "isi_threshold_ms" in isi_cfg:
+                isi_cfg["isi_threshold_ms"] = float(
+                    postprocessing_config.get("isi_violations_threshold_ms", 1.5)
+                )
+            if "min_isi_ms" in isi_cfg:
+                isi_cfg["min_isi_ms"] = float(
+                    postprocessing_config.get("isi_violations_min_ms", 0.0)
+                )
+            qm_params[isi_key] = isi_cfg
     metrics = sqm.compute_quality_metrics(
         analyzer,
+        qm_params=qm_params or None,
         skip_pc_metrics=not bool(
             postprocessing_config.get("compute_principal_components", True)
         ),
-        seed=int(postprocessing_config.get("quality_metric_seed", 0)),
+        seed=qm_seed,
     )
     metrics = metrics.reset_index().rename(columns={metrics.index.name or "index": "unit_id"})
     metrics["unit_id"] = metrics["unit_id"].astype(str)
@@ -408,6 +447,12 @@ def analyze_sorting(
                 }
         except Exception:
             spike_amplitudes_by_unit = {}
+    rec_channel_ids = [str(ch) for ch in recording.channel_ids]
+    unit_channels_map = {
+        str(uid): rec_channel_ids[int(ch_idx)]
+        for uid, ch_idx in extremum_channel_index_by_unit.items()
+        if 0 <= int(ch_idx) < len(rec_channel_ids)
+    }
     metrics = append_valid_time_quality_metrics(
         metrics,
         recording=recording,
@@ -422,6 +467,8 @@ def analyze_sorting(
         ),
         events=events,
         spike_amplitudes_by_unit=spike_amplitudes_by_unit or None,
+        pulses=pulses,
+        unit_channels=unit_channels_map or None,
     )
     metrics = assign_quality_tiers(metrics, curation_config)
     # Duplicate knobs are named ``duplicate_*`` in BOTH config blocks
@@ -475,9 +522,18 @@ def merged_valid_intervals(
     total_duration_s: float,
     bad_intervals: pd.DataFrame | None,
     recording_id: str,
+    *,
+    channel_ids: tuple[str, ...] | None = None,
+    pulses: pd.DataFrame | None = None,
 ) -> list[tuple[float, float]]:
     """Half-open artifact-free intervals covering [0, total_duration_s)."""
-    recording_bad = bad_for_recording(bad_intervals, recording_id)
+    recording_bad = bad_for_recording(bad_intervals, recording_id, channel_ids=channel_ids)
+    pulse_bad = pulse_blank_intervals(pulses, recording_id)
+    if not pulse_bad.empty:
+        parts = [pulse_bad]
+        if not recording_bad.empty:
+            parts.append(recording_bad.assign(recording_id=str(recording_id)))
+        recording_bad = bad_for_recording(pd.concat(parts, ignore_index=True), recording_id)
     return subtract_bad_intervals(0.0, float(total_duration_s), recording_bad)
 
 
@@ -565,6 +621,9 @@ def presence_ratio_valid_time(
     edges = np.arange(int(np.floor(total_duration_s / bin_duration_s)) + 1) * bin_duration_s
     if len(edges) < 2:
         return float("nan")
+    trailing_span = total_duration_s - float(edges[-1])
+    if trailing_span >= float(min_valid_bin_fraction) * float(bin_duration_s) - 1e-9:
+        edges = np.append(edges, total_duration_s)
     clean_times = spike_times_s[mask_times_to_intervals(spike_times_s, valid_intervals_s)]
     counts, _ = np.histogram(clean_times[clean_times < edges[-1]], bins=edges)
     included = occupied = 0
@@ -576,7 +635,7 @@ def presence_ratio_valid_time(
             max(0.0, min(right, stop) - max(left, start))
             for start, stop in valid_intervals_s
         )
-        if valid_overlap / span < float(min_valid_bin_fraction):
+        if valid_overlap < float(min_valid_bin_fraction) * float(bin_duration_s) - 1e-12:
             continue
         included += 1
         if count:
@@ -613,7 +672,7 @@ def resolve_curation_reference_intervals(
 
     role_col = ev["role"].astype(str).str.lower() if "role" in ev.columns else pd.Series("", index=ev.index)
     phase_col = ev["phase"].astype(str) if "phase" in ev.columns else ev["condition"].astype(str)
-    cond_col = ev["condition"].astype(str)
+    cond_col = ev["condition"].astype(str) if "condition" in ev.columns else phase_col
 
     if explicit_ref:
         ref_mask = phase_col.isin(explicit_ref) | cond_col.isin(explicit_ref)
@@ -729,17 +788,20 @@ def append_valid_time_quality_metrics(
     return_in_uV: bool = False,
     events: pd.DataFrame | None = None,
     spike_amplitudes_by_unit: dict[str, np.ndarray] | None = None,
+    pulses: pd.DataFrame | None = None,
+    unit_channels: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
     """Append valid-time (mask-aware) companion columns to a metrics table.
 
     New columns (SpikeInterface originals are left untouched):
 
     - ``total_duration_s`` / ``valid_duration_s`` / ``masked_fraction``:
-      per-recording time bookkeeping after merging the bad-interval mask.
+      per-unit (when channel-scoped masks apply) or per-recording time
+      bookkeeping after merging bad-interval and pulse-blank masks.
     - ``isi_violations_ratio_valid_time``: Hill's contamination ratio is
-      violations * T / (2 * N**2 * t_ref), linear in the observation duration
-      T.  Spikes only occur in valid time (masked spans are zeroed before
-      sorting), so replacing T = total_duration_s with valid_duration_s
+      violations * T / (2 * N**2 * (t_ref - t_min)), linear in the observation
+      duration T.  Spikes only occur in valid time (masked spans are zeroed
+      before sorting), so replacing T = total_duration_s with valid_duration_s
       rescales the SpikeInterface value by exactly valid/total.
     - ``snr_valid_noise``: the template extremum amplitude on the unit's main
       channel (matching SpikeInterface's ``snr`` numerator) divided by a noise
@@ -755,55 +817,108 @@ def append_valid_time_quality_metrics(
     fs = float(recording.sampling_frequency)
     total_duration_s = int(recording.get_num_frames()) / fs
     valid_intervals = merged_valid_intervals(
-        total_duration_s, bad_intervals, recording_id
+        total_duration_s, bad_intervals, recording_id, pulses=pulses
     )
     valid_duration_s = total_interval_duration(valid_intervals)
+    rec_ch_ids = [str(ch) for ch in getattr(recording, "channel_ids", ())]
+    resolved_unit_ch: dict[str, str] = {}
+    if unit_channels is not None:
+        resolved_unit_ch = {str(k): str(v) for k, v in unit_channels.items()}
+    elif rec_ch_ids:
+        for uid, ch_idx in extremum_channel_index_by_unit.items():
+            if ch_idx is not None and 0 <= int(ch_idx) < len(rec_ch_ids):
+                resolved_unit_ch[str(uid)] = rec_ch_ids[int(ch_idx)]
+    has_local_channel_masks = bool(
+        bad_intervals is not None
+        and not bad_intervals.empty
+        and "channel_id" in bad_intervals.columns
+        and bad_intervals["channel_id"].notna().any()
+    )
+    _unit_iv_cache: dict[str | None, tuple[list[tuple[float, float]], float]] = {}
+
+    def _intervals_for_unit(unit_key: str) -> tuple[list[tuple[float, float]], float]:
+        ch_id = resolved_unit_ch.get(unit_key) if has_local_channel_masks else None
+        if ch_id not in _unit_iv_cache:
+            if ch_id is not None:
+                ivs = merged_valid_intervals(
+                    total_duration_s,
+                    bad_intervals,
+                    recording_id,
+                    channel_ids=(ch_id,),
+                    pulses=pulses,
+                )
+            else:
+                ivs = valid_intervals
+            _unit_iv_cache[ch_id] = (ivs, total_interval_duration(ivs))
+        return _unit_iv_cache[ch_id]
+
     result["total_duration_s"] = total_duration_s
-    result["valid_duration_s"] = valid_duration_s
-    result["masked_fraction"] = (
-        1.0 - valid_duration_s / total_duration_s if total_duration_s > 0 else np.nan
-    )
-    duration_scale = (
-        valid_duration_s / total_duration_s if total_duration_s > 0 else np.nan
-    )
+    unit_valid_durs: list[float] = []
+    unit_valid_ivs_list: list[list[tuple[float, float]]] = []
+    for unit in result["unit_id"].astype(str):
+        u_ivs, u_dur = _intervals_for_unit(unit)
+        unit_valid_ivs_list.append(u_ivs)
+        unit_valid_durs.append(u_dur)
+    result["valid_duration_s"] = unit_valid_durs
+    result["masked_fraction"] = [
+        (1.0 - d / total_duration_s if total_duration_s > 0 else np.nan) for d in unit_valid_durs
+    ]
     if "isi_violations_ratio" in result:
-        result["isi_violations_ratio_valid_time"] = (
-            pd.to_numeric(result["isi_violations_ratio"], errors="coerce") * duration_scale
+        raw_isi = pd.to_numeric(result["isi_violations_ratio"], errors="coerce").to_numpy(float)
+        scales = np.asarray(
+            [(d / total_duration_s if total_duration_s > 0 else np.nan) for d in unit_valid_durs],
+            dtype=float,
         )
+        result["isi_violations_ratio_valid_time"] = raw_isi * scales
+    isi_threshold_s = float(config.get("isi_violations_threshold_ms", 1.5)) / 1000.0
+    isi_min_s = max(0.0, float(config.get("isi_violations_min_ms", 0.0)) / 1000.0)
+    eff_isi_window_s = max(1e-6, isi_threshold_s - isi_min_s)
     masked_counts = []
-    for index, unit in result["unit_id"].items():
+    for pos, (index, unit) in enumerate(result["unit_id"].items()):
+        u_ivs = unit_valid_ivs_list[pos]
+        u_dur = unit_valid_durs[pos]
         times = np.asarray(spike_times_s_by_unit.get(str(unit), []), dtype=float)
-        clean = mask_times_to_intervals(times, valid_intervals)
+        clean = mask_times_to_intervals(times, u_ivs)
         n_masked = int((~clean).sum())
         masked_counts.append(n_masked)
         if n_masked and "isi_violations_ratio" in result:
             # A sorter can emit spikes inside a blanked interval near its edge.
             # Recount ALL spike pairs (i < j) within isi_threshold_s independently
-            # in each observable interval, matching Hill et al. (2011) fpRate.
-            isi_threshold_s = float(config.get("isi_violations_threshold_ms", 1.5)) / 1000.0
-            segments = [np.sort(times[(times >= left) & (times < right)]) for left, right in valid_intervals]
+            # in each observable interval, matching Hill et al. (2011) fpRate with
+            # censored dead-time subtraction (t_ref - t_min).
+            segments = [np.sort(times[(times >= left) & (times < right)]) for left, right in u_ivs]
             count = int(clean.sum())
             violations = 0
             for segment in segments:
                 if segment.size >= 2:
                     right_idx = np.searchsorted(segment, segment + isi_threshold_s, side="left")
-                    violations += int(np.sum(right_idx - np.arange(segment.size) - 1))
+                    left_idx = (
+                        np.searchsorted(segment, segment + isi_min_s, side="right")
+                        if isi_min_s > 0.0
+                        else np.arange(segment.size) + 1
+                    )
+                    violations += int(np.sum(np.maximum(0, right_idx - np.maximum(left_idx, np.arange(segment.size) + 1))))
             ratio = (
-                violations * valid_duration_s / (2.0 * count**2 * isi_threshold_s)
-                if count and isi_threshold_s > 0
+                violations * u_dur / (2.0 * count**2 * eff_isi_window_s)
+                if count and eff_isi_window_s > 0
                 else np.nan
             )
             result.at[index, "isi_violations_ratio_valid_time"] = ratio
     result["n_spikes_in_bad_intervals"] = masked_counts
+    valid_noise: np.ndarray | None = None
     if valid_duration_s > 0:
-        valid_noise = compute_valid_noise_levels(
-            recording,
-            valid_intervals,
-            num_chunks=int(config.get("valid_noise_num_chunks", 20)),
-            chunk_duration_s=float(config.get("valid_noise_chunk_duration_s", 1.0)),
-            seed=int(config.get("quality_metric_seed", 0)),
-            return_in_uV=return_in_uV,
-        )
+        try:
+            valid_noise = compute_valid_noise_levels(
+                recording,
+                valid_intervals,
+                num_chunks=int(config.get("valid_noise_num_chunks", 20)),
+                chunk_duration_s=float(config.get("valid_noise_chunk_duration_s", 1.0)),
+                seed=int(config.get("quality_metric_seed", 0)),
+                return_in_uV=return_in_uV,
+            )
+        except ValueError:
+            valid_noise = None
+    if valid_noise is not None:
 
         def unit_snr(unit_id: str) -> float:
             amplitude = extremum_amplitude_by_unit.get(unit_id)
@@ -816,6 +931,37 @@ def append_valid_time_quality_metrics(
         result["snr_valid_noise"] = [
             unit_snr(unit_id) for unit_id in result["unit_id"].astype(str)
         ]
+    elif has_local_channel_masks:
+        noise_cache: dict[tuple[tuple[float, float], ...], np.ndarray | None] = {}
+        snr_vals: list[float] = []
+        for pos, unit_id in enumerate(result["unit_id"].astype(str)):
+            amplitude = extremum_amplitude_by_unit.get(unit_id)
+            channel = extremum_channel_index_by_unit.get(unit_id)
+            u_ivs = unit_valid_ivs_list[pos]
+            u_dur = unit_valid_durs[pos]
+            if amplitude is None or channel is None or u_dur <= 0:
+                snr_vals.append(float("nan"))
+                continue
+            key = tuple(u_ivs)
+            if key not in noise_cache:
+                try:
+                    noise_cache[key] = compute_valid_noise_levels(
+                        recording,
+                        u_ivs,
+                        num_chunks=int(config.get("valid_noise_num_chunks", 20)),
+                        chunk_duration_s=float(config.get("valid_noise_chunk_duration_s", 1.0)),
+                        seed=int(config.get("quality_metric_seed", 0)),
+                        return_in_uV=return_in_uV,
+                    )
+                except ValueError:
+                    noise_cache[key] = None
+            cached = noise_cache[key]
+            if cached is None:
+                snr_vals.append(float("nan"))
+                continue
+            noise = float(cached[int(channel)])
+            snr_vals.append(abs(float(amplitude)) / noise if noise > 0 else float("nan"))
+        result["snr_valid_noise"] = snr_vals
     else:
         result["snr_valid_noise"] = np.nan
     bin_duration_s = float(config.get("presence_ratio_bin_duration_s", 60.0))
@@ -823,10 +969,10 @@ def append_valid_time_quality_metrics(
         presence_ratio_valid_time(
             spike_times_s_by_unit.get(unit_id, np.empty(0)),
             total_duration_s,
-            valid_intervals,
+            unit_valid_ivs_list[pos],
             bin_duration_s=bin_duration_s,
         )
-        for unit_id in result["unit_id"].astype(str)
+        for pos, unit_id in enumerate(result["unit_id"].astype(str))
     ]
     ref_intervals = resolve_curation_reference_intervals(
         events,
@@ -1284,7 +1430,11 @@ def identify_duplicate_unit_candidates(
         evaluation_reason = (
             PAIR_REASON_BOTH
             if is_similar and is_adjacent
-            else (PAIR_REASON_TEMPLATE if is_similar else PAIR_REASON_SPATIAL)
+            else (
+                PAIR_REASON_TEMPLATE
+                if is_similar
+                else (PAIR_REASON_SPATIAL if is_adjacent else PAIR_REASON_TEMPLATE)
+            )
         )
         spikes_a = spike_frames(index_a)
         spikes_b = spike_frames(index_b)

@@ -81,7 +81,7 @@ def _write_synthetic_maxone_h5(
 
 
 def test_version_is_205() -> None:
-    assert maxone_mea.__version__ == "2.0.6"
+    assert maxone_mea.__version__ == "2.0.7"
 
 
 def test_stim_blanking_domain_guard_and_maxlab_text_note_filter(tmp_path: Path) -> None:

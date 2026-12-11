@@ -12,9 +12,11 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -360,7 +362,88 @@ def comparison_sorters(pipeline_config: dict) -> list[str]:
 
 
 def _curation_flags(args: argparse.Namespace) -> list[str]:
-    return ["--ignore-manual-curation"] if args.ignore_manual_curation else []
+    return ["--ignore-manual-curation"] if getattr(args, "ignore_manual_curation", False) else []
+
+
+def _resolve_canonical_pulses(layout: ProjectLayout, pulses_path: Path | None) -> Path | None:
+    """Resolve post-scan canonical pulses: pulses/stim_pulses -> artifacts/stim_pulses -> CLI --pulses."""
+    for cand in (
+        layout.pulses / "stim_pulses.parquet",
+        layout.artifacts / "stim_pulses.parquet",
+    ):
+        if cand.is_file():
+            return cand
+    return pulses_path
+
+
+def _recording_parts_match_manifest(
+    recording_path: str | Path,
+    manifest: dict,
+    *,
+    base_dir: Path | None = None,
+) -> bool:
+    """Verify every current recording part exists and matches manifest fingerprints, with no dropped H5 parts."""
+    from maxone_mea.io import split_recording_paths
+
+    saved_fps = manifest.get("input_fingerprints") or {}
+    if not saved_fps:
+        return False
+    try:
+        rec_parts = split_recording_paths(str(recording_path), base_dir=base_dir)
+    except ValueError:
+        rec_parts = [Path(str(recording_path))]
+    if not rec_parts:
+        return False
+    resolved_parts: list[Path] = []
+    for part in rec_parts:
+        if not part.exists():
+            return False
+        rp = part.resolve()
+        part_key = str(rp)
+        fp = input_fingerprint(part)
+        if part_key in saved_fps:
+            if saved_fps[part_key] != fp:
+                return False
+        elif len(rec_parts) == 1 and str(part) in saved_fps and saved_fps[str(part)] == fp:
+            pass
+        else:
+            return False
+        resolved_parts.append(rp)
+    expected_set = {str(p) for p in resolved_parts}
+    recorded_h5 = {
+        str(Path(str(inp)).resolve())
+        for inp in (manifest.get("inputs") or [])
+        if Path(str(inp)).suffix.lower() in {".h5", ".hdf5"}
+    }
+    if recorded_h5 and recorded_h5 != expected_set:
+        return False
+    return True
+
+
+def _post_scan_pulses_satisfied(
+    layout: ProjectLayout,
+    pulses_path: Path | None,
+    saved_fps: dict,
+) -> bool:
+    """Check canonical pulse binding for post-scan consumers without rejecting empty-pulse recordings."""
+    sib_pulse = next(
+        (
+            p
+            for p in (layout.pulses / "stim_pulses.parquet", layout.artifacts / "stim_pulses.parquet")
+            if p.is_file()
+        ),
+        None,
+    )
+    if sib_pulse is not None:
+        return str(sib_pulse.resolve()) in saved_fps
+    if pulses_path is None:
+        return True
+    art_man = read_run_manifest(run_manifest_path(layout.artifacts)) or {}
+    art_fps = art_man.get("input_fingerprints") or {}
+    if str(pulses_path.resolve()) in art_fps:
+        # scan-artifacts already processed pulses_path and emitted no stim_pulses.parquet (0 pulses for this rec).
+        return True
+    return str(pulses_path.resolve()) in saved_fps
 
 
 def stage_commands(
@@ -381,7 +464,16 @@ def stage_commands(
         recording_id,
     ]
     config = ["--config", str(args.config)]
-    pulses_flag = ["--pulses", str(args.pulses)] if getattr(args, "pulses", None) else []
+    raw_pulses = getattr(args, "pulses", None)
+    pulses_flag = ["--pulses", str(raw_pulses)] if raw_pulses else []
+    if "scan-artifacts" in selected:
+        if (layout.pulses / "stim_pulses.parquet").is_file():
+            post_scan_pulses_flag = ["--pulses", str(layout.pulses / "stim_pulses.parquet")]
+        else:
+            post_scan_pulses_flag = []
+    else:
+        canonical_pulses = _resolve_canonical_pulses(layout, raw_pulses)
+        post_scan_pulses_flag = ["--pulses", str(canonical_pulses)] if canonical_pulses is not None else []
     sorter_flag = ["--sorter", sorter] if getattr(args, "sorter", None) else []
     channel_qc = str(layout.qc / "channel_qc.parquet")
     bad_intervals = str(layout.artifacts / "bad_intervals.parquet")
@@ -419,7 +511,7 @@ def stage_commands(
             channel_qc,
             "--bad-intervals",
             bad_intervals,
-            *pulses_flag,
+            *post_scan_pulses_flag,
             "--output-dir",
             str(layout.vendor_mua),
             *config,
@@ -441,7 +533,7 @@ def stage_commands(
                 "vendor-mua",
                 selected,
             ),
-            *pulses_flag,
+            *post_scan_pulses_flag,
             "--output-dir",
             str(layout.drift_audit),
             *config,
@@ -500,7 +592,7 @@ def stage_commands(
             channel_qc,
             "--bad-intervals",
             bad_intervals,
-            *pulses_flag,
+            *post_scan_pulses_flag,
             *sorter_flag,
             "--output-dir",
             str(layout.prepared_ap),
@@ -533,11 +625,21 @@ def stage_commands(
             bad_intervals,
             "--events",
             str(args.events),
-            "--prepared-binary",
-            prepared_binary,
-            "--prepared-metadata",
-            prepared_metadata,
-            *pulses_flag,
+            *_optional_flag(
+                "--prepared-binary",
+                "postprocess prepared AP binary",
+                Path(prepared_binary),
+                "prepare",
+                selected,
+            ),
+            *_optional_flag(
+                "--prepared-metadata",
+                "postprocess prepared AP metadata",
+                Path(prepared_metadata),
+                "prepare",
+                selected,
+            ),
+            *post_scan_pulses_flag,
             "--output-dir",
             str(layout.sua),
             *config,
@@ -553,7 +655,7 @@ def stage_commands(
             recording_id,
             "--bad-intervals",
             bad_intervals,
-            *pulses_flag,
+            *post_scan_pulses_flag,
             "--quality-metrics",
             str(quality_metrics),
             "--quality-tiers",
@@ -570,9 +672,11 @@ def stage_commands(
             str(layout.features / "sorted_unit_spikes.parquet"),
             "--events",
             str(args.events),
+            "--recording-id",
+            recording_id,
             "--bad-intervals",
             bad_intervals,
-            *pulses_flag,
+            *post_scan_pulses_flag,
             "--output-dir",
             str(layout.network),
             *config,
@@ -632,7 +736,15 @@ def stage_commands(
             "--output-dir",
             str(layout.array_waveform_map),
             *(
-                ["--window-label", str(args.baseline_label)]
+                [
+                    "--window-label",
+                    str(args.baseline_label),
+                    *(
+                        ["--label-column", str(args.label_column)]
+                        if getattr(args, "label_column", None)
+                        else []
+                    ),
+                ]
                 if getattr(args, "baseline_label", None)
                 else []
             ),
@@ -779,16 +891,23 @@ def _stage_manifest_dirs(
     return rows
 
 
-def _curation_resolution_problem(features_dir: Path, sua_dir: Path) -> str | None:
+def _curation_resolution_problem(
+    features_dir: Path,
+    sua_dir: Path,
+    *,
+    ignore_manual_curation: bool = False,
+) -> str | None:
     """Detect a manual curation applied (or removed) after unit-features ran."""
     manifest = read_run_manifest(run_manifest_path(features_dir)) or {}
     audit = (manifest.get("extra") or {}).get("manual_curation") or {}
     if not audit:
         return None
+    is_curated = (sua_dir / CURATED_METRICS_NAME).exists()
     if audit.get("manual_curation_ignored"):
+        if (not ignore_manual_curation) and is_curated:
+            return "unit-features ran with --ignore-manual-curation, but manual waveform curation is now active"
         return None
     was_curated = bool(audit.get("manual_curation_applied"))
-    is_curated = (sua_dir / CURATED_METRICS_NAME).exists()
     if was_curated != is_curated:
         return (
             "manual waveform curation was "
@@ -805,6 +924,7 @@ def upstream_problems(
     pipeline_config: dict,
     *, events_path: Path | None = None, recordings_path: Path | None = None,
     recording_paths: dict[str, str] | None = None,
+    ignore_manual_curation: bool = False,
 ) -> list[str]:
     """Out-of-date or unverifiable results a selected stage would consume.
 
@@ -850,9 +970,20 @@ def upstream_problems(
             if optional and not manifest_path.exists():
                 # An optional input that was never produced is simply not used.
                 continue
+            effective_cfg = (
+                {
+                    **pipeline_config,
+                    "sorting": {
+                        **(pipeline_config.get("sorting") or {}),
+                        "primary_sorter": directory.parent.name,
+                    },
+                }
+                if stage == "sort-comparisons"
+                else pipeline_config
+            )
             for record in [
                 *stale_manifest_inputs(manifest_path),
-                *stale_manifest_config(manifest_path, pipeline_config),
+                *stale_manifest_config(manifest_path, effective_cfg),
             ]:
                 problems.append(
                     f"{label} (read by '{consumer}') is {record['status']}: "
@@ -868,8 +999,13 @@ def upstream_problems(
                     position = 1 if stage == "qc" else 2
                     roles.setdefault("events", paths[position] if len(paths) > position else None)
                     target = directory.parent.name
-                    if recording_paths and (not paths or saved.get(paths[0]) != input_fingerprint(recording_paths[target])):
-                        problems.append(f"{label}: current recording differs from the upstream input")
+                    if recording_paths and target in recording_paths:
+                        if not _recording_parts_match_manifest(
+                            str(recording_paths[target]),
+                            manifest,
+                            base_dir=recordings_path.parent if recordings_path is not None else None,
+                        ):
+                            problems.append(f"{label}: current recording differs from the upstream input")
                 for role, path in roles.items():
                     if role in metadata and saved.get(path) != metadata[role]:
                         problems.append(f"{label}: current --{role} differs from the reviewed input; rerun {stage} and its dependents")
@@ -878,6 +1014,7 @@ def upstream_problems(
                 reason = _curation_resolution_problem(
                     directory,
                     stage_dir(output_root, "sua", recording=target, sorter=sorter),
+                    ignore_manual_curation=ignore_manual_curation,
                 )
                 if reason:
                     problems.append(f"{label} (read by '{consumer}') is changed: {reason}")
@@ -944,7 +1081,19 @@ def _record_run(output_root: Path, entry: dict) -> None:
             pass
     payload["runs"].append(entry)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 class ReviewPending(Exception):
@@ -966,6 +1115,11 @@ def _per_recording_stage_completed(
     layout: ProjectLayout,
     pipeline_config: dict,
     pulses_path: Path | None = None,
+    *,
+    events_path: Path | None = None,
+    recording_path: Path | None = None,
+    quality_tiers: str | None = None,
+    ignore_manual_curation: bool = False,
 ) -> bool:
     """Return True iff `stage` has valid outputs and a fresh run_manifest.json."""
     stage_spec: dict[str, tuple[Path, tuple[Path, ...]]] = {
@@ -1017,6 +1171,25 @@ def _per_recording_stage_completed(
         return False
     if stale_manifest_inputs(manifest_path) or stale_manifest_config(manifest_path, pipeline_config):
         return False
+    man_data = read_run_manifest(manifest_path) or {}
+    saved_fps = man_data.get("input_fingerprints") or {}
+    meta_inputs = man_data.get("metadata_inputs") or {}
+    if events_path is not None and "events" in meta_inputs:
+        if saved_fps.get(meta_inputs["events"]) != input_fingerprint(events_path):
+            return False
+    if recording_path is not None and stage in {
+        "qc",
+        "scan-artifacts",
+        "vendor-mua",
+        "drift-audit",
+        "lfp",
+        "lfp-pac",
+        "spike-field",
+        "prepare",
+        "postprocess",
+    }:
+        if not _recording_parts_match_manifest(recording_path, man_data):
+            return False
     if stage == "scan-artifacts":
         try:
             scan_sum = json.loads((layout.artifacts / "artifact_scan_summary.json").read_text(encoding="utf-8"))
@@ -1024,12 +1197,37 @@ def _per_recording_stage_completed(
             return False
         if scan_sum.get("full_recording_scanned") is not True:
             return False
-    if stage in {"scan-artifacts", "prepare"} and pulses_path is not None:
-        try:
-            man_data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+    if stage in {"qc", "scan-artifacts"} and pulses_path is not None:
+        if str(pulses_path.resolve()) not in saved_fps:
             return False
-        if str(pulses_path.resolve()) not in (man_data.get("input_fingerprints") or {}):
+    if stage in {"vendor-mua", "drift-audit", "prepare", "postprocess", "unit-features", "network"}:
+        if not _post_scan_pulses_satisfied(layout, pulses_path, saved_fps):
+            return False
+    if stage in {"lfp", "lfp-pac", "spike-field"}:
+        lfp_computed = (man_data.get("extra") or {}).get("computed", True)
+        if lfp_computed is not False:
+            sib_pulse = next(
+                (
+                    p
+                    for p in (layout.pulses / "stim_pulses.parquet", layout.artifacts / "stim_pulses.parquet")
+                    if p.is_file()
+                ),
+                None,
+            )
+            if sib_pulse is not None and str(sib_pulse.resolve()) not in saved_fps:
+                return False
+    if stage == "unit-features":
+        extra = man_data.get("extra") or {}
+        if quality_tiers is not None and isinstance(extra.get("quality_tiers"), list):
+            requested_tiers = [t.strip() for t in quality_tiers.split(",") if t.strip()]
+            if [str(t) for t in extra["quality_tiers"]] != requested_tiers:
+                return False
+        if _curation_resolution_problem(
+            layout.features, layout.sua, ignore_manual_curation=ignore_manual_curation
+        ) is not None:
+            return False
+        curation_audit = extra.get("manual_curation") or {}
+        if bool(curation_audit.get("manual_curation_ignored", False)) != bool(ignore_manual_curation):
             return False
     if stage == "prepare":
         try:
@@ -1158,8 +1356,14 @@ def main(argv: list[str] | None = None) -> int:
     # Fail before anything runs when a selected stage would consume a result
     # that no longer matches its own inputs.
     problems = upstream_problems(
-        selected, args.output_root, recording_ids, pipeline_config, events_path=args.events, recordings_path=args.recordings,
+        selected,
+        args.output_root,
+        recording_ids,
+        pipeline_config,
+        events_path=args.events,
+        recordings_path=args.recordings,
         recording_paths=dict(zip(recording_ids, recordings.recording_path)),
+        ignore_manual_curation=args.ignore_manual_curation,
     )
     if problems:
         for problem in problems:
@@ -1195,18 +1399,92 @@ def main(argv: list[str] | None = None) -> int:
         or (stage in GLOBAL_STAGES and stage != "export-waveform-review")
         or stage in LATE_RECORDING_STAGES
     }
+    from maxone_mea.io import split_recording_paths
+
+    recording_paths_by_id: dict[str, Path] = {}
+    for row, recording_id in zip(recordings.itertuples(index=False), recording_ids):
+        rec_parts = split_recording_paths(
+            str(row.recording_path), base_dir=args.recordings.parent
+        )
+        recording_paths_by_id[recording_id] = Path(";".join(str(p) for p in rec_parts))
+
+    def _prepare_skipped_for_cleaned_binary(
+        lay: ProjectLayout,
+        rec_path: Path | None,
+    ) -> bool:
+        if (
+            not args.skip_completed
+            or (lay.prepared_ap / "recording.dat").is_file()
+            or "sort-comparisons" in selected
+            or rec_path is None
+        ):
+            return False
+        prep_man = run_manifest_path(lay.prepared_ap)
+        if not prep_man.is_file():
+            return False
+        prep_man_data = read_run_manifest(prep_man) or {}
+        prep_consumers = [s for s in ("sort-prepared", "postprocess") if s in selected]
+        return bool(
+            prep_consumers
+            and not stale_manifest_inputs(prep_man)
+            and not stale_manifest_config(prep_man, pipeline_config)
+            and _recording_parts_match_manifest(rec_path, prep_man_data)
+            and _post_scan_pulses_satisfied(
+                lay,
+                getattr(args, "pulses", None),
+                prep_man_data.get("input_fingerprints") or {},
+            )
+            and all(
+                _per_recording_stage_completed(
+                    cons_stage,
+                    lay,
+                    pipeline_config,
+                    getattr(args, "pulses", None),
+                    events_path=args.events,
+                    recording_path=rec_path,
+                    quality_tiers=args.quality_tiers,
+                    ignore_manual_curation=args.ignore_manual_curation,
+                )
+                for cons_stage in prep_consumers
+            )
+        )
+
+    def _stage_will_execute(stage_name: str, lay: ProjectLayout) -> bool:
+        rec_p = recording_paths_by_id.get(lay.recording)
+        if _per_recording_stage_completed(
+            stage_name,
+            lay,
+            pipeline_config,
+            getattr(args, "pulses", None),
+            events_path=args.events,
+            recording_path=rec_p,
+            quality_tiers=args.quality_tiers,
+            ignore_manual_curation=args.ignore_manual_curation,
+        ):
+            return False
+        if stage_name == "prepare" and _prepare_skipped_for_cleaned_binary(lay, rec_p):
+            return False
+        return True
+
     at_risk_layouts = [layout_of(item) for item in recording_ids]
     if args.skip_completed:
-        # Recordings whose review-invalidating stages are already complete and fresh
-        # will be skipped rather than regenerated, so their reviews are not at risk.
+        # Recordings whose review-invalidating stages (AND all selected transitive
+        # upstream producers that would cascade into regenerating them) are already
+        # complete and fresh will be skipped, so their reviews are not at risk.
+        selected_invalidating = [s for s in REVIEW_INVALIDATING_STAGES if s in selected]
+        cascade_stages: set[str] = set(selected_invalidating)
+        frontier = list(selected_invalidating)
+        while frontier:
+            cur = frontier.pop()
+            for raw_prod in STAGE_PRODUCERS.get(cur, ()):
+                prod_name, _ = _strip(raw_prod)
+                if prod_name in selected and prod_name not in cascade_stages:
+                    cascade_stages.add(prod_name)
+                    frontier.append(prod_name)
         at_risk_layouts = [
             lay
             for lay in at_risk_layouts
-            if any(
-                s in selected
-                and not _per_recording_stage_completed(s, lay, pipeline_config, getattr(args, "pulses", None))
-                for s in REVIEW_INVALIDATING_STAGES
-            )
+            if selected_invalidating and any(_stage_will_execute(s, lay) for s in cascade_stages)
         ]
     at_risk = (
         []
@@ -1226,14 +1504,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"# REVIEW AT RISK: {message}", flush=True)
 
     def execute_all() -> None:
-        from maxone_mea.io import split_recording_paths
-
         per_recording_commands: dict[str, dict[str, list[list[str]]]] = {}
         for row, recording_id in zip(recordings.itertuples(index=False), recording_ids):
-            rec_parts = split_recording_paths(
-                str(row.recording_path), base_dir=args.recordings.parent
-            )
-            recording_path = Path(";".join(str(p) for p in rec_parts))
+            recording_path = recording_paths_by_id[recording_id]
             commands = stage_commands(
                 args, recording_id, recording_path, pipeline_config, selected
             )
@@ -1248,9 +1521,22 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     continue
                 if args.skip_completed and _per_recording_stage_completed(
-                    stage, layout, pipeline_config, getattr(args, "pulses", None)
+                    stage,
+                    layout,
+                    pipeline_config,
+                    getattr(args, "pulses", None),
+                    events_path=args.events,
+                    recording_path=recording_path,
+                    quality_tiers=args.quality_tiers,
+                    ignore_manual_curation=args.ignore_manual_curation,
                 ):
                     print(f"# SKIP (completed & fresh): {recording_id} / {stage}", flush=True)
+                    continue
+                if stage == "prepare" and _prepare_skipped_for_cleaned_binary(layout, recording_path):
+                    print(
+                        f"# SKIP (prepared binary cleaned after fresh sort/postprocess): {recording_id} / prepare",
+                        flush=True,
+                    )
                     continue
                 stage_command_list = commands[stage]
                 if not stage_command_list:
@@ -1339,7 +1625,14 @@ def main(argv: list[str] | None = None) -> int:
                 if stage not in selected:
                     continue
                 if args.skip_completed and _per_recording_stage_completed(
-                    stage, layout, pipeline_config, getattr(args, "pulses", None)
+                    stage,
+                    layout,
+                    pipeline_config,
+                    getattr(args, "pulses", None),
+                    events_path=args.events,
+                    recording_path=recording_paths_by_id.get(recording_id),
+                    quality_tiers=args.quality_tiers,
+                    ignore_manual_curation=args.ignore_manual_curation,
                 ):
                     print(f"# SKIP (completed & fresh): {recording_id} / {stage}", flush=True)
                     continue
@@ -1402,7 +1695,29 @@ def main(argv: list[str] | None = None) -> int:
                         str(layout.artifacts / "bad_intervals.parquet"),
                     ]
                 )
+            def _should_pass_raw_global_pulses() -> bool:
+                raw_p = getattr(args, "pulses", None)
+                if raw_p is None:
+                    return False
+                if "scan-artifacts" in selected:
+                    return False
+                raw_p_str = str(Path(raw_p).resolve())
+                all_bound_in_artifacts = bool(recording_ids)
+                for r_id in recording_ids:
+                    r_lay = layout_of(r_id)
+                    if (r_lay.pulses / "stim_pulses.parquet").is_file() or (
+                        r_lay.artifacts / "stim_pulses.parquet"
+                    ).is_file():
+                        return False
+                    art_man = read_run_manifest(run_manifest_path(r_lay.artifacts)) or {}
+                    if raw_p_str not in (art_man.get("input_fingerprints") or {}):
+                        all_bound_in_artifacts = False
+                return not all_bound_in_artifacts
+
             activity_command.extend(["--quality-tiers", args.quality_tiers])
+            activity_command.extend(_curation_flags(args))
+            if _should_pass_raw_global_pulses():
+                activity_command.extend(["--pulses", str(args.pulses)])
             _run(activity_command, args.execute)
         if "cluster-hierarchical-taxonomy" in selected:
             # Runs AFTER cluster-baseline-activity in STAGE_ORDER. The two views
@@ -1466,6 +1781,30 @@ def main(argv: list[str] | None = None) -> int:
                             ["--waveform-table", str(per_recording)]
                         )
             taxonomy_command.extend(["--quality-tiers", args.quality_tiers])
+            taxonomy_command.extend(_curation_flags(args))
+            raw_p_tax = getattr(args, "pulses", None)
+            pass_raw_tax_pulses = False
+            if raw_p_tax is not None and "scan-artifacts" not in selected:
+                has_any_sib = any(
+                    (layout_of(r_id).pulses / "stim_pulses.parquet").is_file()
+                    or (layout_of(r_id).artifacts / "stim_pulses.parquet").is_file()
+                    for r_id in recording_ids
+                )
+                if not has_any_sib:
+                    raw_p_str = str(Path(raw_p_tax).resolve())
+                    all_bound = bool(recording_ids) and all(
+                        raw_p_str
+                        in (
+                            (read_run_manifest(run_manifest_path(layout_of(r_id).artifacts)) or {}).get(
+                                "input_fingerprints"
+                            )
+                            or {}
+                        )
+                        for r_id in recording_ids
+                    )
+                    pass_raw_tax_pulses = not all_bound
+            if pass_raw_tax_pulses:
+                taxonomy_command.extend(["--pulses", str(args.pulses)])
             _run(taxonomy_command, args.execute)
         if "sua-cluster-downstream" in selected:
             downstream_command = [

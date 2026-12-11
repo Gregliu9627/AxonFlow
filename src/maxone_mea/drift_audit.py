@@ -41,8 +41,14 @@ def _bandpass_cmr_traces(
     """Zero-phase AP bandpass + global common-median reference on a 2D block."""
     work = np.asarray(raw, dtype=np.float32)
     work = work - np.median(work, axis=0, keepdims=True)
-    if apply_filter and len(work) > 32 and freq_max_hz < fs / 2.0:
-        sos = butter(3, [freq_min_hz / (fs / 2.0), freq_max_hz / (fs / 2.0)], btype="bandpass", output="sos")
+    if apply_filter and len(work) > 32:
+        nyq = float(fs) / 2.0
+        if nyq <= float(freq_min_hz) * 1.1:
+            raise ValueError(
+                f"AP bandpass high-pass {freq_min_hz} Hz is too close to Nyquist {nyq} Hz (fs={fs} Hz)"
+            )
+        eff_high = min(float(freq_max_hz), 0.96 * nyq)
+        sos = butter(3, [float(freq_min_hz) / nyq, eff_high / nyq], btype="bandpass", output="sos")
         padlen = min(len(work) - 1, 3 * (2 * len(sos) + 1))
         work = sosfiltfilt(sos, work, axis=0, padlen=padlen).astype(np.float32, copy=False)
     if apply_cmr and work.shape[1] >= 4:
@@ -428,6 +434,8 @@ def audit_recording_drift(
         recording = recording_or_path
         rec_id = str(recording_id or "recording")
 
+    brief_pulse_spans: list[tuple[float, float]] = []
+    macro_bad_intervals = bad_intervals
     if pulses is not None and not pulses.empty:
         from .intervals import pulse_blank_intervals
         from .stim_blanking import wrap_stimulus_blanking_recording
@@ -435,6 +443,17 @@ def audit_recording_drift(
         recording = wrap_stimulus_blanking_recording(recording, pulses, rec_id, cfg)
         pulse_bad = pulse_blank_intervals(pulses, rec_id)
         if not pulse_bad.empty:
+            merged_pb = bad_for_recording(pulse_bad, rec_id)
+            is_macro_pb = (merged_pb["stop_s"] - merged_pb["start_s"]) > 0.025
+            brief_pb = merged_pb.loc[~is_macro_pb]
+            brief_pulse_spans = [(float(r.start_s), float(r.stop_s)) for r in brief_pb.itertuples(index=False)]
+            macro_pb = merged_pb.loc[is_macro_pb].assign(recording_id=rec_id)
+            if not macro_pb.empty:
+                macro_bad_intervals = (
+                    pd.concat([bad_intervals, macro_pb], ignore_index=True)
+                    if (bad_intervals is not None and not bad_intervals.empty)
+                    else macro_pb
+                )
             if bad_intervals is not None and not bad_intervals.empty:
                 bad_intervals = pd.concat([bad_intervals, pulse_bad], ignore_index=True)
             else:
@@ -480,12 +499,21 @@ def audit_recording_drift(
     window_s = float(cfg.get("window_s", 60.0))
     min_valid_s = float(cfg.get("min_valid_window_s", min(10.0, window_s * 0.5)))
     sample_cap_s = float(cfg.get("max_sampled_seconds_per_window", min(window_s, 15.0)))
+    if duration_s > 600.0:
+        max_audit_windows = max(4, int(cfg.get("max_audit_windows", 28)))
+        if bool(cfg.get("adaptive_long_recording_windows", True)) and duration_s > max_audit_windows * window_s:
+            window_s = max(window_s, float(np.ceil((duration_s / max_audit_windows) / 60.0) * 60.0))
+        max_total_sampled_s = float(cfg.get("max_total_sampled_seconds", 14.0))
+        est_windows = max(1, int(np.ceil(duration_s / window_s)))
+        if np.isfinite(max_total_sampled_s) and max_total_sampled_s > 0:
+            sample_cap_s = min(sample_cap_s, max(0.5, max_total_sampled_s / est_windows))
     apply_filter = bool(cfg.get("apply_ap_bandpass", True))
     apply_cmr = bool(cfg.get("apply_cmr", True))
     freq_min = float(cfg.get("freq_min_hz", 300.0))
     freq_max = float(cfg.get("freq_max_hz", min(6000.0, fs * 0.45)))
 
     rec_bad = bad_for_recording(bad_intervals, rec_id)
+    rec_macro_bad = bad_for_recording(macro_bad_intervals, rec_id)
     edges = np.arange(0.0, duration_s, window_s)
     if len(edges) == 0 or edges[-1] < duration_s:
         edges = np.append(edges, duration_s)
@@ -497,9 +525,9 @@ def audit_recording_drift(
         if "recording_id" in vs.columns:
             vs = vs.loc[vs["recording_id"].astype(str) == rec_id]
         if "channel_is_good" in vs.columns:
-            vs = vs.loc[vs["channel_is_good"].astype(bool)]
+            vs = vs.loc[vs["channel_is_good"].fillna(False).astype(bool)]
         if "time_is_good" in vs.columns:
-            vs = vs.loc[vs["time_is_good"].astype(bool)]
+            vs = vs.loc[vs["time_is_good"].fillna(False).astype(bool)]
         if "channel_id" in vs.columns:
             vs = vs.loc[vs["channel_id"].astype(str).isin(audited_channel_set)]
             vendor_denom_channels = max(1, n_channels)
@@ -525,7 +553,11 @@ def audit_recording_drift(
                 if "phase" in ev.columns
                 else ev["condition"].astype(str).str.lower()
             )
-            cond_col = ev["condition"].astype(str).str.lower()
+            cond_col = (
+                ev["condition"].astype(str).str.lower()
+                if "condition" in ev.columns
+                else phase_col
+            )
             is_base = role_col.eq("baseline") | phase_col.str.startswith("baseline")
             for row in ev.loc[is_base].itertuples(index=False):
                 baseline_spans.append((float(row.start_s), float(row.stop_s)))
@@ -559,6 +591,10 @@ def audit_recording_drift(
         valid_dur = total_interval_duration(clean_spans)
         if valid_dur < min_valid_s:
             return [], valid_dur, 0
+        # Filter contiguous macro-clean spans (with 30 ms margin) rather than shattering
+        # traces across 1.7 ms stimulus micro-blanks (already bridged by StimulusBlankingRecording),
+        # then slice out brief_pulse_spans after filtering so IIR edge ringing never corrupts peaks.
+        macro_spans = subtract_bad_intervals(w_start, w_stop, rec_macro_bad)
         parts: list[np.ndarray] = []
         collected_frames = 0
         target_frames = max(64, int(round(sample_cap_s * fs)))
@@ -567,16 +603,18 @@ def audit_recording_drift(
                 max(0, int(round(sp_s * fs))),
                 min(n_frames, int(round(sp_e * fs))),
             )
-            for sp_s, sp_e in clean_spans
+            for sp_s, sp_e in macro_spans
         ]
         span_frames = [(f0, f1) for f0, f1 in span_frames if f1 - f0 >= 32]
         total_avail = sum(f1 - f0 for f0, f1 in span_frames)
         if total_avail <= target_frames:
-            sub_ranges = span_frames
+            sub_ranges: list[tuple[int, int, int, int]] = [(f0, f1, f0, f1) for f0, f1 in span_frames]
         else:
             # Sample evenly strided sub-chunks across clean_spans so bursty or
             # non-stationary windows are not biased solely toward their leading edge.
-            n_sub = max(1, min(4, int(round(sample_cap_s / 3.0)) or 1))
+            # When sample_cap_s <= 2.0 s (adaptive long-recording budget), read one
+            # centered contiguous slice per window to avoid 4x HDF5 gzip seek overhead.
+            n_sub = 1 if sample_cap_s <= 2.0 else max(1, min(4, int(round(sample_cap_s / 3.0)) or 1))
             per_sub = max(64, target_frames // n_sub)
             sub_ranges = []
             # Map n_sub evenly spaced virtual offsets across [0, total_avail - per_sub]
@@ -584,11 +622,11 @@ def audit_recording_drift(
             offsets = (
                 np.linspace(0, max_off, n_sub, dtype=int)
                 if n_sub > 1 and max_off > 0
-                else np.array([0], dtype=int)
+                else np.array([max_off // 2 if n_sub == 1 and max_off > 0 else 0], dtype=int)
             )
             for off in offsets:
                 rem_off = int(off)
-                need = min(per_sub, target_frames - sum(b - a for a, b in sub_ranges))
+                need = min(per_sub, target_frames - sum(b - a for a, b, _, _ in sub_ranges))
                 if need < 32:
                     break
                 for f0, f1 in span_frames:
@@ -599,16 +637,19 @@ def audit_recording_drift(
                     s0 = f0 + rem_off
                     take = min(f1 - s0, need)
                     if take >= 32:
-                        sub_ranges.append((s0, s0 + take))
+                        sub_ranges.append((s0, s0 + take, f0, f1))
                         need -= take
                     rem_off = 0
                     if need < 32:
                         break
-        for f0, f1 in sub_ranges:
+        margin_f = max(0, int(round(0.030 * fs)))
+        for f0, f1, span_f0, span_f1 in sub_ranges:
             take = f1 - f0
             if take >= 32:
-                raw_chunk = recording.get_traces(start_frame=f0, end_frame=f1, return_in_uV=False)
-                proc = _bandpass_cmr_traces(
+                r0 = max(span_f0, f0 - margin_f)
+                r1 = min(span_f1, f1 + margin_f)
+                raw_chunk = recording.get_traces(start_frame=r0, end_frame=r1, return_in_uV=False)
+                proc_full = _bandpass_cmr_traces(
                     raw_chunk,
                     fs=fs,
                     freq_min_hz=freq_min,
@@ -616,8 +657,29 @@ def audit_recording_drift(
                     apply_filter=apply_filter,
                     apply_cmr=apply_cmr,
                 )
-                parts.append(proc)
-                collected_frames += take
+                proc = proc_full[f0 - r0 : f1 - r0]
+                if brief_pulse_spans:
+                    km = np.ones(len(proc), dtype=bool)
+                    for ps, pe in brief_pulse_spans:
+                        pf0 = int(np.floor(ps * fs))
+                        pf1 = int(np.ceil(pe * fs))
+                        if pf1 <= f0:
+                            continue
+                        if pf0 >= f1:
+                            break
+                        lo = max(0, pf0 - f0)
+                        hi = min(len(proc), pf1 - f0)
+                        if hi > lo:
+                            km[lo:hi] = False
+                    edges = np.flatnonzero(np.diff(np.concatenate(([False], km, [False]))))
+                    for seg_s, seg_e in zip(edges[0::2], edges[1::2], strict=True):
+                        if seg_e - seg_s >= 32:
+                            sub_proc = proc[seg_s:seg_e]
+                            parts.append(sub_proc)
+                            collected_frames += len(sub_proc)
+                elif len(proc) >= 32:
+                    parts.append(proc)
+                    collected_frames += len(proc)
         return parts, valid_dur, collected_frames
 
     def _parts_mad(parts: list[np.ndarray]) -> np.ndarray:
@@ -721,7 +783,7 @@ def audit_recording_drift(
         if len(amps4) >= 3:
             p50 = float(np.quantile(amps4, 0.50))
             p90 = float(np.quantile(amps4, 0.90))
-            if ref_amp_p90 is None and p90 > 0:
+            if ref_amp_p90 is None and p90 > 0 and not is_chal_win:
                 ref_amp_p90 = p90
             rec_row["spike_amp_p50"] = p50
             rec_row["spike_amp_p90"] = p90
@@ -744,9 +806,9 @@ def audit_recording_drift(
         if has_geometry and total_c5 >= min_xy_spikes:
             x_com = float(np.sum(c5 * coords_x) / total_c5)
             y_com = float(np.sum(c5 * coords_y) / total_c5)
-            if ref_xy is None:
+            if ref_xy is None and not is_chal_win:
                 ref_xy = (x_com, y_com)
-            shift = float(np.hypot(x_com - ref_xy[0], y_com - ref_xy[1]))
+            shift = float(np.hypot(x_com - ref_xy[0], y_com - ref_xy[1])) if ref_xy is not None else np.nan
             rec_row["x_com_um"] = x_com
             rec_row["y_com_um"] = y_com
             rec_row["xy_shift_from_ref_um"] = shift

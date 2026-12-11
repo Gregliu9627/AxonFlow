@@ -72,9 +72,14 @@ def parse_layout_args(description: str | None, argv: list[str] | None = None) ->
     return replace(layout, config_path=args.config, ignore_manual_curation=args.ignore_manual_curation)
 
 
-def workflow_config(layout: ProjectLayout) -> dict:
+def workflow_config(layout: ProjectLayout, *, require_config: bool = False) -> dict:
     path = run_manifest_path(layout.sua)
     manifest = read_run_manifest(path) or {}
+    if require_config and layout.config_path is None and not manifest:
+        raise SystemExit(
+            f"No postprocess run manifest found at {path} and no --config YAML was supplied. "
+            "Pass --config <pipeline.yaml> or regenerate postprocess."
+        )
     config = load_config(layout.config_path) if layout.config_path is not None else manifest.get("config", {})
     if manifest:
         issues = stale_manifest_config(path, config)
@@ -86,16 +91,26 @@ def workflow_config(layout: ProjectLayout) -> dict:
 def require_current_detailed_analysis(layout: ProjectLayout) -> None:
     """Verify the numerical analysis behind a standalone detailed replot."""
     path = run_manifest_path(layout.sua_detailed)
-    config = workflow_config(layout)
+    config = workflow_config(layout, require_config=True)
     issues = stale_manifest_inputs(path) + stale_manifest_config(path, config)
     if issues:
         issue = issues[0]
         raise SystemExit(f"{issue['path']}: {issue['reason']}. Use the analysis YAML or rerun sua-detailed.")
-    manifest = read_run_manifest(path)
-    if manifest["waveform_clustering"]["global_cross_recording_model_used"]:
-        require_current_waveform_group(
-            layout.group("waveform_clustering"), layout.sua / "putative_waveform_classes.parquet", config,
-            allow_unreviewed=not manifest["manual_waveform_curation_applied"],
+    manifest = read_run_manifest(path) or {}
+    wc = manifest.get("waveform_clustering") or {}
+    global_assign = layout.group("waveform_clustering") / "global_waveform_cluster_assignments.parquet"
+    if wc.get("global_cross_recording_model_used"):
+        try:
+            require_current_waveform_group(
+                layout.group("waveform_clustering"), layout.sua / "putative_waveform_classes.parquet", config,
+                allow_unreviewed=not manifest.get("manual_waveform_curation_applied", False),
+            )
+        except ValueError as exc:
+            raise SystemExit(f"{path}: {exc}. Rerun cluster-waveforms/sua-detailed.") from exc
+    elif global_assign.is_file():
+        raise SystemExit(
+            f"{path}: sua-detailed ran without the global cross-recording waveform model, "
+            f"but {global_assign} now exists. Rerun sua-detailed so plots reflect the cohort waveform model."
         )
 
 

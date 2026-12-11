@@ -9,3 +9,5 @@ recursive-include scripts *.py
 recursive-include workflows *.py
 recursive-include tests *.py
 recursive-include docs *
+exclude docs/assets/*.png docs/assets/*.pdf
+global-exclude __pycache__ *.py[cod] *.nbc *.nbi .DS_Store

@@ -23,10 +23,23 @@ if (PIPELINE_SRC / "maxone_mea" / "__init__.py").is_file() and str(PIPELINE_SRC)
     sys.path.insert(0, str(PIPELINE_SRC))
 
 from maxone_mea.bundled_workflows.layout_cli import UNCONFIGURED, parse_layout_args, workflow_config  # noqa: E402
+from maxone_mea.celltypes import _canonical_waveform  # noqa: E402
 from maxone_mea.contracts import read_table  # noqa: E402
-from maxone_mea.intervals import clean_time_clock  # noqa: E402
+from maxone_mea.intervals import (  # noqa: E402
+    bad_for_recording,
+    clean_time_clock,
+    mask_times_to_intervals,
+    normalize_id_str,
+    pulse_blank_intervals,
+    subtract_bad_intervals,
+)
 from maxone_mea.paths import RUN_MANIFEST_NAME  # noqa: E402
-from maxone_mea.provenance import input_fingerprint, require_current_waveform_group, write_run_manifest  # noqa: E402
+from maxone_mea.provenance import (  # noqa: E402
+    input_fingerprint,
+    read_run_manifest,
+    require_current_waveform_group,
+    write_run_manifest,
+)
 from maxone_mea.response_patterns import (  # noqa: E402
     PATTERN_LABELS,
     PATTERN_ORDER,
@@ -181,15 +194,85 @@ def transition_mask_window(
     return window
 
 
+def _resolve_pulses_path() -> Path | None:
+    """Resolve optional stimulus-pulse table matching CanonicalMEABundle precedence."""
+    if ARTIFACTS_DIR is UNCONFIGURED:
+        return None
+    candidates = [
+        ARTIFACTS_DIR.parent / "pulses" / "stim_pulses.parquet",
+        ARTIFACTS_DIR / "stim_pulses.parquet",
+    ]
+    if METADATA_DIR is not UNCONFIGURED:
+        candidates.append(METADATA_DIR / "pulses.csv")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _pulse_bad_intervals() -> pd.DataFrame:
+    """Return merged stimulus pulse blank intervals for the current recording."""
+    pulses_path = _resolve_pulses_path()
+    if pulses_path is None:
+        return pd.DataFrame(columns=["start_s", "stop_s"])
+    return pulse_blank_intervals(read_table(pulses_path), REC_NAME)
+
+
+def _local_and_pulse_bad(bad: pd.DataFrame) -> pd.DataFrame:
+    """Return channel-local bad intervals plus stimulus pulse blanks (not shared masks already in time_is_good)."""
+    parts: list[pd.DataFrame] = []
+    if bad is not None and not bad.empty and "channel_id" in bad.columns:
+        local_rows = bad.loc[bad["channel_id"].notna()]
+        if not local_rows.empty:
+            local_merged = bad_for_recording(local_rows, REC_NAME)
+            if not local_merged.empty:
+                parts.append(local_merged.assign(recording_id=REC_NAME))
+    pulse_bad = _pulse_bad_intervals()
+    if not pulse_bad.empty:
+        parts.append(pulse_bad)
+    if not parts:
+        return pd.DataFrame(columns=["start_s", "stop_s"])
+    return bad_for_recording(pd.concat(parts, ignore_index=True), REC_NAME)
+
+
+def _shared_bad_with_pulses(bad: pd.DataFrame) -> pd.DataFrame:
+    """Return recording mask union merged with sibling stimulus pulse blanks."""
+    shared = bad_for_recording(bad, REC_NAME)
+    pulse_bad = _pulse_bad_intervals()
+    if pulse_bad.empty:
+        return shared
+    parts = [pulse_bad]
+    if not shared.empty:
+        parts.append(shared.assign(recording_id=REC_NAME))
+    return bad_for_recording(pd.concat(parts, ignore_index=True), REC_NAME)
+
+
+def _unit_bad_with_pulses(bad: pd.DataFrame, channel_id: str | None) -> pd.DataFrame:
+    """Return shared + unit-channel local masks merged with stimulus pulse blanks."""
+    ch_arg: tuple[str, ...] = (str(channel_id),) if (channel_id is not None and str(channel_id).strip() != "") else ()
+    unit_bad = bad_for_recording(bad, REC_NAME, channel_ids=ch_arg)
+    pulse_bad = _pulse_bad_intervals()
+    if pulse_bad.empty:
+        return unit_bad
+    parts = [pulse_bad]
+    if not unit_bad.empty:
+        parts.append(unit_bad.assign(recording_id=REC_NAME))
+    return bad_for_recording(pd.concat(parts, ignore_index=True), REC_NAME)
+
+
 def build_bin_template(events: pd.DataFrame, bad: pd.DataFrame) -> pd.DataFrame:
-    clock = clean_time_clock(bad, REC_NAME)
+    clock = clean_time_clock(_shared_bad_with_pulses(bad), REC_NAME)
     rows: list[dict[str, object]] = []
     for event in events.itertuples(index=False):
-        edges = np.arange(float(event.start_s), float(event.stop_s), FULL_BIN_S)
-        if edges.size == 0 or not np.isclose(edges[0], float(event.start_s)):
-            edges = np.insert(edges, 0, float(event.start_s))
-        if edges[-1] < float(event.stop_s):
-            edges = np.append(edges, float(event.stop_s))
+        ev_start = float(event.start_s)
+        ev_stop = float(event.stop_s)
+        if not (np.isfinite(ev_start) and np.isfinite(ev_stop) and ev_stop > ev_start):
+            continue
+        edges = np.arange(ev_start, ev_stop, FULL_BIN_S)
+        if edges.size == 0 or not np.isclose(edges[0], ev_start):
+            edges = np.insert(edges, 0, ev_start)
+        if edges[-1] < ev_stop:
+            edges = np.append(edges, ev_stop)
         exposures = np.maximum(0.0, np.diff(clock(edges)))
         for index in range(len(edges) - 1):
             start = float(edges[index])
@@ -207,11 +290,34 @@ def build_bin_template(events: pd.DataFrame, bad: pd.DataFrame) -> pd.DataFrame:
                     "bin_width_s": stop - start,
                 }
             )
+    if not rows:
+        return pd.DataFrame(
+            {
+                "event_id": pd.Series(dtype="object"),
+                "phase": pd.Series(dtype="object"),
+                "condition": pd.Series(dtype="object"),
+                "bin_start_s": pd.Series(dtype="float64"),
+                "bin_stop_s": pd.Series(dtype="float64"),
+                "bin_center_s": pd.Series(dtype="float64"),
+                "bin_center_min": pd.Series(dtype="float64"),
+                "valid_duration_s": pd.Series(dtype="float64"),
+                "bin_width_s": pd.Series(dtype="float64"),
+            }
+        )
     return pd.DataFrame(rows)
 
 
+def _tier_mask(frame: pd.DataFrame, tiers: list[str] | tuple[str, ...]) -> pd.Series:
+    mask = pd.Series(False, index=frame.index, dtype=bool)
+    if "quality_tier" in frame.columns:
+        mask |= frame["quality_tier"].isin(tiers)
+    if "quality_tier_enhanced" in frame.columns:
+        mask |= frame["quality_tier_enhanced"].isin(tiers)
+    return mask
+
+
 def waveform_assignments(waveforms: pd.DataFrame) -> pd.DataFrame:
-    result = waveforms.loc[waveforms.quality_tier.isin(QUALITY_TIERS)].copy()
+    result = waveforms.loc[_tier_mask(waveforms, QUALITY_TIERS)].copy()
     result["unit_id"] = result.unit_id.astype(str)
     result["waveform_cluster"] = result["waveform_cluster"].fillna(
         "waveform_unclassified"
@@ -295,14 +401,26 @@ def waveform_condition_analysis(
     ):
         pivot = group.pivot(index="unit_id", columns="phase", values="firing_rate_hz")
         for reference, comparison in comparisons:
-            ref = pivot[reference]
-            comp = pivot[comparison]
+            ref = (
+                pivot[reference].astype(float)
+                if reference in pivot.columns
+                else pd.Series(np.nan, index=pivot.index, dtype=float)
+            )
+            comp = (
+                pivot[comparison].astype(float)
+                if comparison in pivot.columns
+                else pd.Series(np.nan, index=pivot.index, dtype=float)
+            )
             delta = comp - ref
-            nonzero = ref > 0
-            # Percent change is undefined when the reference central rate is 0;
+            finite_pairs = ref.notna() & comp.notna()
+            finite_delta = delta.loc[finite_pairs]
+            nonzero = finite_pairs & (ref > 0)
+            # Percent change is undefined when the reference central rate is 0 or NaN;
             # report NaN rather than an infinity for near-silent clusters.
-            mean_ref = ref.mean()
-            median_ref = ref.median()
+            mean_ref = float(ref.mean()) if ref.notna().any() else np.nan
+            mean_comp = float(comp.mean()) if comp.notna().any() else np.nan
+            median_ref = float(ref.median()) if ref.notna().any() else np.nan
+            median_comp = float(comp.median()) if comp.notna().any() else np.nan
             rows.append(
                 {
                     "waveform_cluster": cluster,
@@ -311,33 +429,70 @@ def waveform_condition_analysis(
                     "comparison": comparison,
                     "n_units": len(pivot),
                     "mean_reference_rate_hz": mean_ref,
-                    "mean_comparison_rate_hz": comp.mean(),
+                    "mean_comparison_rate_hz": mean_comp,
                     "mean_rate_change_percent": (
-                        100 * (comp.mean() / mean_ref - 1) if mean_ref > 0 else np.nan
+                        100 * (mean_comp / mean_ref - 1)
+                        if np.isfinite(mean_ref) and mean_ref > 0 and np.isfinite(mean_comp)
+                        else np.nan
                     ),
                     "median_rate_change_percent": (
-                        100 * (comp.median() / median_ref - 1) if median_ref > 0 else np.nan
+                        100 * (median_comp / median_ref - 1)
+                        if np.isfinite(median_ref) and median_ref > 0 and np.isfinite(median_comp)
+                        else np.nan
                     ),
-                    "mean_paired_delta_hz": delta.mean(),
-                    "median_paired_delta_hz": delta.median(),
-                    "fraction_decreased": (delta < 0).mean(),
-                    "fraction_increased": (delta > 0).mean(),
-                    "median_ratio_nonzero_reference": (comp[nonzero] / ref[nonzero]).median(),
+                    "mean_paired_delta_hz": float(finite_delta.mean()) if not finite_delta.empty else np.nan,
+                    "median_paired_delta_hz": float(finite_delta.median()) if not finite_delta.empty else np.nan,
+                    "fraction_decreased": float((finite_delta < 0).mean()) if not finite_delta.empty else np.nan,
+                    "fraction_increased": float((finite_delta > 0).mean()) if not finite_delta.empty else np.nan,
+                    "median_ratio_nonzero_reference": (
+                        float((comp[nonzero] / ref[nonzero]).median()) if nonzero.any() else np.nan
+                    ),
                     "n_nonzero_reference": int(nonzero.sum()),
                     "inferential_test_run": False,
                     "inference_note": "Units are nested technical observations; no unit-level inferential p-value.",
                 }
             )
-    return summary, pd.DataFrame(rows)
+    if rows:
+        contrasts_df = pd.DataFrame(rows)
+    else:
+        contrasts_df = pd.DataFrame(
+            {
+                "waveform_cluster": pd.Series(dtype="object"),
+                "cluster_label": pd.Series(dtype="object"),
+                "reference": pd.Series(dtype="object"),
+                "comparison": pd.Series(dtype="object"),
+                "n_units": pd.Series(dtype="int64"),
+                "mean_reference_rate_hz": pd.Series(dtype="float64"),
+                "mean_comparison_rate_hz": pd.Series(dtype="float64"),
+                "mean_rate_change_percent": pd.Series(dtype="float64"),
+                "median_rate_change_percent": pd.Series(dtype="float64"),
+                "mean_paired_delta_hz": pd.Series(dtype="float64"),
+                "median_paired_delta_hz": pd.Series(dtype="float64"),
+                "fraction_decreased": pd.Series(dtype="float64"),
+                "fraction_increased": pd.Series(dtype="float64"),
+                "median_ratio_nonzero_reference": pd.Series(dtype="float64"),
+                "n_nonzero_reference": pd.Series(dtype="int64"),
+                "inferential_test_run": pd.Series(dtype="bool"),
+                "inference_note": pd.Series(dtype="object"),
+            }
+        )
+    return summary, contrasts_df
 
 
 def waveform_raster_order(
     assignments: pd.DataFrame, features: pd.DataFrame, events: pd.DataFrame
 ) -> pd.DataFrame:
-    baseline_event = events.loc[events.phase == BASELINE_PHASE, "event_id"].iloc[0]
-    baseline = features.loc[
-        features.event_id == baseline_event, ["unit_id", "firing_rate_hz"]
-    ].rename(columns={"firing_rate_hz": "baseline_rate_hz"})
+    baseline_rows = events.loc[events.phase == BASELINE_PHASE, "event_id"]
+    baseline_event = baseline_rows.iloc[0] if not baseline_rows.empty else None
+    baseline = (
+        features.loc[
+            features.event_id == baseline_event, ["unit_id", "firing_rate_hz"]
+        ].rename(columns={"firing_rate_hz": "baseline_rate_hz"})
+        if baseline_event is not None
+        else pd.DataFrame(
+            {"unit_id": pd.Series(dtype="object"), "baseline_rate_hz": pd.Series(dtype="float64")}
+        )
+    )
     table = assignments.merge(baseline, on="unit_id", how="left", validate="one_to_one")
     pieces = []
     running = 0
@@ -350,7 +505,12 @@ def waveform_raster_order(
         group["full_raster_row"] = running + np.arange(len(group), dtype=int)
         running += len(group)
         pieces.append(group)
-    return pd.concat(pieces, ignore_index=True)
+    if pieces:
+        return pd.concat(pieces, ignore_index=True)
+    empty = table.iloc[0:0].copy()
+    empty["cluster_raster_row"] = pd.Series(dtype="int64")
+    empty["full_raster_row"] = pd.Series(dtype="int64")
+    return empty
 
 
 def resolve_phase_roles(events: pd.DataFrame) -> tuple[str, str, str]:
@@ -441,7 +601,7 @@ def waveform_display_name(cluster: str) -> str:
 
 def resolve_clusters(waveforms: pd.DataFrame) -> list[str]:
     """Enumerate the waveform classes present in the curated units (no fixed count)."""
-    curated = waveforms.loc[waveforms.quality_tier.isin(QUALITY_TIERS)]
+    curated = waveforms.loc[_tier_mask(waveforms, QUALITY_TIERS)]
     values = {
         str(value)
         for value in curated["waveform_cluster"].fillna("waveform_unclassified").unique()
@@ -512,7 +672,15 @@ def waveform_transition_data(
     events: pd.DataFrame,
     bad_intervals_available: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, dict[str, object]]]:
-    clock = clean_time_clock(bad, REC_NAME)
+    shared_bad = _shared_bad_with_pulses(bad)
+    clock = clean_time_clock(shared_bad, REC_NAME)
+    rec_bounds = (float(events["start_s"].min()), float(events["stop_s"].max()))
+    extra_excl = _local_and_pulse_bad(bad)
+    extra_clean_spans = (
+        subtract_bad_intervals(rec_bounds[0], rec_bounds[1], extra_excl)
+        if not extra_excl.empty
+        else None
+    )
     spike_table = spikes.merge(
         order[
             [
@@ -539,13 +707,13 @@ def waveform_transition_data(
             f"treatment-onset PSTH): {duplicate_phases}. Disambiguate repeated "
             "applications (e.g. drug_DRUG_2) in the events table."
         )
-    rec_bounds = (float(events["start_s"].min()), float(events["stop_s"].max()))
     phase_bounds = {
         str(phase): (float(group["start_s"].min()), float(group["stop_s"].max()))
         for phase, group in events.groupby("phase")
     }
     raster_parts = []
     psth_rows = []
+    transition_clean_times: dict[tuple[str, str], np.ndarray] = {}
     mask_metadata: dict[str, dict[str, object]] = {}
     edges = np.arange(
         TRANSITION_START_S,
@@ -608,11 +776,18 @@ def waveform_transition_data(
             "source": mask_source,
         }
 
+        current_clean = (
+            current.loc[
+                mask_times_to_intervals(current["time_s"].to_numpy(float), extra_clean_spans)
+            ]
+            if (extra_clean_spans is not None and not current.empty)
+            else current
+        )
         for cluster in CLUSTERS:
             n_units = int((order.waveform_cluster == cluster).sum())
-            values = current.loc[
-                current.waveform_cluster == cluster, "relative_time_s"
-            ].to_numpy(float)
+            cluster_spikes = current_clean.loc[current_clean.waveform_cluster == cluster]
+            values = cluster_spikes["relative_time_s"].to_numpy(float)
+            transition_clean_times[(cluster, transition)] = cluster_spikes["time_s"].to_numpy(float)
             counts, _ = np.histogram(values, bins=edges)
             for index, count in enumerate(counts):
                 rel_start = float(edges[index])
@@ -655,8 +830,62 @@ def waveform_transition_data(
                         "bin_width_s": TRANSITION_BIN_S,
                     }
                 )
-    raster = pd.concat(raster_parts, ignore_index=True)
-    psth = pd.DataFrame(psth_rows)
+    raster = (
+        pd.concat(raster_parts, ignore_index=True)
+        if raster_parts
+        else pd.DataFrame(
+            columns=[
+                "unit_id",
+                "time_s",
+                "waveform_cluster",
+                "cluster_label",
+                "cluster_raster_row",
+                "full_raster_row",
+                "transition",
+                "transition_time_s",
+                "relative_time_s",
+            ]
+        )
+    )
+    psth_cols = [
+        "waveform_cluster",
+        "cluster_label",
+        "transition",
+        "pre_phase",
+        "post_phase",
+        "transition_time_s",
+        "relative_bin_start_s",
+        "relative_bin_stop_s",
+        "relative_bin_center_s",
+        "clipped_relative_start_s",
+        "clipped_relative_stop_s",
+        "n_units",
+        "n_spikes",
+        "valid_duration_s",
+        "in_bounds_duration_s",
+        "population_rate_hz_per_unit",
+        "bin_width_s",
+    ]
+    psth = pd.DataFrame(psth_rows, columns=psth_cols)
+    epoch_cols = [
+        "waveform_cluster",
+        "cluster_label",
+        "transition",
+        "epoch",
+        "relative_start_s",
+        "relative_stop_s",
+        "realized_relative_start_s",
+        "realized_relative_stop_s",
+        "realized_in_bounds_duration_s",
+        "mask_relative_start_s",
+        "mask_relative_stop_s",
+        "mask_source",
+        "n_units",
+        "total_spikes",
+        "total_valid_duration_s",
+        "population_rate_hz_per_unit",
+        "change_from_pre_percent",
+    ]
     epoch_rows = []
     for (cluster, transition), group in psth.groupby(
         ["waveform_cluster", "transition"], observed=True
@@ -677,20 +906,27 @@ def waveform_transition_data(
         pre_rate = np.nan
         group_rows = []
         n_units = int(group.n_units.iloc[0])
+        cluster_abs_times = transition_clean_times.get(
+            (str(cluster), str(transition)), np.empty(0, dtype=float)
+        )
         for epoch, (start, stop) in epochs.items():
-            current = group.loc[
-                (group.relative_bin_start_s >= start)
-                & (group.relative_bin_stop_s <= stop)
-            ]
-            duration = float(current.valid_duration_s.sum())
-            total_spikes = int(current.n_spikes.sum()) if len(current) else 0
+            segments = clip_transition_window(
+                onset, start, stop, pre_bounds, post_bounds, rec_bounds
+            )
+            duration = float(
+                sum(max(0.0, clock(high) - clock(low)) for low, high in segments)
+            )
+            if segments and cluster_abs_times.size:
+                in_epoch = np.zeros(cluster_abs_times.size, dtype=bool)
+                for low, high in segments:
+                    in_epoch |= (cluster_abs_times >= low) & (cluster_abs_times < high)
+                total_spikes = int(in_epoch.sum())
+            else:
+                total_spikes = 0
             rate = (
                 total_spikes / (n_units * duration)
                 if n_units > 0 and duration > 0
                 else np.nan
-            )
-            segments = clip_transition_window(
-                onset, start, stop, pre_bounds, post_bounds, rec_bounds
             )
             if epoch == "pre":
                 pre_rate = rate
@@ -727,7 +963,7 @@ def waveform_transition_data(
                 else np.nan
             )
         epoch_rows.extend(group_rows)
-    return raster, psth, pd.DataFrame(epoch_rows), mask_metadata
+    return raster, psth, pd.DataFrame(epoch_rows, columns=epoch_cols), mask_metadata
 
 
 def waveform_full_timecourse(
@@ -738,12 +974,20 @@ def waveform_full_timecourse(
     condition_summary: pd.DataFrame,
 ) -> pd.DataFrame:
     template = build_bin_template(events, bad)
+    extra_excl = _local_and_pulse_bad(bad)
+    rec_start = float(events["start_s"].min()) if not events.empty else 0.0
+    rec_stop = float(events["stop_s"].max()) if not events.empty else 0.0
     spike_table = spikes.loc[spikes.time_is_good].merge(
         assignments[["unit_id", "waveform_cluster"]],
         on="unit_id",
         how="inner",
         validate="many_to_one",
     )
+    if not extra_excl.empty and not spike_table.empty:
+        extra_clean_spans = subtract_bad_intervals(rec_start, rec_stop, extra_excl)
+        spike_table = spike_table.loc[
+            mask_times_to_intervals(spike_table["time_s"].to_numpy(float), extra_clean_spans)
+        ]
     baseline_rates = condition_summary.loc[
         condition_summary.phase == BASELINE_PHASE
     ].set_index("waveform_cluster").mean_unit_rate_hz
@@ -755,24 +999,29 @@ def waveform_full_timecourse(
         count_parts = []
         for event in events.itertuples(index=False):
             bins = current.loc[current.event_id == event.event_id]
+            if bins.empty:
+                continue
             edges = np.append(bins.bin_start_s.to_numpy(float), float(bins.bin_stop_s.iloc[-1]))
             event_values = values[(values >= event.start_s) & (values < event.stop_s)]
             count_parts.append(np.histogram(event_values, bins=edges)[0])
-        current["n_spikes"] = np.concatenate(count_parts).astype(int)
+        current["n_spikes"] = (
+            np.concatenate(count_parts).astype(int) if count_parts else np.empty(0, dtype=int)
+        )
         current["n_units"] = n_units
         current["population_rate_hz_per_unit"] = np.where(
-            current.valid_duration_s > 0,
-            current.n_spikes / (n_units * current.valid_duration_s),
+            (n_units > 0) & (current.valid_duration_s > 0),
+            current.n_spikes / (max(n_units, 1) * current.valid_duration_s),
             np.nan,
         )
-        baseline_mean = float(baseline_rates.loc[cluster])
+        baseline_mean = float(baseline_rates.get(cluster, np.nan))
+        baseline_valid = bool(np.isfinite(baseline_mean) and baseline_mean > 0)
         current["baseline_condition_mean_rate_hz_per_unit"] = baseline_mean
         current["baseline_normalized_percent"] = (
             100 * current.population_rate_hz_per_unit / baseline_mean
-            if baseline_mean > 0
+            if baseline_valid
             else np.nan
         )
-        current["baseline_normalization_valid"] = baseline_mean > 0
+        current["baseline_normalization_valid"] = baseline_valid
         baseline_bins = current.loc[
             (current.phase == BASELINE_PHASE)
             & current.population_rate_hz_per_unit.notna(),
@@ -801,7 +1050,30 @@ def waveform_full_timecourse(
         current.insert(0, "cluster_label", CLUSTER_LABELS[cluster])
         current.insert(0, "waveform_cluster", cluster)
         pieces.append(current)
-    return pd.concat(pieces, ignore_index=True)
+    full_cols = [
+        "waveform_cluster",
+        "cluster_label",
+        "event_id",
+        "phase",
+        "condition",
+        "bin_start_s",
+        "bin_stop_s",
+        "bin_center_s",
+        "bin_center_min",
+        "valid_duration_s",
+        "bin_width_s",
+        "n_spikes",
+        "n_units",
+        "population_rate_hz_per_unit",
+        "baseline_condition_mean_rate_hz_per_unit",
+        "baseline_normalized_percent",
+        "baseline_normalization_valid",
+        "baseline_zscore",
+        "smoothed_rate_hz_per_unit",
+        "smoothed_normalized_percent",
+        "smoothed_baseline_zscore",
+    ]
+    return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=full_cols)
 
 
 def activity_unit_timecourse(
@@ -809,41 +1081,89 @@ def activity_unit_timecourse(
     patterns: pd.DataFrame,
     events: pd.DataFrame,
     bad: pd.DataFrame,
+    unit_channels: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     template = build_bin_template(events, bad)
+    rec_start = float(events["start_s"].min()) if not events.empty else 0.0
+    rec_stop = float(events["stop_s"].max()) if not events.empty else 0.0
+    has_channel_local = (
+        bad is not None
+        and not bad.empty
+        and "channel_id" in bad.columns
+        and bool(bad["channel_id"].notna().any())
+        and bool(unit_channels)
+    )
     good_spikes = spikes.loc[spikes.time_is_good]
+    base_excl = _pulse_bad_intervals() if has_channel_local else _local_and_pulse_bad(bad)
+    if not base_excl.empty and not good_spikes.empty:
+        base_clean_spans = subtract_bad_intervals(rec_start, rec_stop, base_excl)
+        good_spikes = good_spikes.loc[
+            mask_times_to_intervals(good_spikes["time_s"].to_numpy(float), base_clean_spans)
+        ]
     spikes_by_unit = {
-        unit: group.time_s.to_numpy(float)
+        str(unit): group.time_s.to_numpy(float)
         for unit, group in good_spikes.groupby("unit_id", observed=True)
     }
+    channel_clock_cache: dict[str, tuple[object, list[tuple[float, float]] | None]] = {}
     metadata = patterns.set_index("unit_id")
     pieces = []
     for unit_id in patterns.unit_id:
         current = template.copy()
-        values = spikes_by_unit.get(unit_id, np.empty(0, dtype=float))
+        values = spikes_by_unit.get(str(unit_id), np.empty(0, dtype=float))
+        ch = unit_channels.get(str(unit_id)) if has_channel_local and unit_channels is not None else None
+        if ch is not None and not current.empty:
+            if ch not in channel_clock_cache:
+                unit_bad = _unit_bad_with_pulses(bad, ch)
+                ch_clock = clean_time_clock(unit_bad, REC_NAME)
+                local_only = bad.loc[bad["channel_id"].notna()]
+                local_ch_bad = bad_for_recording(local_only, REC_NAME, channel_ids=(ch,))
+                local_spans = (
+                    subtract_bad_intervals(rec_start, rec_stop, local_ch_bad)
+                    if not local_ch_bad.empty
+                    else None
+                )
+                channel_clock_cache[ch] = (ch_clock, local_spans)
+            ch_clock, local_spans = channel_clock_cache[ch]
+            if local_spans is not None and values.size:
+                values = values[mask_times_to_intervals(values, local_spans)]
+            starts = current["bin_start_s"].to_numpy(float)
+            stops = current["bin_stop_s"].to_numpy(float)
+            current["valid_duration_s"] = np.maximum(0.0, ch_clock(stops) - ch_clock(starts))
         count_parts = []
         for event in events.itertuples(index=False):
             bins = current.loc[current.event_id == event.event_id]
+            if bins.empty:
+                continue
             edges = np.append(bins.bin_start_s.to_numpy(float), float(bins.bin_stop_s.iloc[-1]))
             event_values = values[(values >= event.start_s) & (values < event.stop_s)]
             count_parts.append(np.histogram(event_values, bins=edges)[0])
-        current["n_spikes"] = np.concatenate(count_parts).astype(int)
+        current["n_spikes"] = (
+            np.concatenate(count_parts).astype(int) if count_parts else np.empty(0, dtype=int)
+        )
         current["rate_hz"] = np.where(
             current.valid_duration_s > 0,
             current.n_spikes / current.valid_duration_s,
             np.nan,
         )
         valid = current.loc[current.rate_hz.notna(), "rate_hz"]
-        q05, q95 = valid.quantile([0.05, 0.95])
-        spread = float(q95 - q05)
-        current["unit_robust_scaled_0_1"] = (
-            ((current.rate_hz - q05) / spread).clip(0, 1) if spread > 0 else 0.0
-        )
-        mean = float(valid.mean())
-        sd = float(valid.std(ddof=1))
-        current["unit_zscore"] = (
-            (current.rate_hz - mean) / sd if sd > 0 else 0.0
-        )
+        if valid.empty:
+            current["unit_robust_scaled_0_1"] = np.nan
+            current["unit_zscore"] = np.nan
+        else:
+            q05, q95 = valid.quantile([0.05, 0.95])
+            spread = float(q95 - q05)
+            current["unit_robust_scaled_0_1"] = (
+                ((current.rate_hz - q05) / spread).clip(0, 1)
+                if np.isfinite(spread) and spread > 0
+                else 0.0
+            )
+            mean = float(valid.mean())
+            sd = float(valid.std(ddof=1))
+            current["unit_zscore"] = (
+                (current.rate_hz - mean) / sd
+                if np.isfinite(sd) and sd > 0
+                else np.nan
+            )
         current["unit_scaled_smoothed_3min"] = current.groupby("phase", observed=True)[
             "unit_robust_scaled_0_1"
         ].transform(lambda x: x.rolling(3, center=True, min_periods=1).median())
@@ -861,7 +1181,29 @@ def activity_unit_timecourse(
         ]:
             current[column] = metadata.loc[unit_id, column]
         pieces.append(current)
-    return pd.concat(pieces, ignore_index=True)
+    unit_psth_cols = [
+        "unit_id",
+        "event_id",
+        "phase",
+        "condition",
+        "bin_start_s",
+        "bin_stop_s",
+        "bin_center_s",
+        "bin_center_min",
+        "valid_duration_s",
+        "bin_width_s",
+        "n_spikes",
+        "rate_hz",
+        "unit_robust_scaled_0_1",
+        "unit_zscore",
+        "unit_scaled_smoothed_3min",
+        "waveform_cluster",
+        "cluster_label",
+        "quality_tier",
+        "activity_pattern",
+        "activity_pattern_label",
+    ]
+    return pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame(columns=unit_psth_cols)
 
 
 def activity_pattern_summary(patterns: pd.DataFrame) -> pd.DataFrame:
@@ -884,7 +1226,22 @@ def activity_pattern_summary(patterns: pd.DataFrame) -> pd.DataFrame:
                 "mean_recovery_rate_hz": group.recovery_rate_hz.mean(),
             }
         )
-    return pd.DataFrame(rows)
+    if rows:
+        return pd.DataFrame(rows)
+    return pd.DataFrame(
+        {
+            "activity_pattern": pd.Series(dtype="object"),
+            "activity_pattern_label": pd.Series(dtype="object"),
+            "n_units": pd.Series(dtype="int64"),
+            "fraction_of_curated_units": pd.Series(dtype="float64"),
+            "median_treatment_vs_baseline_log2fc": pd.Series(dtype="float64"),
+            "median_recovery_vs_treatment_log2fc": pd.Series(dtype="float64"),
+            "median_recovery_vs_baseline_log2fc": pd.Series(dtype="float64"),
+            "mean_baseline_rate_hz": pd.Series(dtype="float64"),
+            "mean_treatment_rate_hz": pd.Series(dtype="float64"),
+            "mean_recovery_rate_hz": pd.Series(dtype="float64"),
+        }
+    )
 
 
 def activity_raster_order(patterns: pd.DataFrame) -> pd.DataFrame:
@@ -899,11 +1256,16 @@ def activity_raster_order(patterns: pd.DataFrame) -> pd.DataFrame:
         group["activity_pattern_raster_row"] = running + np.arange(len(group), dtype=int)
         running += len(group)
         pieces.append(group)
-    return pd.concat(pieces, ignore_index=True)
+    if pieces:
+        return pd.concat(pieces, ignore_index=True)
+    empty = patterns.iloc[0:0].copy()
+    empty["pattern_row_within_group"] = pd.Series(dtype="int64")
+    empty["activity_pattern_raster_row"] = pd.Series(dtype="int64")
+    return empty
 
 
 def aggregate_activity_psth(unit_psth: pd.DataFrame) -> pd.DataFrame:
-    keys = [
+    group_keys = [
         "activity_pattern",
         "activity_pattern_label",
         "event_id",
@@ -913,12 +1275,40 @@ def aggregate_activity_psth(unit_psth: pd.DataFrame) -> pd.DataFrame:
         "bin_stop_s",
         "bin_center_s",
         "bin_center_min",
-        "valid_duration_s",
         "bin_width_s",
     ]
+    if unit_psth.empty:
+        return pd.DataFrame(
+            columns=[
+                "activity_pattern",
+                "activity_pattern_label",
+                "event_id",
+                "phase",
+                "condition",
+                "bin_start_s",
+                "bin_stop_s",
+                "bin_center_s",
+                "bin_center_min",
+                "valid_duration_s",
+                "bin_width_s",
+                "n_units",
+                "total_spikes",
+                "median_unit_scaled",
+                "q25_unit_scaled",
+                "q75_unit_scaled",
+                "mean_unit_zscore",
+                "population_rate_hz_per_unit",
+                "baseline_population_rate_hz_per_unit",
+                "baseline_normalized_percent",
+                "baseline_normalization_valid",
+                "smoothed_normalized_percent",
+            ]
+        )
     summary = (
-        unit_psth.groupby(keys, observed=True, dropna=False)
+        unit_psth.groupby(group_keys, observed=True, dropna=False)
         .agg(
+            valid_duration_s=("valid_duration_s", "mean"),
+            _total_unit_valid_duration_s=("valid_duration_s", "sum"),
             n_units=("unit_id", "nunique"),
             total_spikes=("n_spikes", "sum"),
             median_unit_scaled=("unit_scaled_smoothed_3min", "median"),
@@ -929,16 +1319,21 @@ def aggregate_activity_psth(unit_psth: pd.DataFrame) -> pd.DataFrame:
         .reset_index()
     )
     summary["population_rate_hz_per_unit"] = np.where(
-        summary.valid_duration_s > 0,
-        summary.total_spikes / (summary.n_units * summary.valid_duration_s),
+        summary._total_unit_valid_duration_s > 0,
+        summary.total_spikes / summary._total_unit_valid_duration_s,
         np.nan,
     )
+    summary = summary.drop(columns=["_total_unit_valid_duration_s"])
     baseline = {}
     for pattern, group in unit_psth.loc[
         (unit_psth.phase == BASELINE_PHASE) & (unit_psth.valid_duration_s > 0)
     ].groupby("activity_pattern", observed=True):
-        duration = group.drop_duplicates("bin_start_s").valid_duration_s.sum()
-        baseline[pattern] = group.n_spikes.sum() / (group.unit_id.nunique() * duration)
+        total_unit_duration = float(group.valid_duration_s.sum())
+        baseline[pattern] = (
+            float(group.n_spikes.sum()) / total_unit_duration
+            if total_unit_duration > 0
+            else np.nan
+        )
     summary["baseline_population_rate_hz_per_unit"] = summary.activity_pattern.map(baseline)
     summary["baseline_normalized_percent"] = (
         np.where(
@@ -961,16 +1356,15 @@ def aggregate_activity_psth(unit_psth: pd.DataFrame) -> pd.DataFrame:
 
 
 def canonical_aligned_waveform(template: np.ndarray) -> tuple[np.ndarray, float, int]:
-    main_index = int(np.argmax(np.ptp(template, axis=0)))
-    waveform = np.array(template[:, main_index], dtype=float, copy=True)
-    waveform -= np.median(waveform[:5])
-    if abs(np.max(waveform)) > abs(np.min(waveform)):
-        waveform = -waveform
-    trough_index = int(np.argmin(waveform))
-    trough_amplitude = float(abs(waveform[trough_index]))
-    if trough_amplitude <= 0:
+    arr = np.asarray(template, dtype=float)
+    if arr.ndim != 2 or arr.size == 0 or not np.any(np.isfinite(arr)):
+        return np.full_like(TARGET_TIME_MS, np.nan), np.nan, 0
+    clean_ptp = np.ptp(np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0), axis=0)
+    main_index = int(np.argmax(clean_ptp))
+    waveform, normalized, trough_amplitude, _ = _canonical_waveform(arr[:, main_index])
+    if not np.isfinite(trough_amplitude) or trough_amplitude <= 0:
         return np.full_like(TARGET_TIME_MS, np.nan), np.nan, main_index
-    normalized = waveform / trough_amplitude
+    trough_index = int(np.argmin(waveform))
     native_time_ms = (
         np.arange(len(normalized), dtype=float) - trough_index
     ) / (SAMPLING_RATE_HZ / 1000)
@@ -979,6 +1373,20 @@ def canonical_aligned_waveform(template: np.ndarray) -> tuple[np.ndarray, float,
 
 
 def extract_unit_waveforms(assignments: pd.DataFrame) -> pd.DataFrame:
+    wf_cols = [
+        "unit_id",
+        "quality_tier",
+        "waveform_cluster",
+        "cluster_label",
+        "activity_pattern",
+        "activity_pattern_label",
+        "time_from_trough_ms",
+        "normalized_amplitude",
+        "template_trough_amplitude_native",
+        "template_main_channel_index",
+    ]
+    if assignments.empty:
+        return pd.DataFrame(columns=wf_cols)
     templates = np.load(ANALYZER / "extensions/templates/average.npy", mmap_mode="r")
     sorting_info = json.loads(
         (ANALYZER / "sorting/numpysorting_info.json").read_text(encoding="utf-8")
@@ -1013,12 +1421,38 @@ def representative_for_group(
     wave = unit_waveforms.loc[unit_waveforms.unit_id.isin(members.unit_id)].pivot(
         index="unit_id", columns="time_from_trough_ms", values="normalized_amplitude"
     ).reindex(columns=TARGET_TIME_MS)
+    if wave.empty:
+        rep_unit = str(members["unit_id"].iloc[0]) if not members.empty else ""
+        curves = pd.DataFrame(
+            {
+                "time_from_trough_ms": TARGET_TIME_MS,
+                "median_normalized_amplitude": np.full_like(TARGET_TIME_MS, np.nan),
+                "q25_normalized_amplitude": np.full_like(TARGET_TIME_MS, np.nan),
+                "q75_normalized_amplitude": np.full_like(TARGET_TIME_MS, np.nan),
+                "representative_unit_id": rep_unit,
+                "representative_normalized_amplitude": np.full_like(TARGET_TIME_MS, np.nan),
+            }
+        )
+        return curves, {
+            "representative_unit_id": rep_unit,
+            "representative_waveform_rmse_to_group_median": np.nan,
+            "representative_waveform_time_coverage": 0.0,
+        }
     matrix = wave.to_numpy(float)
-    median = np.nanmedian(matrix, axis=0)
-    q25 = np.nanquantile(matrix, 0.25, axis=0)
-    q75 = np.nanquantile(matrix, 0.75, axis=0)
+    any_finite_col = np.any(np.isfinite(matrix), axis=0)
+    median = np.full(matrix.shape[1], np.nan, dtype=float)
+    q25 = np.full(matrix.shape[1], np.nan, dtype=float)
+    q75 = np.full(matrix.shape[1], np.nan, dtype=float)
+    if np.any(any_finite_col):
+        median[any_finite_col] = np.nanmedian(matrix[:, any_finite_col], axis=0)
+        q25[any_finite_col] = np.nanquantile(matrix[:, any_finite_col], 0.25, axis=0)
+        q75[any_finite_col] = np.nanquantile(matrix[:, any_finite_col], 0.75, axis=0)
     valid = np.isfinite(matrix) & np.isfinite(median[None, :])
-    rmse = np.sqrt(np.nanmean(np.where(valid, (matrix - median[None, :]) ** 2, np.nan), axis=1))
+    sq = np.where(valid, (matrix - median[None, :]) ** 2, np.nan)
+    has_valid_row = np.any(valid, axis=1)
+    rmse = np.full(matrix.shape[0], np.nan, dtype=float)
+    if np.any(has_valid_row):
+        rmse[has_valid_row] = np.sqrt(np.nanmean(sq[has_valid_row], axis=1))
     coverage = valid.mean(axis=1)
     member_by_id = members.set_index("unit_id").reindex(wave.index)
     feature_values = np.column_stack(
@@ -1028,18 +1462,33 @@ def representative_for_group(
             np.log1p(member_by_id.repolarization_slope_per_ms.clip(lower=0)),
             np.log1p(member_by_id.peak_to_peak_amplitude.clip(lower=0)),
         ]
-    )
-    center = np.nanmedian(feature_values, axis=0)
-    iqr = np.nanquantile(feature_values, 0.75, axis=0) - np.nanquantile(
-        feature_values, 0.25, axis=0
-    )
-    sd = np.nanstd(feature_values, axis=0, ddof=1)
-    scale = np.where(iqr > 0, iqr, np.where(sd > 0, sd, 1))
-    distance = np.sqrt(np.nanmean(((feature_values - center) / scale) ** 2, axis=1))
-    rmse_scale = np.nanmedian(rmse[rmse > 0]) if np.any(rmse > 0) else 1.0
-    distance_scale = np.nanmedian(distance[distance > 0]) if np.any(distance > 0) else 1.0
+    ).astype(float)
+    finite_feat_col = np.any(np.isfinite(feature_values), axis=0)
+    center = np.full(feature_values.shape[1], np.nan, dtype=float)
+    iqr = np.full(feature_values.shape[1], np.nan, dtype=float)
+    sd = np.full(feature_values.shape[1], np.nan, dtype=float)
+    if np.any(finite_feat_col):
+        center[finite_feat_col] = np.nanmedian(feature_values[:, finite_feat_col], axis=0)
+        iqr[finite_feat_col] = (
+            np.nanquantile(feature_values[:, finite_feat_col], 0.75, axis=0)
+            - np.nanquantile(feature_values[:, finite_feat_col], 0.25, axis=0)
+        )
+        sd[finite_feat_col] = np.nanstd(feature_values[:, finite_feat_col], axis=0, ddof=1)
+    scale = np.where(np.isfinite(iqr) & (iqr > 0), iqr, np.where(np.isfinite(sd) & (sd > 0), sd, 1.0))
+    scaled_sq = ((feature_values - center) / scale) ** 2
+    has_feat_row = np.any(np.isfinite(scaled_sq), axis=1)
+    distance = np.full(matrix.shape[0], np.nan, dtype=float)
+    if np.any(has_feat_row):
+        distance[has_feat_row] = np.sqrt(np.nanmean(scaled_sq[has_feat_row], axis=1))
+    rmse_scale = float(np.nanmedian(rmse[rmse > 0])) if np.any(rmse > 0) else 1.0
+    distance_scale = float(np.nanmedian(distance[distance > 0])) if np.any(distance > 0) else 1.0
     score = 0.5 * rmse / rmse_scale + 0.5 * distance / distance_scale + 0.25 * (1 - coverage)
-    rep_index = int(np.nanargmin(score))
+    if np.any(np.isfinite(score)):
+        rep_index = int(np.nanargmin(score))
+    elif np.any(np.isfinite(distance)):
+        rep_index = int(np.nanargmin(distance))
+    else:
+        rep_index = 0
     rep_unit = str(wave.index[rep_index])
     curves = pd.DataFrame(
         {
@@ -1119,10 +1568,68 @@ def representative_waveform_tables(
                 )
             composition.append(row)
     return (
-        pd.concat(class_curves, ignore_index=True),
-        pd.DataFrame(class_summary),
-        pd.DataFrame(composition),
-        pd.concat(atlas_curves, ignore_index=True),
+        pd.concat(class_curves, ignore_index=True)
+        if class_curves
+        else pd.DataFrame(
+            columns=[
+                "waveform_cluster",
+                "cluster_label",
+                "time_from_trough_ms",
+                "median_normalized_amplitude",
+                "q25_normalized_amplitude",
+                "q75_normalized_amplitude",
+                "representative_unit_id",
+                "representative_normalized_amplitude",
+            ]
+        )
+    ), (
+        pd.DataFrame(
+            class_summary,
+            columns=[
+                "waveform_cluster",
+                "cluster_label",
+                "n_units",
+                "representative_unit_id",
+                "representative_waveform_rmse_to_group_median",
+                "representative_waveform_time_coverage",
+            ],
+        )
+    ), (
+        pd.DataFrame(
+            composition,
+            columns=[
+                "activity_pattern",
+                "activity_pattern_label",
+                "waveform_cluster",
+                "cluster_label",
+                "n_units",
+                "percent_within_activity_pattern",
+                "n_strict",
+                "n_lenient",
+                "representative_unit_id",
+                "representative_waveform_rmse_to_group_median",
+                "representative_waveform_time_coverage",
+                "median_trough_to_peak_ms",
+                "median_half_width_ms",
+            ],
+        )
+    ), (
+        pd.concat(atlas_curves, ignore_index=True)
+        if atlas_curves
+        else pd.DataFrame(
+            columns=[
+                "activity_pattern",
+                "activity_pattern_label",
+                "waveform_cluster",
+                "cluster_label",
+                "time_from_trough_ms",
+                "median_normalized_amplitude",
+                "q25_normalized_amplitude",
+                "q75_normalized_amplitude",
+                "representative_unit_id",
+                "representative_normalized_amplitude",
+            ]
+        )
     )
 
 
@@ -1251,22 +1758,82 @@ def main() -> int:
     for table in (features, spikes, waveforms):
         table["unit_id"] = table.unit_id.astype(str)
 
-    # Resolve phase roles, waveform classes and sampling rate from the data before
-    # any figure or table code reads the module-level views of them.
-    global BASELINE_PHASE, TREATMENT_PHASE, RECOVERY_PHASE, CLUSTERS, CLUSTER_LABELS, SAMPLING_RATE_HZ
+    # Resolve phase roles, waveform classes, quality tiers, and sampling rate from
+    # the data before any figure or table code reads the module-level views of them.
+    global BASELINE_PHASE, TREATMENT_PHASE, RECOVERY_PHASE, CLUSTERS, CLUSTER_LABELS
+    global SAMPLING_RATE_HZ, QUALITY_TIERS
+    features_manifest = read_run_manifest(FEATURES_DIR / RUN_MANIFEST_NAME) or {}
+    manifest_tiers = (
+        features_manifest.get("extra", {}).get("quality_tiers")
+        if isinstance(features_manifest.get("extra"), dict)
+        else None
+    )
+    if isinstance(manifest_tiers, (list, tuple)) and manifest_tiers:
+        QUALITY_TIERS = [str(t) for t in manifest_tiers]
+    else:
+        QUALITY_TIERS = ["SUA_strict", "SUA_lenient"]
+    sorting_summary_path = SORTING_DIR / "sorting_summary.json"
+    sorting_duration_s: float | None = None
+    if sorting_summary_path.exists():
+        sorting_summary_payload = json.loads(sorting_summary_path.read_text(encoding="utf-8"))
+        SAMPLING_RATE_HZ = float(
+            sorting_summary_payload.get("sampling_rate_hz", SAMPLING_RATE_HZ)
+        )
+        for dur_key in ("duration_s", "total_duration_s", "sorting_duration_s"):
+            raw_dur = sorting_summary_payload.get(dur_key)
+            if raw_dur is not None:
+                try:
+                    cand_dur = float(raw_dur)
+                    if np.isfinite(cand_dur) and cand_dur > 0:
+                        sorting_duration_s = cand_dur
+                        break
+                except (TypeError, ValueError):
+                    pass
+    if sorting_duration_s is None and "sorting_duration_s" in spikes.columns and not spikes.empty:
+        dur_vals = pd.to_numeric(spikes["sorting_duration_s"], errors="coerce").dropna()
+        if not dur_vals.empty and np.isfinite(float(dur_vals.max())) and float(dur_vals.max()) > 0:
+            sorting_duration_s = float(dur_vals.max())
+    if sorting_duration_s is not None:
+        events["start_s"] = pd.to_numeric(events["start_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
+        events["stop_s"] = pd.to_numeric(events["stop_s"], errors="coerce").clip(
+            lower=0.0, upper=sorting_duration_s
+        )
     BASELINE_PHASE, TREATMENT_PHASE, RECOVERY_PHASE = resolve_phase_roles(events)
     CLUSTERS = resolve_clusters(waveforms)
     # Display labels come from the class id suffix (waveform_class_N -> "Waveform
     # class N"), never from the enumerate position, so tables and figures agree
     # even when the recording holds a non-contiguous subset of global classes.
     CLUSTER_LABELS = {cluster: waveform_display_name(cluster) for cluster in CLUSTERS}
-    sorting_summary_path = SORTING_DIR / "sorting_summary.json"
-    if sorting_summary_path.exists():
-        SAMPLING_RATE_HZ = float(
-            json.loads(sorting_summary_path.read_text(encoding="utf-8")).get(
-                "sampling_rate_hz", SAMPLING_RATE_HZ
-            )
-        )
+    unit_channels: dict[str, str] = {}
+    wf_feat_path = SUA_DIR / "unit_waveform_features.parquet"
+    ch_candidates = (
+        "main_channel_id",
+        "extremum_channel_id",
+        "channel_id",
+        "best_channel",
+        "peak_channel_id",
+        "max_channel_id",
+    )
+    for src_df in (
+        pd.read_parquet(wf_feat_path) if wf_feat_path.is_file() else None,
+        waveforms,
+        pd.read_parquet(metrics_path) if Path(metrics_path).is_file() else None,
+    ):
+        if src_df is None or src_df.empty or "unit_id" not in src_df.columns:
+            continue
+        sub_src = src_df
+        if "recording_id" in sub_src.columns:
+            sub_src = sub_src.loc[sub_src["recording_id"].astype(str) == REC_NAME]
+        ch_col = next((c for c in ch_candidates if c in sub_src.columns), None)
+        if ch_col is None:
+            continue
+        for row in sub_src[["unit_id", ch_col]].itertuples(index=False):
+            uid = normalize_id_str(row[0])
+            cid = normalize_id_str(row[1])
+            if uid and cid and uid not in unit_channels:
+                unit_channels[uid] = cid
 
     transitions = build_transitions(events)
     assignments = waveform_assignments(waveforms)
@@ -1306,35 +1873,50 @@ def main() -> int:
         recovery_phase=RECOVERY_PHASE,
         config=activity_config,
     )
-    primary_pattern = patterns.set_index("unit_id")["activity_pattern"]
-    pattern_sensitivity["primary_activity_pattern"] = pattern_sensitivity[
-        "unit_id"
-    ].map(primary_pattern)
-    pattern_sensitivity["matches_primary_pattern"] = (
-        pattern_sensitivity["activity_pattern"]
-        == pattern_sensitivity["primary_activity_pattern"]
-    )
-    sensitivity_summary = (
-        pattern_sensitivity.groupby(
-            [
+    if pattern_sensitivity.empty:
+        pattern_sensitivity["primary_activity_pattern"] = pd.Series(dtype=object)
+        pattern_sensitivity["matches_primary_pattern"] = pd.Series(dtype=bool)
+        sensitivity_summary = pd.DataFrame(
+            columns=[
                 "sensitivity_threshold_abs_log2fc",
                 "sensitivity_rate_floor_hz",
-            ],
-            observed=True,
+                "n_units",
+                "fraction_matching_primary",
+                "n_patterns",
+            ]
         )
-        .agg(
-            n_units=("unit_id", "nunique"),
-            fraction_matching_primary=(
-                "matches_primary_pattern",
-                "mean",
-            ),
-            n_patterns=("activity_pattern", "nunique"),
+    else:
+        primary_pattern = patterns.set_index("unit_id")["activity_pattern"]
+        pattern_sensitivity["primary_activity_pattern"] = pattern_sensitivity[
+            "unit_id"
+        ].map(primary_pattern)
+        pattern_sensitivity["matches_primary_pattern"] = (
+            pattern_sensitivity["activity_pattern"]
+            == pattern_sensitivity["primary_activity_pattern"]
         )
-        .reset_index()
-    )
+        sensitivity_summary = (
+            pattern_sensitivity.groupby(
+                [
+                    "sensitivity_threshold_abs_log2fc",
+                    "sensitivity_rate_floor_hz",
+                ],
+                observed=True,
+            )
+            .agg(
+                n_units=("unit_id", "nunique"),
+                fraction_matching_primary=(
+                    "matches_primary_pattern",
+                    "mean",
+                ),
+                n_patterns=("activity_pattern", "nunique"),
+            )
+            .reset_index()
+        )
     pattern_summary = activity_pattern_summary(patterns)
     pattern_order = activity_raster_order(patterns)
-    unit_psth = activity_unit_timecourse(spikes, patterns, events, bad)
+    unit_psth = activity_unit_timecourse(
+        spikes, patterns, events, bad, unit_channels=unit_channels
+    )
     pattern_psth = aggregate_activity_psth(unit_psth)
 
     combined = patterns.merge(
@@ -1356,12 +1938,16 @@ def main() -> int:
     class_curves, class_reps, composition, atlas_curves = representative_waveform_tables(
         combined, unit_waveforms
     )
-    cross_tab = pd.crosstab(
-        patterns.activity_pattern,
-        patterns.waveform_cluster,
-        margins=True,
-        margins_name="total",
-    ).reset_index()
+    cross_tab = (
+        pd.crosstab(
+            patterns.activity_pattern,
+            patterns.waveform_cluster,
+            margins=True,
+            margins_name="total",
+        ).reset_index()
+        if not patterns.empty
+        else pd.DataFrame(columns=["activity_pattern", "total"])
+    )
 
     tables = {
         "sua_waveform_cluster_assignments": assignments,
@@ -1492,13 +2078,29 @@ def main() -> int:
         "inference": "single slice; descriptive only; units are not biological replicates",
     }
     inputs = [
-        FEATURES_DIR / "unit_condition_features.parquet", FEATURES_DIR / "sorted_unit_spikes.parquet",
-        SUA_DIR / "putative_waveform_classes.parquet", SUA_DIR / "unit_quality_metrics.parquet", metrics_path,
-        bad_intervals_path, sorting_summary_path, Path(waveform_model_reference), global_assignment_path,
-        ANALYZER / "extensions/templates/average.npy", ANALYZER / "sorting/numpysorting_info.json",
+        FEATURES_DIR / "unit_condition_features.parquet",
+        FEATURES_DIR / "sorted_unit_spikes.parquet",
+        SUA_DIR / "putative_waveform_classes.parquet",
+        SUA_DIR / "unit_quality_metrics.parquet",
+        metrics_path,
     ]
-    if global_assignment_used:
-        inputs.append(GROUP_WAVEFORM_DIR / RUN_MANIFEST_NAME)
+    for optional_path in (
+        bad_intervals_path if bad_intervals_available else None,
+        sorting_summary_path if sorting_summary_path.is_file() else None,
+        Path(waveform_model_reference) if Path(waveform_model_reference).is_file() else None,
+        global_assignment_path if global_assignment_used else None,
+        (GROUP_WAVEFORM_DIR / RUN_MANIFEST_NAME) if global_assignment_used else None,
+        _resolve_pulses_path(),
+    ):
+        if optional_path is not None and optional_path.is_file():
+            inputs.append(optional_path)
+    if not assignments.empty:
+        for analyzer_path in (
+            ANALYZER / "extensions/templates/average.npy",
+            ANALYZER / "sorting/numpysorting_info.json",
+        ):
+            if analyzer_path.is_file():
+                inputs.append(analyzer_path)
     write_run_manifest(OUT / RUN_MANIFEST_NAME, "sua-detailed", inputs, PIPELINE_CONFIG,
                        metadata_inputs={"events": EVENTS_PATH}, report_fields=manifest)
     print(json.dumps(manifest, indent=2))

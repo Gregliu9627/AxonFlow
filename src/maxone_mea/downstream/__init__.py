@@ -43,6 +43,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SubjectInferenceEngine": (".inference", "SubjectInferenceEngine"),
     "assert_inference_unit_table": (".inference", "assert_inference_unit_table"),
     "bh_adjust": (".inference", "bh_adjust"),
+    "classify_semantic_stage": (".validator", "classify_semantic_stage"),
     "validate_custom_analysis_dir": (".validator", "validate_custom_analysis_dir"),
 }
 

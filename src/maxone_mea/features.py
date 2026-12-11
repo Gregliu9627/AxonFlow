@@ -9,6 +9,8 @@ import pandas as pd
 from .intervals import (
     bad_for_recording,
     mask_times_to_intervals,
+    normalize_id_series,
+    normalize_id_str,
     pulse_blank_intervals,
     subtract_bad_intervals,
     total_interval_duration,
@@ -16,7 +18,11 @@ from .intervals import (
 
 
 def _isi_features(
-    times_by_interval: list[np.ndarray], burst_isi_s: float, min_spikes: int
+    times_by_interval: list[np.ndarray],
+    burst_isi_s: float,
+    min_spikes: int,
+    *,
+    burst_isi_median_factor: float | None = None,
 ) -> dict[str, float]:
     total_spikes = sum(len(times) for times in times_by_interval)
     if total_spikes < min_spikes:
@@ -65,15 +71,19 @@ def _isi_features(
     cv2_values = (
         np.concatenate(cv2_parts) if cv2_parts else np.asarray([], dtype=float)
     )
+    med_isi = float(np.median(isi))
+    eff_burst_isi_s = float(burst_isi_s)
+    if burst_isi_median_factor is not None and np.isfinite(med_isi) and med_isi > 0:
+        eff_burst_isi_s = min(eff_burst_isi_s, float(burst_isi_median_factor) * med_isi)
     return {
-        "isi_median_s": float(np.median(isi)),
+        "isi_median_s": med_isi,
         "isi_cv": (
             float(np.std(isi, ddof=1) / mean_isi)
             if mean_isi > 0 and len(isi) >= 2
             else np.nan
         ),
         "cv2": float(np.mean(cv2_values)) if len(cv2_values) else np.nan,
-        "burst_isi_fraction": float(np.mean(isi <= burst_isi_s)),
+        "burst_isi_fraction": float(np.mean(isi <= eff_burst_isi_s)),
     }
 
 
@@ -104,9 +114,15 @@ def unit_condition_features(
     the recording duration (e.g. from sorting_summary.json) should pass it.
     """
     fs = float(sorting.sampling_frequency)
-    if sorting_duration_s is None:
-        sorting_duration_s = float(events["stop_s"].max())
     analysis_events = events.copy()
+    if recording_id is not None and "recording_id" in analysis_events.columns:
+        matched_ev = analysis_events.loc[
+            normalize_id_series(analysis_events["recording_id"]) == normalize_id_str(recording_id)
+        ]
+        if not matched_ev.empty:
+            analysis_events = matched_ev.copy()
+    if sorting_duration_s is None:
+        sorting_duration_s = float(analysis_events["stop_s"].max()) if not analysis_events.empty else 0.0
     analysis_events["declared_start_s"] = analysis_events["start_s"].astype(float)
     analysis_events["declared_stop_s"] = analysis_events["stop_s"].astype(float)
     analysis_events["start_s"] = analysis_events["declared_start_s"].clip(
@@ -179,13 +195,16 @@ def unit_condition_features(
             if ch_text and ch_text.lower() not in {"nan", "none"}:
                 norm_unit_channels[str(k)] = ch_text
 
+    from .sorting import extract_spike_frames_by_unit
+
+    frames_by_uid = extract_spike_frames_by_unit(sorting)
     feature_rows: list[dict[str, Any]] = []
     spike_rows: list[dict[str, Any]] = []
     for unit_id in sorting.unit_ids:
         uid_str = str(unit_id)
         ch_key: str | None = norm_unit_channels.get(uid_str)
         unit_bad, unit_bad_macro = _bad_tables_for_channel(ch_key)
-        all_frames = sorting.get_unit_spike_train(unit_id=unit_id, segment_index=0)
+        all_frames = frames_by_uid.get(uid_str, np.empty(0, dtype=np.int64))
         all_times = all_frames.astype(float) / fs
         for ev_idx, event in enumerate(event_records):
             declared_duration = max(0.0, float(event.declared_stop_s - event.declared_start_s))
@@ -204,10 +223,12 @@ def unit_condition_features(
             times_by_interval = [
                 times[(times >= start_s) & (times < stop_s)] for start_s, stop_s in isi_intervals
             ]
+            raw_med_fac = config.get("burst_isi_median_factor")
             features = _isi_features(
                 times_by_interval,
                 burst_isi_s=float(config["burst_isi_s"]),
                 min_spikes=int(config["min_spikes_for_isi"]),
+                burst_isi_median_factor=(float(raw_med_fac) if raw_med_fac is not None else None),
             )
             feature_rows.append(
                 {
@@ -233,32 +254,77 @@ def unit_condition_features(
         if ch_key not in _full_clean_cache:
             _full_clean_cache[ch_key] = subtract_bad_intervals(0.0, sorting_duration_s, unit_bad)
         spike_is_good = mask_times_to_intervals(all_times, _full_clean_cache[ch_key])
-        spike_rows.extend(
-            {
-                "recording_id": recording_id,
-                "unit_id": uid_str,
-                "frame_no_relative": int(frame),
-                "time_s": float(time),
-                "sorting_duration_s": sorting_duration_s,
-                "time_is_good": bool(is_good),
-            }
-            for frame, time, is_good in zip(all_frames, all_times, spike_is_good, strict=True)
-        )
+        if norm_unit_channels:
+            spike_rows.extend(
+                {
+                    "recording_id": recording_id,
+                    "unit_id": uid_str,
+                    "main_channel_id": ch_key,
+                    "frame_no_relative": int(frame),
+                    "time_s": float(time),
+                    "sorting_duration_s": sorting_duration_s,
+                    "time_is_good": bool(is_good),
+                }
+                for frame, time, is_good in zip(all_frames, all_times, spike_is_good, strict=True)
+            )
+        else:
+            spike_rows.extend(
+                {
+                    "recording_id": recording_id,
+                    "unit_id": uid_str,
+                    "frame_no_relative": int(frame),
+                    "time_s": float(time),
+                    "sorting_duration_s": sorting_duration_s,
+                    "time_is_good": bool(is_good),
+                }
+                for frame, time, is_good in zip(all_frames, all_times, spike_is_good, strict=True)
+            )
     feature_columns = [
         "recording_id", "unit_id", "event_id", "condition", "start_s", "stop_s",
         "declared_start_s", "declared_stop_s", "declared_duration_s", "in_recording_duration_s",
         "event_outside_recording", "valid_duration_s", "excluded_duration_s", "n_valid_intervals",
         "n_spikes", "firing_rate_hz", "isi_median_s", "isi_cv", "cv2", "burst_isi_fraction",
     ]
-    spike_columns = [
-        "recording_id", "unit_id", "frame_no_relative", "time_s", "sorting_duration_s", "time_is_good",
-    ]
     # Zero curated units (e.g. every candidate manually excluded) is a valid outcome:
-    # emit schema-stable empty tables rather than failing the recording.
-    return (
-        pd.DataFrame(feature_rows, columns=None if feature_rows else feature_columns),
-        pd.DataFrame(spike_rows, columns=None if spike_rows else spike_columns),
-    )
+    # emit schema-stable, explicitly typed empty tables rather than failing the recording
+    # or producing object-dtype numeric columns that break downstream pandas concat/dtype gates.
+    if feature_rows:
+        features_df = pd.DataFrame(feature_rows)
+    else:
+        feat_str_cols = {"recording_id", "unit_id", "event_id", "condition"}
+        feat_int_cols = {"n_valid_intervals", "n_spikes"}
+        feat_bool_cols = {"event_outside_recording"}
+        features_df = pd.DataFrame(
+            {
+                col: pd.Series(
+                    dtype=(
+                        "object"
+                        if col in feat_str_cols
+                        else ("int64" if col in feat_int_cols else ("bool" if col in feat_bool_cols else "float64"))
+                    )
+                )
+                for col in feature_columns
+            }
+        )
+    if spike_rows:
+        spikes_df = pd.DataFrame(spike_rows)
+    else:
+        empty_spike_cols: dict[str, pd.Series] = {
+            "recording_id": pd.Series(dtype="object"),
+            "unit_id": pd.Series(dtype="object"),
+        }
+        if norm_unit_channels:
+            empty_spike_cols["main_channel_id"] = pd.Series(dtype="object")
+        empty_spike_cols.update(
+            {
+                "frame_no_relative": pd.Series(dtype="int64"),
+                "time_s": pd.Series(dtype="float64"),
+                "sorting_duration_s": pd.Series(dtype="float64"),
+                "time_is_good": pd.Series(dtype="bool"),
+            }
+        )
+        spikes_df = pd.DataFrame(empty_spike_cols)
+    return features_df, spikes_df
 
 
 def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
@@ -280,7 +346,7 @@ def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.Da
     reasons: list[str] = []
     strict_pass: list[bool] = []
     lenient_pass: list[bool] = []
-    corrected_used: list[bool] = []
+    corrected_used: list[set[str]] = []
     for _, row in result.iterrows():
         strict_fail, strict_corrected = _rule_failures(row, config.get("strict", {}))
         lenient_fail, lenient_corrected = _rule_failures(row, config.get("lenient", {}))
@@ -297,7 +363,7 @@ def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.Da
         reasons.append(reason)
         strict_pass.append(not strict_fail)
         lenient_pass.append(not lenient_fail)
-        corrected_used.append(bool(strict_corrected or lenient_corrected))
+        corrected_used.append(set(strict_corrected) | set(lenient_corrected))
     result["quality_tier"] = tiers
     result["quality_tier_reason"] = reasons
     result["passes_sua_strict"] = strict_pass
@@ -315,34 +381,18 @@ def assign_quality_tiers(metrics: pd.DataFrame, config: dict[str, Any]) -> pd.Da
                 else "not_high_confidence"
             )
             enhanced_reasons.append(";".join(failures))
-            corrected_used[position] = corrected_used[position] or bool(
-                enhanced_corrected
-            )
+            corrected_used[position].update(enhanced_corrected)
     else:
         enhanced_tiers = ["not_configured"] * len(result)
         enhanced_reasons = ["enhanced_strict_not_configured"] * len(result)
     result["quality_tier_enhanced"] = enhanced_tiers
     result["quality_tier_enhanced_reason"] = enhanced_reasons
     basis_labels: list[str] = []
-    has_ref_cols = any(
-        col in result.columns
-        for col in (
-            "presence_ratio_reference_span",
-            "amplitude_cv_range_reference_span",
-            "amplitude_cutoff_reference_span",
-        )
-    )
-    for pos, used in enumerate(corrected_used):
-        if used and has_ref_cols and any(
-            col in result.columns and pd.notna(result.iloc[pos].get(col))
-            for col in (
-                "presence_ratio_reference_span",
-                "amplitude_cv_range_reference_span",
-                "amplitude_cutoff_reference_span",
-            )
-        ):
+    ref_col_set = set(_CHALLENGE_PROTECTED_METRIC_COLUMNS.values())
+    for pos, used_cols in enumerate(corrected_used):
+        if used_cols & ref_col_set:
             basis_labels.append("challenge_protected_valid_time")
-        elif used:
+        elif used_cols:
             basis_labels.append("valid_time")
         else:
             basis_labels.append("full_duration")
@@ -372,12 +422,21 @@ def _resolve_metric_column(row: pd.Series, column: str) -> tuple[str, bool]:
     if protected is not None and protected in row.index and pd.notna(row[protected]):
         return protected, True
     preferred = _VALID_TIME_METRIC_COLUMNS.get(column)
-    if (
-        preferred is not None
-        and preferred in row.index
-        and (pd.notna(row[preferred]) or column == "presence_ratio")
-    ):
-        return preferred, True
+    if preferred is not None and preferred in row.index:
+        if pd.notna(row[preferred]):
+            return preferred, True
+        if column == "presence_ratio":
+            tot_dur = row.get("total_duration_s", np.nan)
+            mask_frac = row.get("masked_fraction", 0.0)
+            short_unmasked = (
+                pd.notna(tot_dur)
+                and float(tot_dur) < 60.0
+                and (pd.isna(mask_frac) or float(mask_frac) < 0.5)
+                and column in row.index
+                and pd.notna(row[column])
+            )
+            if not short_unmasked:
+                return preferred, True
     return column, False
 
 

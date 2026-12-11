@@ -19,8 +19,8 @@ minimum_n_for_test: 6
 # Placeholder levels — replace with your real label_column values.
 contrasts:
   - name: treatment_vs_baseline
-    reference: baseline
-    comparison: treatment
+    reference: baseline_VEHICLE
+    comparison: drug_DRUG
   - name: washout_vs_treatment
-    reference: treatment
-    comparison: washout
+    reference: drug_DRUG
+    comparison: washout_after_DRUG

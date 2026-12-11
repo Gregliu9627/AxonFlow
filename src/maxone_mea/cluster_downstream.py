@@ -99,17 +99,26 @@ def accepted_class_label(view: str, value: object) -> bool:
     if not label:
         return False
     if view == "waveform":
-        return label.startswith("waveform_") and not any(
-            token in label.lower()
-            for token in [
-                "invalid",
+        if label in {UNASSIGNED, "not_fitted", "not_in_assignment_tier", "K1_null", "-1"}:
+            return False
+        lowered_w = label.lower()
+        if any(
+            tok in lowered_w
+            for tok in (
                 "ambiguous",
+                "invalid",
                 "unassigned",
-                "noise",
+                "unmapped",
+                "missing",
                 "continuum",
-                "unresolved",
-            ]
-        )
+                "insufficient",
+                "not_fitted",
+                "not_clustered",
+                "noise",
+            )
+        ):
+            return False
+        return label.startswith("waveform_") or re.match(r"^W\d+$", label) is not None
     if view == "baseline_activity":
         return len(label) >= 2 and label[0] == "A" and label[1:].isdigit()
     if view == "hierarchical_taxonomy":
@@ -122,6 +131,7 @@ def accepted_class_label(view: str, value: object) -> bool:
         return re.match(HIERARCHICAL_LEAF_PATTERN, label) is not None
     if view == "pharmacodynamic":
         return label not in {
+            UNASSIGNED,
             "insufficient_data",
             "uncertain",
             "uncertain_response",
@@ -247,17 +257,28 @@ def select_primary_view(
 
 
 def _recording_metadata(recordings: pd.DataFrame) -> pd.DataFrame:
-    required = {
-        "recording_id",
-        "experimental_unit_id",
-        "subject_id",
-        "group",
-    }
+    required = {"recording_id", "experimental_unit_id"}
     missing = sorted(required - set(recordings))
     if missing:
         raise ValueError(f"recordings table is missing: {missing}")
-    metadata = recordings[list(required)].copy()
+    metadata = recordings.copy()
     metadata["recording_id"] = metadata["recording_id"].astype(str)
+    metadata["experimental_unit_id"] = metadata["experimental_unit_id"].astype(str)
+    if "subject_id" not in metadata.columns:
+        metadata["subject_id"] = metadata["experimental_unit_id"]
+    else:
+        metadata["subject_id"] = metadata["subject_id"].where(
+            metadata["subject_id"].notna() & (metadata["subject_id"].astype(str).str.strip() != ""),
+            metadata["experimental_unit_id"],
+        ).astype(str)
+    if "group" not in metadata.columns:
+        metadata["group"] = "ALL"
+    else:
+        metadata["group"] = metadata["group"].where(
+            metadata["group"].notna() & (metadata["group"].astype(str).str.strip() != ""),
+            "ALL",
+        ).astype(str)
+    metadata = metadata[["recording_id", "experimental_unit_id", "subject_id", "group"]].copy()
     if metadata["recording_id"].duplicated().any():
         raise ValueError("recordings table has duplicate recording_id")
     return metadata
@@ -696,11 +717,13 @@ def aitchison_permanova(
     paired: bool = False,
 ) -> dict[str, Any]:
     """Group-blind composition test with restricted paired permutations."""
+    design_expected_groups: set[str] | None = None
     if paired and not composition.empty:
         # Validate cohort design on pre-pivot unique (inference_unit_id, group) rows
         # so 0-candidate NaN rows cannot trigger spurious unpaired-design crashes, while
         # true between-subject designs still fail loudly.
         design_pairs = composition[["inference_unit_id", "group"]].drop_duplicates()
+        design_expected_groups = set(design_pairs["group"].astype(str).unique())
         _validate_paired_design(
             design_pairs["inference_unit_id"].astype(str).to_numpy(),
             design_pairs["group"].astype(str).to_numpy(),
@@ -726,8 +749,12 @@ def aitchison_permanova(
         fill_value=0.0,
     )
     if paired and not wide.empty:
-        # Retain only inference units present in every group after pivoting finite compositions.
-        expected_groups = set(wide.index.get_level_values("group").astype(str).unique())
+        # Retain only inference units present in every pre-filter group after pivoting finite compositions.
+        expected_groups = (
+            design_expected_groups
+            if design_expected_groups is not None
+            else set(wide.index.get_level_values("group").astype(str).unique())
+        )
         counts_per_unit = (
             wide.index.to_frame(index=False)
             .groupby("inference_unit_id")["group"]
@@ -735,6 +762,10 @@ def aitchison_permanova(
         )
         complete_units = set(counts_per_unit.loc[counts_per_unit == len(expected_groups)].index.astype(str))
         wide = wide.loc[wide.index.get_level_values("inference_unit_id").astype(str).isin(complete_units)]
+    had_unassigned_part = bool(UNASSIGNED in wide.columns)
+    if not wide.empty:
+        nonzero_cols = (wide.to_numpy(float) > 0.0).any(axis=0)
+        wide = wide.loc[:, nonzero_cols]
     labels = wide.index.get_level_values("group").astype(str).to_numpy()
     pair_ids = (
         wide.index.get_level_values("inference_unit_id")
@@ -750,9 +781,28 @@ def aitchison_permanova(
             "p_permutation": np.nan,
             "n_inference_units": effective_n,
             "n_composition_parts": int(wide.shape[1]),
-            "includes_unassigned_part": UNASSIGNED in wide.columns,
+            "includes_unassigned_part": had_unassigned_part,
         }
-    matrix = _clr(wide.to_numpy(float))
+    if "n_all_candidates" in comp_valid.columns:
+        med_cand = float(
+            comp_valid.groupby(["inference_unit_id", "group"], observed=True)["n_all_candidates"]
+            .first()
+            .median()
+        )
+    else:
+        med_cand = np.nan
+    adaptive_pseudo = (
+        min(0.005, 0.5 / max(med_cand, 1.0))
+        if (np.isfinite(med_cand) and med_cand > 0.0)
+        else 0.005
+    )
+    matrix = _clr(wide.to_numpy(float), pseudocount=adaptive_pseudo)
+    if paired:
+        # Remove per-pair subject intercepts so within-group residual variance reflects
+        # pair-by-condition interaction rather than inter-subject baseline spread.
+        for pid in np.unique(pair_ids):
+            pmask = pair_ids == pid
+            matrix[pmask] = matrix[pmask] - matrix[pmask].mean(axis=0, keepdims=True)
 
     def statistic(current: np.ndarray) -> float:
         overall = matrix.mean(axis=0)
@@ -768,7 +818,9 @@ def aitchison_permanova(
                 np.sum(np.square(current_matrix - center[None, :]))
             )
         df_between = len(groups) - 1
-        df_within = len(matrix) - len(groups)
+        df_within = (
+            (effective_n - 1) * df_between if paired else (len(matrix) - len(groups))
+        )
         if df_between <= 0 or df_within <= 0:
             return np.nan
         if within <= np.finfo(float).eps:
@@ -802,9 +854,9 @@ def aitchison_permanova(
     return {
         "pseudo_f": observed,
         "p_permutation": pvalue,
-        "n_inference_units": int(len(wide)),
+        "n_inference_units": effective_n,
         "n_composition_parts": int(wide.shape[1]),
-        "includes_unassigned_part": UNASSIGNED in wide.columns,
+        "includes_unassigned_part": had_unassigned_part,
     }
 
 
@@ -860,8 +912,17 @@ def pairwise_inference_contrasts(
     paired: bool = False,
     minimum_n_for_test: int = 5,
     group_column: str = "group",
+    is_proportion: bool | None = None,
 ) -> pd.DataFrame:
     min_n = max(2, int(minimum_n_for_test))
+    resolved_is_proportion = (
+        any(
+            tok in str(value_column).lower()
+            for tok in ("fraction", "proportion", "probability", "coverage")
+        )
+        if is_proportion is None
+        else bool(is_proportion)
+    )
     rows: list[dict[str, Any]] = []
     groupby: str | list[str] = (
         family_columns[0] if len(family_columns) == 1 else family_columns
@@ -912,18 +973,29 @@ def pairwise_inference_contrasts(
                     from .downstream.inference import _wilcoxon_two_sided_exact_ties
 
                     diffs = b - a
+                    scale_ab = max(
+                        float(np.max(np.abs(a))) if len(a) else 0.0,
+                        float(np.max(np.abs(b))) if len(b) else 0.0,
+                        1e-30,
+                    )
+                    tol_ab = 1e-12 * scale_ab
+                    all_equal = bool(np.all(np.abs(diffs) <= tol_ab))
                     p_secondary = (
-                        _wilcoxon_two_sided_exact_ties(diffs)
-                        if np.any(~np.isclose(a, b))
+                        _wilcoxon_two_sided_exact_ties(diffs, zero_tol=tol_ab)
+                        if not all_equal
                         else 1.0
                     )
-                    if np.allclose(a, b):
+                    if all_equal:
                         p_primary = 1.0
-                    elif np.isclose(float(np.std(diffs, ddof=1)), 0.0):
+                    elif float(np.std(diffs, ddof=1)) <= tol_ab:
                         p_primary = p_secondary
                     else:
                         p_primary = float(stats.ttest_rel(a, b).pvalue)
-                    if np.all((a >= 0.0) & (a <= 1.0)) and np.all((b >= 0.0) & (b <= 1.0)):
+                    if (
+                        resolved_is_proportion
+                        and np.all((a >= 0.0) & (a <= 1.0))
+                        and np.all((b >= 0.0) & (b <= 1.0))
+                    ):
                         la = np.log(np.clip(a, 0.005, 0.995) / (1.0 - np.clip(a, 0.005, 0.995)))
                         lb = np.log(np.clip(b, 0.005, 0.995) / (1.0 - np.clip(b, 0.005, 0.995)))
                         ldiffs = lb - la
@@ -947,15 +1019,25 @@ def pairwise_inference_contrasts(
                 b = second_table[value_column].to_numpy(float)
                 if len(a) >= min_n and len(b) >= min_n:
                     p_secondary = float(stats.mannwhitneyu(a, b).pvalue)
-                    if np.isclose(float(np.std(a, ddof=1)), 0.0) and np.isclose(float(np.std(b, ddof=1)), 0.0):
-                        p_primary = 1.0 if np.isclose(float(np.mean(a)), float(np.mean(b))) else p_secondary
+                    scale_ab = max(
+                        float(np.max(np.abs(a))) if len(a) else 0.0,
+                        float(np.max(np.abs(b))) if len(b) else 0.0,
+                        1e-30,
+                    )
+                    tol_ab = 1e-12 * scale_ab
+                    if float(np.std(a, ddof=1)) <= tol_ab and float(np.std(b, ddof=1)) <= tol_ab:
+                        p_primary = 1.0 if abs(float(np.mean(a)) - float(np.mean(b))) <= tol_ab else p_secondary
                     else:
                         p_primary = float(
                             stats.ttest_ind(
                                 a, b, equal_var=False, nan_policy="omit"
                             ).pvalue
                         )
-                    if np.all((a >= 0.0) & (a <= 1.0)) and np.all((b >= 0.0) & (b <= 1.0)):
+                    if (
+                        resolved_is_proportion
+                        and np.all((a >= 0.0) & (a <= 1.0))
+                        and np.all((b >= 0.0) & (b <= 1.0))
+                    ):
                         la = np.log(np.clip(a, 0.005, 0.995) / (1.0 - np.clip(a, 0.005, 0.995)))
                         lb = np.log(np.clip(b, 0.005, 0.995) / (1.0 - np.clip(b, 0.005, 0.995)))
                         if np.isclose(float(np.std(la, ddof=1)), 0.0) and np.isclose(float(np.std(lb, ddof=1)), 0.0):
@@ -1145,6 +1227,28 @@ def within_phenotype_summary(
                 n_recordings=("recording_id", "nunique"),
             )
         )
+    # Complete the (inference_unit_id, group, analysis_label_column, phenotype, metric) grid
+    # so longitudinal/paired contrasts intersect finite pairs cleanly instead of crashing when
+    # one well has 0 sorted units of a given subtype in one phase.
+    unit_slots = (
+        inference[["inference_unit_id", "inference_unit_type", "subject_id", "group", analysis_label_column]]
+        .drop_duplicates()
+        .reset_index(drop=True)
+    )
+    pm_slots = inference[["phenotype", "metric"]].drop_duplicates().reset_index(drop=True)
+    full_grid = (
+        unit_slots.assign(_k=1)
+        .merge(pm_slots.assign(_k=1), on="_k")
+        .drop(columns="_k")
+    )
+    inference = full_grid.merge(
+        inference,
+        on=group_columns,
+        how="left",
+        validate="one_to_one",
+    )
+    inference["n_units"] = inference["n_units"].fillna(0).astype(int)
+    inference["n_recordings"] = inference["n_recordings"].fillna(0).astype(int)
     inference["view"] = view
     inference["inference_role"] = np.where(
         view in {"pharmacodynamic", "evoked"},
@@ -1301,9 +1405,11 @@ def trajectory_cluster_permutation_test(
     missing = sorted(required - set(curves))
     if missing:
         raise ValueError(f"curve table is missing: {missing}")
+    first, second = str(first), str(second)
     selected = curves.loc[
         curves["group"].astype(str).isin([first, second])
     ].copy()
+    selected["group"] = selected["group"].astype(str)
     selected[value_column] = pd.to_numeric(
         selected[value_column], errors="coerce"
     )
@@ -1340,26 +1446,31 @@ def trajectory_cluster_permutation_test(
         keep = coverage >= minimum_bin_coverage
         if not np.any(keep):
             return pd.DataFrame(), pd.DataFrame()
-        times = times[keep]
-        differences = differences[:, keep]
-        counts = np.sum(np.isfinite(differences), axis=0)
-        minimum_n = int(np.min(counts))
+        counts_all = np.sum(np.isfinite(differences), axis=0)
+        counts_kept = counts_all[keep]
+        minimum_n = int(np.min(counts_kept))
         if minimum_n < 2:
             return pd.DataFrame(), pd.DataFrame()
-        threshold = float(stats.t.ppf(0.975, minimum_n - 1))
+        # Preserve the full sorted time grid and set low-coverage gap bins to NaN so
+        # `_clusters` never splices disjoint episodes across masked gaps; use per-bin df.
+        threshold_full = np.full(len(times), np.inf, dtype=float)
+        threshold_full[keep] = stats.t.ppf(0.975, np.maximum(counts_kept - 1, 1))
         observed_t = _one_sample_t(differences)
+        observed_t[~keep] = np.nan
         null_max = np.zeros(max(0, n_permutations), dtype=float)
         for iteration in range(len(null_max)):
             signs = rng.choice([-1.0, 1.0], size=(len(differences), 1))
             permuted_t = _one_sample_t(differences * signs)
+            permuted_t[~keep] = np.nan
             null_max[iteration] = max(
-                (row[2] for row in _clusters(permuted_t, threshold)),
+                (row[2] for row in _clusters(permuted_t, threshold_full)),
                 default=0.0,
             )
+        threshold = threshold_full
         coverage_table = pd.DataFrame(
             {
-                time_column: times,
-                "n_paired_inference_units": counts,
+                time_column: times[keep],
+                "n_paired_inference_units": counts_kept,
                 "coverage_fraction": coverage[keep],
             }
         )
@@ -1383,27 +1494,21 @@ def trajectory_cluster_permutation_test(
         )
         if not np.any(keep):
             return pd.DataFrame(), pd.DataFrame()
-        times = times[keep]
-        matrix = matrix[:, keep]
-        observed_t = _welch_t(
-            matrix[labels == first], matrix[labels == second]
-        )
         minimum_n = min(
-            int(np.min(np.sum(np.isfinite(matrix[labels == first]), axis=0))),
-            int(np.min(np.sum(np.isfinite(matrix[labels == second]), axis=0))),
+            int(np.min(np.sum(np.isfinite(first_matrix[:, keep]), axis=0))),
+            int(np.min(np.sum(np.isfinite(second_matrix[:, keep]), axis=0))),
         )
         if minimum_n < 2:
             return pd.DataFrame(), pd.DataFrame()
+        observed_t = _welch_t(first_matrix, second_matrix)
+        observed_t[~keep] = np.nan
         # The statistic is a Welch t, so the cluster-forming threshold uses
-        # the per-bin Welch-Satterthwaite df rather than the pooled df
-        # t.ppf(0.975, n1 + n2 - 2), which assumed equal variances the
-        # statistic does not. (Type-I control remains permutation-based; this
-        # aligns the effective threshold with the statistic.)
-        threshold = stats.t.ppf(
+        # the per-bin Welch-Satterthwaite df rather than the pooled df.
+        # Keep the full time grid with NaN on ~keep bins so gaps break clusters.
+        threshold_full = np.full(len(times), np.inf, dtype=float)
+        threshold_full[keep] = stats.t.ppf(
             0.975,
-            _welch_satterthwaite_df(
-                matrix[labels == first], matrix[labels == second]
-            ),
+            _welch_satterthwaite_df(first_matrix[:, keep], second_matrix[:, keep]),
         )
         null_max = np.zeros(max(0, n_permutations), dtype=float)
         for iteration in range(len(null_max)):
@@ -1412,20 +1517,22 @@ def trajectory_cluster_permutation_test(
                 matrix[permuted == first],
                 matrix[permuted == second],
             )
+            permuted_t[~keep] = np.nan
             null_max[iteration] = max(
-                (row[2] for row in _clusters(permuted_t, threshold)),
+                (row[2] for row in _clusters(permuted_t, threshold_full)),
                 default=0.0,
             )
+        threshold = threshold_full
         coverage_table = pd.DataFrame(
             {
-                time_column: times,
+                time_column: times[keep],
                 f"coverage_{first}": first_coverage[keep],
                 f"coverage_{second}": second_coverage[keep],
                 f"n_{first}": np.sum(
-                    np.isfinite(matrix[labels == first]), axis=0
+                    np.isfinite(first_matrix[:, keep]), axis=0
                 ),
                 f"n_{second}": np.sum(
-                    np.isfinite(matrix[labels == second]), axis=0
+                    np.isfinite(second_matrix[:, keep]), axis=0
                 ),
             }
         )
@@ -1579,7 +1686,17 @@ def run_cluster_downstream(
     subj_groups_max = int(
         rec_meta_check.groupby("subject_id", observed=True)["group"].nunique().max()
     ) if not rec_meta_check.empty else 0
-    pair_across_phases = bool(paired and subj_groups_max <= 1)
+    phase_col_check = (
+        analysis_label_column
+        if analysis_label_column in unit_features.columns
+        else ("condition" if "condition" in unit_features.columns else None)
+    )
+    n_phases_total = (
+        int(unit_features[phase_col_check].dropna().astype(str).nunique())
+        if phase_col_check is not None and not unit_features.empty
+        else 0
+    )
+    pair_across_phases = bool(paired and subj_groups_max <= 1 and n_phases_total >= 2)
 
     composition_recording_parts: list[pd.DataFrame] = []
     composition_inference_parts: list[pd.DataFrame] = []
@@ -1607,6 +1724,7 @@ def run_cluster_downstream(
                     bh_family_columns=["view"],
                     paired=paired and not pair_across_phases,
                     minimum_n_for_test=minimum_n_for_test,
+                    is_proportion=True,
                 )
             )
             permanova_rows.append(

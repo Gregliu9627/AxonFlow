@@ -30,7 +30,7 @@ MANUAL_REVIEW_REASON = "manual spike waveform review: delete"
 DECISION_DELETE = "delete"
 DECISION_PASS = "pass"
 PRIMARY_TIERS = ("SUA_strict", "SUA_lenient")
-_TIER_RANK = {"SUA_strict": 0, "SUA_lenient": 1}
+_TIER_RANK = {"SUA_lenient": 0, "SUA_strict": 1}
 # Column binding a review/curation table to the exact automatic quality-metrics
 # table (by content hash) it was generated from.  Unit ids are arbitrary sorter
 # integers: after a re-sort the same ids name different neurons, so a curated
@@ -408,15 +408,18 @@ def load_unit_snippets(
     analyzer_dir: str,
     *,
     max_spikes_per_unit: int = 500,
+    unit_ids: Iterable[str] | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, np.ndarray]:
     """Read each unit's main-channel spike snippets from a SortingAnalyzer.
 
     The only function in this module that touches SpikeInterface, so every other
     piece stays importable and testable without the sorting stack.
     """
-    import spikeinterface as si
+    if analyzer is None:
+        import spikeinterface as si
 
-    analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
+        analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
     waveforms_extension = analyzer.get_extension("waveforms")
     if waveforms_extension is None:
         raise ValueError(
@@ -425,25 +428,39 @@ def load_unit_snippets(
     templates = analyzer.get_extension("templates").get_data()
     sparsity = analyzer.sparsity
     channel_ids = np.asarray(analyzer.channel_ids)
+    channel_index_by_str = {str(ch): idx for idx, ch in enumerate(channel_ids)}
+    requested_ids = {str(u) for u in unit_ids} if unit_ids is not None else None
 
     snippets: dict[str, np.ndarray] = {}
     for unit_index, unit_id in enumerate(analyzer.unit_ids):
+        if requested_ids is not None and str(unit_id) not in requested_ids:
+            continue
         template = np.asarray(templates[unit_index], dtype=float)
-        main_index = int(np.argmax(np.ptp(template, axis=0)))
-        main_channel_id = str(channel_ids[main_index])
-        unit_waveforms = np.asarray(
-            waveforms_extension.get_waveforms_one_unit(unit_id), dtype=float
-        )
         if sparsity is None:
+            main_index = int(np.argmax(np.ptp(np.nan_to_num(template, nan=0.0), axis=0)))
             sparse_channel_index = main_index
         else:
             sparse_ids = [str(item) for item in sparsity.unit_id_to_channel_ids[unit_id]]
+            sparse_dense_indices = [
+                channel_index_by_str[cid] for cid in sparse_ids if cid in channel_index_by_str
+            ]
+            if not sparse_dense_indices:
+                raise ValueError(
+                    f"unit {unit_id}: sparse channel set {sparse_ids} shares no channels with analyzer"
+                )
+            ptp_sparse = np.ptp(np.nan_to_num(template[:, sparse_dense_indices], nan=0.0), axis=0)
+            best_pos = int(np.argmax(ptp_sparse))
+            main_index = sparse_dense_indices[best_pos]
+            main_channel_id = str(channel_ids[main_index])
             if main_channel_id not in sparse_ids:
                 raise ValueError(
                     f"unit {unit_id}: main channel {main_channel_id} is outside its sparse "
                     f"channel set {sparse_ids}"
                 )
             sparse_channel_index = sparse_ids.index(main_channel_id)
+        unit_waveforms = np.asarray(
+            waveforms_extension.get_waveforms_one_unit(unit_id), dtype=float
+        )
         selected = unit_waveforms[:, :, sparse_channel_index]
         if len(selected) > max_spikes_per_unit:
             idx = np.linspace(0, len(selected) - 1, int(max_spikes_per_unit), dtype=int)
@@ -461,11 +478,14 @@ def load_unit_footprints(
     *,
     max_channels: int = 16,
     min_rel_amp: float = 0.08,
+    unit_ids: Iterable[str] | None = None,
+    analyzer: Any | None = None,
 ) -> dict[str, list[list[float]]]:
     """Extract normalized 2D spatial footprint tuples ``[x_um, y_um, rel_ptp]`` per unit."""
-    import spikeinterface as si
+    if analyzer is None:
+        import spikeinterface as si
 
-    analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
+        analyzer = si.load_sorting_analyzer(analyzer_dir, load_extensions=True)
     tpl_ext = analyzer.get_extension("templates")
     if tpl_ext is None:
         return {}
@@ -476,8 +496,11 @@ def load_unit_footprints(
     if locs.ndim != 2 or locs.shape[1] < 2:
         return {}
     templates = np.asarray(tpl_ext.get_data(), dtype=float)
+    requested_ids = {str(u) for u in unit_ids} if unit_ids is not None else None
     footprints: dict[str, list[list[float]]] = {}
     for unit_index, unit_id in enumerate(analyzer.unit_ids):
+        if requested_ids is not None and str(unit_id) not in requested_ids:
+            continue
         tpl = templates[unit_index]
         if tpl.ndim != 2 or tpl.shape[1] != locs.shape[0]:
             continue
@@ -529,7 +552,10 @@ def build_review_units(
     )
     if not all_units:
         tiers = list(primary_tiers)
-        merged = merged.loc[merged["quality_tier"].isin(tiers)]
+        keep_tier = merged["quality_tier"].isin(tiers)
+        if "quality_tier_enhanced" in merged.columns:
+            keep_tier = keep_tier | merged["quality_tier_enhanced"].isin(tiers)
+        merged = merged.loc[keep_tier]
     if channel_qc is not None and not channel_qc.empty:
         qc = channel_qc.copy()
         qc["channel_id"] = qc["channel_id"].astype(str)
@@ -794,6 +820,7 @@ def parse_numbers_file(
                 f"{expected_fingerprint!r}; the page was regenerated and every "
                 "review number was renumbered"
             )
+    text = text.lstrip("\ufeff")
     tokens = [token for token in re.split(r"[\s,]+", text) if token]
     invalid = [token for token in tokens if not re.fullmatch(r"\d+", token)]
     if invalid:
@@ -835,7 +862,7 @@ def parse_browser_csv(
     from io import StringIO
 
     index = _validate_index(index)
-    table = pd.read_csv(StringIO(text), dtype=str, keep_default_na=False)
+    table = pd.read_csv(StringIO(text.lstrip("\ufeff")), dtype=str, keep_default_na=False)
     if "unit_key" not in table or "manual_decision" not in table:
         raise ValueError("the review CSV needs unit_key and manual_decision columns")
     if expected_fingerprint:
@@ -946,6 +973,12 @@ def curate_quality_metrics(
                 curated.loc[excluded, reason_column].fillna("").astype(str)
                 + f"; {MANUAL_REVIEW_REASON}"
             ).str.lstrip("; ")
+    for pass_col in ("passes_sua_strict", "passes_sua_lenient"):
+        if pass_col in curated.columns:
+            auto_pass_col = f"automated_{pass_col}"
+            if auto_pass_col not in curated.columns:
+                curated[auto_pass_col] = curated[pass_col]
+            curated.loc[excluded, pass_col] = False
     return curated
 
 
@@ -1020,7 +1053,7 @@ def render_review_html(
 
 
 _HTML_TEMPLATE = r"""<!doctype html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1052,7 +1085,7 @@ button.primary:hover { background: #1a5fd0; }
         cursor: pointer; user-select: none; transition: border-color .08s, box-shadow .08s; }
 .card:hover { border-color: #9aa4af; }
 .card.marked { border-color: #b4232a; box-shadow: inset 0 0 0 2px #b4232a; background: #fff6f6; }
-.card.marked .mark::after { content: "剔除"; }
+.card.marked .mark::after { content: "DELETE"; }
 .head { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11px; }
 .no { font-weight: 700; color: #1f6feb; }
 .mark { margin-left: auto; font-size: 10px; font-weight: 700; color: #b4232a; }
@@ -1074,35 +1107,32 @@ svg { display: block; width: 100%; height: auto; }
 <body>
 <header>
   <h1>__TITLE__</h1>
-  <p class="legend">点击卡片 = 标记为 <b>剔除</b>，再次点击取消。<b>未标记的单元默认审核通过</b>，
-     无需逐个确认。标记会自动保存在本浏览器中（仅对本页有效）。
-     页面指纹 <code id="fp"></code>——使用「复制编号」路径时需在
-     <code>apply-waveform-curation --review-fingerprint</code> 中提供该指纹。</p>
+  <p class="legend">Click a card to mark as <b>DELETE</b>; click again to unmark. <b>Unmarked units pass curation by default</b> — no per-unit confirmation is required. Marks are saved automatically in this browser (scoped to this page). Page fingerprint <code id="fp"></code> — pass this value via <code>apply-waveform-curation --review-fingerprint</code> when using the &ldquo;Copy numbers&rdquo; workflow.</p>
   <div class="controls">
-    <label>视图
+    <label>View
       <select id="view">
-        <option value="full">全尺度 + 10–90% 包络</option>
-        <option value="base">放大基线/尾部</option>
+        <option value="full">Full scale + 10–90% envelope</option>
+        <option value="base">Zoom baseline / tail</option>
       </select>
     </label>
-    <label>recording <select id="rec"><option value="">全部</option></select></label>
-    <label>tier <select id="tier"><option value="">全部</option></select></label>
-    <label>状态
+    <label>recording <select id="rec"><option value="">All</option></select></label>
+    <label>tier <select id="tier"><option value="">All</option></select></label>
+    <label>State
       <select id="state">
-        <option value="">全部</option>
-        <option value="marked">仅已标记</option>
-        <option value="unmarked">仅未标记</option>
+        <option value="">All</option>
+        <option value="marked">Marked only</option>
+        <option value="unmarked">Unmarked only</option>
       </select>
     </label>
-    <input type="search" id="q" placeholder="搜索 编号/recording/unit/通道" size="22">
-    <button id="mark-dups">一键标记全部疑似重复单元</button>
-    <button id="clear">清空标记</button>
-    <button id="copy">复制编号</button>
-    <button id="csv" class="primary">下载审核表 CSV</button>
-    <span class="counts">已标记 <b id="nmark">0</b> / __N__ · 当前显示 <span id="nshow">0</span></span>
+    <input type="search" id="q" placeholder="Search # / recording / unit / channel" size="26">
+    <button id="mark-dups">Mark all duplicate candidates</button>
+    <button id="clear">Clear marks</button>
+    <button id="copy">Copy numbers</button>
+    <button id="csv" class="primary">Download review CSV</button>
+    <span class="counts">Marked <b id="nmark">0</b> / __N__ · Showing <span id="nshow">0</span></span>
   </div>
   <div id="dup-warn" style="display:none;margin-top:6px;padding:6px 10px;border-radius:4px;background:#fff1f2;border:1px solid #fda4af;color:#9f1239;font-size:12px;"></div>
-  <textarea id="out" readonly placeholder="标记后这里会列出要剔除的编号"></textarea>
+  <textarea id="out" readonly placeholder="Marked unit numbers to delete will appear here"></textarea>
 </header>
 <div id="grid"></div>
 <script>
@@ -1236,7 +1266,7 @@ function render() {
   const shown = visible();
   grid.innerHTML = shown.length
     ? shown.map(cardHtml).join("")
-    : '<div class="empty">没有符合当前筛选条件的单元</div>';
+    : '<div class="empty">No units match the current filters</div>';
   document.getElementById("nshow").textContent = shown.length;
   document.getElementById("nmark").textContent = marked.size;
   const unmarkedDups = UNITS.filter(u => u.dup && !marked.has(u.key));
@@ -1244,7 +1274,7 @@ function render() {
   if (dupWarn) {
     if (unmarkedDups.length > 0) {
       dupWarn.style.display = "block";
-      dupWarn.textContent = "⚠️ 仍有 " + unmarkedDups.length + " 个疑似重复单元（duplicate_candidate_exclude）尚未标记剔除，直接导出将导致下游重复计数；可点击上方「一键标记全部疑似重复单元」。";
+      dupWarn.textContent = "⚠️ " + unmarkedDups.length + " duplicate candidate unit(s) (duplicate_candidate_exclude) remain unmarked; exporting as-is will double-count split units downstream. Click \"Mark all duplicate candidates\" above to exclude them.";
     } else {
       dupWarn.style.display = "none";
     }
@@ -1269,7 +1299,7 @@ document.getElementById("mark-dups").addEventListener("click", () => {
   render();
 });
 document.getElementById("clear").addEventListener("click", () => {
-  if (marked.size && confirm("清空全部 " + marked.size + " 个标记？")) { marked.clear(); render(); }
+  if (marked.size && confirm("Clear all " + marked.size + " mark(s)?")) { marked.clear(); render(); }
 });
 document.getElementById("copy").addEventListener("click", () => {
   const out = document.getElementById("out");

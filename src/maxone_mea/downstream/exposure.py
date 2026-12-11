@@ -22,7 +22,8 @@ import pandas as pd
 from ..features import _isi_features
 from ..intervals import (
     bad_for_recording,
-    mask_times_to_intervals,
+    normalize_id_series,
+    normalize_id_str,
     pulse_blank_intervals,
     subtract_bad_intervals,
     total_interval_duration,
@@ -103,9 +104,53 @@ class ExposureClock:
         self.excluded_intervals: pd.DataFrame = bad_for_recording(combined, self.recording_id)
         self.macro_bad_intervals: pd.DataFrame = bad_for_recording(macro_combined, self.recording_id)
         self._channel_mask_cache: dict[str, tuple[pd.DataFrame, pd.DataFrame]] = {}
+        local_bad_chs: set[str] = set()
+        if (
+            bad_intervals is not None
+            and not bad_intervals.empty
+            and "channel_id" in bad_intervals.columns
+        ):
+            rec_rows = bad_intervals
+            if "recording_id" in rec_rows.columns:
+                rec_rows = rec_rows.loc[
+                    normalize_id_series(rec_rows["recording_id"]) == normalize_id_str(self.recording_id)
+                ]
+            ch_non_na = rec_rows["channel_id"].dropna()
+            if not ch_non_na.empty:
+                local_bad_chs = {c for c in normalize_id_series(ch_non_na).unique() if c}
+        self._local_bad_channels: frozenset[str] = frozenset(local_bad_chs)
+        # Precompute shared (channel_id=None) recording-level bad tables once so channels
+        # without per-channel local masks never pay per-channel subtract_bad_intervals overhead.
+        if not self._local_bad_channels:
+            self._shared_bad_tables: tuple[pd.DataFrame, pd.DataFrame] = (
+                self.excluded_intervals,
+                self.macro_bad_intervals,
+            )
+        else:
+            shared_only = bad_for_recording(bad_intervals, self.recording_id, channel_ids=())
+            s_full_parts: list[pd.DataFrame] = []
+            s_macro_parts: list[pd.DataFrame] = []
+            if not shared_only.empty:
+                s_tag = shared_only.assign(recording_id=self.recording_id)
+                s_full_parts.append(s_tag)
+                s_macro_parts.append(s_tag)
+            if not self._merged_pulse_bad_tagged.empty:
+                s_full_parts.append(self._merged_pulse_bad_tagged)
+            if not self._wide_pulses_tagged.empty:
+                s_macro_parts.append(self._wide_pulses_tagged)
+            self._shared_bad_tables = (
+                bad_for_recording(pd.concat(s_full_parts, ignore_index=True), self.recording_id)
+                if s_full_parts
+                else pd.DataFrame(columns=["start_s", "stop_s"]),
+                bad_for_recording(pd.concat(s_macro_parts, ignore_index=True), self.recording_id)
+                if s_macro_parts
+                else pd.DataFrame(columns=["start_s", "stop_s"]),
+            )
 
     def _channel_bad_tables(self, channel_id: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-        ch_key = str(channel_id)
+        ch_key = normalize_id_str(channel_id)
+        if ch_key not in self._local_bad_channels:
+            return self._shared_bad_tables
         if ch_key in self._channel_mask_cache:
             return self._channel_mask_cache[ch_key]
         ch_base = bad_for_recording(
@@ -136,8 +181,11 @@ class ExposureClock:
 
     def clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
         """Return half-open observable intervals inside `[start_s, stop_s)` clipped to the recording."""
-        s = float(np.clip(float(start_s), 0.0, self.total_duration_s))
-        e = float(np.clip(float(stop_s), 0.0, self.total_duration_s))
+        raw_s, raw_e = float(start_s), float(stop_s)
+        if not (np.isfinite(raw_s) and np.isfinite(raw_e)):
+            return []
+        s = float(np.clip(raw_s, 0.0, self.total_duration_s))
+        e = float(np.clip(raw_e, 0.0, self.total_duration_s))
         if e <= s:
             return []
         return subtract_bad_intervals(s, e, self.excluded_intervals)
@@ -148,8 +196,11 @@ class ExposureClock:
         """Return half-open observable intervals inside `[start_s, stop_s)` for a specific channel."""
         if channel_id is None or not str(channel_id).strip():
             return self.clean_spans(start_s, stop_s)
-        s = float(np.clip(float(start_s), 0.0, self.total_duration_s))
-        e = float(np.clip(float(stop_s), 0.0, self.total_duration_s))
+        raw_s, raw_e = float(start_s), float(stop_s)
+        if not (np.isfinite(raw_s) and np.isfinite(raw_e)):
+            return []
+        s = float(np.clip(raw_s, 0.0, self.total_duration_s))
+        e = float(np.clip(raw_e, 0.0, self.total_duration_s))
         if e <= s:
             return []
         full_bad, _ = self._channel_bad_tables(str(channel_id).strip())
@@ -157,8 +208,11 @@ class ExposureClock:
 
     def isi_clean_spans(self, start_s: float, stop_s: float) -> list[tuple[float, float]]:
         """Return macro-artifact-free intervals for ISI partitioning without sub-25 ms pulse censoring."""
-        s = float(np.clip(float(start_s), 0.0, self.total_duration_s))
-        e = float(np.clip(float(stop_s), 0.0, self.total_duration_s))
+        raw_s, raw_e = float(start_s), float(stop_s)
+        if not (np.isfinite(raw_s) and np.isfinite(raw_e)):
+            return []
+        s = float(np.clip(raw_s, 0.0, self.total_duration_s))
+        e = float(np.clip(raw_e, 0.0, self.total_duration_s))
         if e <= s:
             return []
         return subtract_bad_intervals(s, e, self.macro_bad_intervals)
@@ -190,13 +244,15 @@ class ExposureClock:
             - ``"end"``: tile backward from ``stop_s`` (e.g., aligning pre-drug baseline windows
               to drug onset); any remainder `< window_s` sits at the leading edge of the interval.
         """
-        if window_s <= 0:
-            raise ValueError("window_s must be positive")
+        if not (np.isfinite(start_s) and np.isfinite(stop_s)):
+            raise ValueError(f"start_s and stop_s must be finite, got start_s={start_s!r}, stop_s={stop_s!r}")
+        if not (np.isfinite(window_s) and window_s > 0):
+            raise ValueError("window_s must be finite and positive")
         step = float(window_s if step_s is None else step_s)
-        if step <= 0:
-            raise ValueError("step_s must be positive")
-        if not 0 < min_valid_fraction <= 1.0:
-            raise ValueError("min_valid_fraction must lie in (0, 1]")
+        if not (np.isfinite(step) and step > 0):
+            raise ValueError("step_s must be finite and positive")
+        if not (np.isfinite(min_valid_fraction) and 0 < min_valid_fraction <= 1.0):
+            raise ValueError("min_valid_fraction must be finite and lie in (0, 1]")
         if anchor not in {"start", "end"}:
             raise ValueError(f"anchor must be 'start' or 'end', got {anchor!r}")
 
@@ -204,20 +260,22 @@ class ExposureClock:
         e0 = float(min(self.total_duration_s, stop_s))
         if e0 <= s0:
             return pd.DataFrame(
-                columns=[
-                    "recording_id",
-                    "window_id",
-                    "phase",
-                    "role",
-                    "start_s",
-                    "stop_s",
-                    "center_s",
-                    "declared_duration_s",
-                    "is_partial_window",
-                    "valid_duration_s",
-                    "valid_fraction",
-                    "estimable",
-                ]
+                {
+                    "recording_id": pd.Series(dtype="object"),
+                    "window_id": pd.Series(dtype="object"),
+                    "phase": pd.Series(dtype="object"),
+                    "role": pd.Series(dtype="object"),
+                    "start_s": pd.Series(dtype="float64"),
+                    "stop_s": pd.Series(dtype="float64"),
+                    "center_s": pd.Series(dtype="float64"),
+                    "declared_duration_s": pd.Series(dtype="float64"),
+                    "is_partial_window": pd.Series(dtype="bool"),
+                    "valid_duration_s": pd.Series(dtype="float64"),
+                    "valid_fraction": pd.Series(dtype="float64"),
+                    "min_valid_fraction": pd.Series(dtype="float64"),
+                    "min_valid_duration_s": pd.Series(dtype="float64"),
+                    "estimable": pd.Series(dtype="bool"),
+                }
             )
 
         spans: list[tuple[float, float]] = []
@@ -240,9 +298,11 @@ class ExposureClock:
                 right -= step
             spans = list(reversed(spans_rev))
 
+        min_val_dur = float(min_valid_fraction) * float(window_s)
         rows: list[dict[str, Any]] = []
         for idx, (w_start, w_end) in enumerate(spans, start=1):
             decl = w_end - w_start
+            in_rec = max(0.0, min(self.total_duration_s, w_end) - max(0.0, w_start))
             val = self.valid_duration(w_start, w_end)
             frac = val / decl if decl > 0 else 0.0
             rows.append(
@@ -258,7 +318,28 @@ class ExposureClock:
                     "is_partial_window": bool(decl < float(window_s) - 1e-6),
                     "valid_duration_s": val,
                     "valid_fraction": frac,
-                    "estimable": bool(val > 0 and (val / float(window_s)) >= min_valid_fraction),
+                    "min_valid_fraction": float(min_valid_fraction),
+                    "min_valid_duration_s": min_val_dur,
+                    "estimable": bool(in_rec > 0 and val > 0 and val >= min_val_dur - 1e-9),
+                }
+            )
+        if not rows:
+            return pd.DataFrame(
+                {
+                    "recording_id": pd.Series(dtype="object"),
+                    "window_id": pd.Series(dtype="object"),
+                    "phase": pd.Series(dtype="object"),
+                    "role": pd.Series(dtype="object"),
+                    "start_s": pd.Series(dtype="float64"),
+                    "stop_s": pd.Series(dtype="float64"),
+                    "center_s": pd.Series(dtype="float64"),
+                    "declared_duration_s": pd.Series(dtype="float64"),
+                    "is_partial_window": pd.Series(dtype="bool"),
+                    "valid_duration_s": pd.Series(dtype="float64"),
+                    "valid_fraction": pd.Series(dtype="float64"),
+                    "min_valid_fraction": pd.Series(dtype="float64"),
+                    "min_valid_duration_s": pd.Series(dtype="float64"),
+                    "estimable": pd.Series(dtype="bool"),
                 }
             )
         return pd.DataFrame(rows)
@@ -274,6 +355,7 @@ class ExposureClock:
         min_spikes_for_isi: int = 5,
         min_burst_spikes: int = 3,
         entity_channels: Mapping[str, str] | None = None,
+        burst_isi_median_factor: float | None = None,
     ) -> pd.DataFrame:
         """Compute mask-exact rates and gap-safe ISI/burst metrics on a complete entity x window grid."""
         if windows is None or windows.empty:
@@ -364,32 +446,87 @@ class ExposureClock:
         for raw_entity_id, raw_spike_times in entity_spikes.items():
             entity_id = str(raw_entity_id)
             ch_key: str | None = norm_entity_channels.get(entity_id)
-            window_specs = _window_specs_for(ch_key)
-            all_times = np.sort(np.asarray(raw_spike_times, dtype=float))
+            spec_key: str | None = (
+                ch_key
+                if (ch_key is not None and ch_key in self._local_bad_channels)
+                else ("__shared_ch__" if ch_key is not None else None)
+            )
+            window_specs = _window_specs_for(spec_key)
+            raw_arr = np.asarray(raw_spike_times, dtype=float)
+            all_times = np.sort(raw_arr[np.isfinite(raw_arr)]) if raw_arr.size else np.empty(0, dtype=float)
             for w_row, spans, isi_spans, val_dur, in_rec_s in window_specs:
-                estimable = bool(w_row.get("estimable", True)) and (val_dur > 0.0)
+                if ch_key is not None and "min_valid_duration_s" in w_row:
+                    min_vd = float(w_row["min_valid_duration_s"])
+                    estimable = (in_rec_s > 0.0) and (val_dur > 0.0) and (val_dur >= min_vd - 1e-9)
+                elif ch_key is not None and "min_valid_fraction" in w_row:
+                    min_vf = float(w_row["min_valid_fraction"])
+                    estimable = (in_rec_s > 0.0) and (val_dur > 0.0) and ((val_dur / in_rec_s) >= min_vf - 1e-9)
+                elif ch_key is not None and "valid_fraction" in w_row:
+                    estimable = (in_rec_s > 0.0) and (val_dur > 0.0) and ((val_dur / in_rec_s) >= 0.25)
+                else:
+                    estimable = bool(w_row.get("estimable", True)) and (val_dur > 0.0)
                 if spans and len(all_times):
-                    keep = mask_times_to_intervals(all_times, spans)
-                    kept_times = all_times[keep]
-                    by_isi_span = [
-                        kept_times[(kept_times >= s) & (kept_times < e)]
-                        for s, e in isi_spans
-                    ]
+                    if len(spans) == 1:
+                        s0, e0 = spans[0]
+                        i0 = int(np.searchsorted(all_times, s0, side="left"))
+                        i1 = int(np.searchsorted(all_times, e0, side="left"))
+                        kept_times = all_times[i0:i1]
+                    else:
+                        span_parts = [
+                            all_times[
+                                int(np.searchsorted(all_times, s0, side="left")) : int(
+                                    np.searchsorted(all_times, e0, side="left")
+                                )
+                            ]
+                            for s0, e0 in spans
+                        ]
+                        non_empty_parts = [p for p in span_parts if len(p)]
+                        kept_times = (
+                            np.concatenate(non_empty_parts)
+                            if non_empty_parts
+                            else np.empty(0, dtype=float)
+                        )
+                    if not len(kept_times):
+                        by_isi_span = []
+                    elif len(isi_spans) == 1 and len(spans) == 1 and isi_spans[0] == spans[0]:
+                        by_isi_span = [kept_times]
+                    else:
+                        by_isi_span = [
+                            kept_times[
+                                int(np.searchsorted(kept_times, s, side="left")) : int(
+                                    np.searchsorted(kept_times, e, side="left")
+                                )
+                            ]
+                            for s, e in isi_spans
+                        ]
                 else:
                     kept_times = np.empty(0, dtype=float)
                     by_isi_span = []
 
                 isi_stats = (
-                    _isi_features(by_isi_span, burst_isi_s=float(burst_isi_s), min_spikes=int(min_spikes_for_isi))
+                    _isi_features(
+                        by_isi_span,
+                        burst_isi_s=float(burst_isi_s),
+                        min_spikes=int(min_spikes_for_isi),
+                        burst_isi_median_factor=burst_isi_median_factor,
+                    )
                     if estimable
                     else {"isi_median_s": np.nan, "isi_cv": np.nan, "cv2": np.nan, "burst_isi_fraction": np.nan}
                 )
-                # Count discrete burst episodes (>= min_burst_spikes consecutive spikes with ISI <= burst_isi_s)
+                eff_burst_isi_s = float(burst_isi_s)
+                med_isi_v = isi_stats.get("isi_median_s", np.nan)
+                if (
+                    burst_isi_median_factor is not None
+                    and np.isfinite(med_isi_v)
+                    and float(med_isi_v) > 0
+                ):
+                    eff_burst_isi_s = min(eff_burst_isi_s, float(burst_isi_median_factor) * float(med_isi_v))
+                # Count discrete burst episodes (>= min_burst_spikes consecutive spikes with ISI <= eff_burst_isi_s)
                 n_bursts = 0
                 if estimable:
                     for seg in by_isi_span:
                         if len(seg) >= min_burst_k:
-                            short = np.diff(seg) <= float(burst_isi_s)
+                            short = np.diff(seg) <= eff_burst_isi_s
                             run_len = 0
                             for is_short in short:
                                 if is_short:
@@ -445,8 +582,20 @@ class ExposureClock:
             "cv2",
             "burst_isi_fraction",
         ]
-        result = pd.DataFrame(rows, columns=canonical_cols) if rows else pd.DataFrame(columns=canonical_cols)
-        expected_rows = len(entities) * len(windows)
+        if rows:
+            result = pd.DataFrame(rows, columns=canonical_cols)
+        else:
+            int_cols = {"n_valid_intervals", "n_spikes"}
+            str_cols = {"recording_id", entity_column, window_id_column, *passthrough_cols}
+            result = pd.DataFrame(
+                {
+                    col: pd.Series(
+                        dtype="object" if col in str_cols else ("int64" if col in int_cols else "float64")
+                    )
+                    for col in canonical_cols
+                }
+            )
+        expected_rows = len(entities) * len(win_df)
         if len(result) != expected_rows:
             raise RuntimeError(
                 f"Internal ExposureClock grid invariant failed: expected {expected_rows} rows, got {len(result)}"

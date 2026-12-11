@@ -10,10 +10,9 @@ deliberately DELETED exactly that design and documented the reason: activity
 patterns are only comparable WITHIN a putative waveform class, so a flat
 all-unit activity fit
 
-    "可能把不同 waveform 类别的细胞混入同一群"
+    "may mix cells of different waveform classes into the same group"
 
-("may mix cells of different waveform classes into the same group") and lets an
-unreliable waveform assumption propagate downstream unchallenged.
+and lets an unreliable waveform assumption propagate downstream unchallenged.
 
 The scientific content of that objection is concrete. A narrow-spiking
 interneuron firing at 20 Hz and a broad-spiking pyramidal-like unit firing at
@@ -526,52 +525,22 @@ def _empty_diagnostics() -> pd.DataFrame:
     )
 
 
-def cluster_hierarchical_taxonomy(
+def _prepare_hierarchical_inputs(
     activity_features: pd.DataFrame,
     waveform_classes: pd.DataFrame,
     recordings: pd.DataFrame,
-    config: dict[str, Any] | None = None,
-    *,
-    waveform_source: str = "unspecified",
-) -> HierarchicalTaxonomyResult:
-    """Fit the two-level taxonomy: W strata (verbatim) x within-stratum A leaves.
-
-    ``activity_features``
-        Output of ``activity_clusters.compute_baseline_activity_features``: one
-        row per unit, declared-baseline-only, group-blind.
-    ``waveform_classes``
-        Either a per-recording ``putative_waveform_classes.parquet`` (or several
-        concatenated) or the group ``global_waveform_cluster_assignments.parquet``.
-        Both carry ``recording_id`` / ``unit_id`` / ``waveform_cluster``; the
-        group table is preferred by the CLI because its labels share one fitted
-        model across recordings.
-    ``recordings``
-        Supplies ``experimental_unit_id`` / ``subject_id`` for the subject-count
-        depth gate and for the level-2 stability audits. The experimental
-        ``group`` column is deliberately NOT read.
-    ``waveform_source``
-        Free-text provenance echoed into the manifest, so a reader of the
-        parquet can tell which waveform solution level 1 consumed.
-    """
-    config = dict(config or {})
+    config: dict[str, Any],
+) -> tuple[pd.DataFrame, str | None, list[str], list[str], int, list[str]]:
+    """Validate config/columns, build level-1 W strata, enforce group-blindness, and sort strata."""
     min_stratum_units = int(config.get("min_stratum_units", 24))
-    min_stratum_subjects = int(config.get("min_stratum_subjects", 3))
     level2_floor = int(config.get("level2_min_cluster_floor", 4))
-    level2_fraction = float(config.get("level2_min_cluster_fraction", 0.08))
-    level2_require_consensus = bool(
-        config.get("level2_require_method_consensus", False)
-    )
     if level2_floor < 2:
-        # ``fit_activity_partition_grid`` rejects a minimum below 2 anyway; fail
-        # here with the config key name so the operator knows what to change.
         raise ValueError(
             "level2_min_cluster_floor must be at least 2 to define a cluster; "
             f"got {level2_floor!r}"
         )
     if min_stratum_units < 2:
-        raise ValueError(
-            f"min_stratum_units must be at least 2; got {min_stratum_units!r}"
-        )
+        raise ValueError(f"min_stratum_units must be at least 2; got {min_stratum_units!r}")
 
     _require_columns(recordings, {"recording_id"}, "recordings table")
     metadata_columns = [
@@ -589,32 +558,23 @@ def cluster_hierarchical_taxonomy(
     )
 
     features = _with_unit_key(activity_features, "activity feature table")
-    # Group-blindness is enforced by construction, before any standardization.
     features, dropped_group_columns = _drop_group_annotations(features)
     merged = features.merge(
         strata.drop(columns=["recording_id", "unit_id"]),
         on="unit_key",
         how="left",
         validate="one_to_one",
-    ).merge(
+    )
+    overlap_meta = [c for c in metadata_columns if c != "recording_id" and c in merged.columns]
+    if overlap_meta:
+        merged = merged.drop(columns=overlap_meta)
+    merged = merged.merge(
         metadata,
         on="recording_id",
         how="left",
         validate="many_to_one",
     )
-
     subject_column, subject_columns_skipped = _stability_group_column(merged, config)
-
-    leaf_parts: list[pd.DataFrame] = []
-    diagnostics_parts: list[pd.DataFrame] = []
-    exclusion_parts: list[pd.DataFrame] = []
-    manifest_parts: list[pd.DataFrame] = []
-    selection_rows: list[dict[str, Any]] = []
-    stratum_rows: list[dict[str, Any]] = []
-
-    # Deterministic stratum order: clusterable strata first (W1, W2, ..., Wall),
-    # then the W view's withheld labels, then the missing-unit bucket. Ordering
-    # is by stratum identity only; no group label and no outcome influences it.
     stratum_order = sorted(
         strata["hier_waveform_stratum"].astype(str).unique(),
         key=lambda label: (
@@ -631,441 +591,367 @@ def cluster_hierarchical_taxonomy(
             label,
         ),
     )
+    return (
+        merged,
+        subject_column,
+        subject_columns_skipped,
+        dropped_group_columns,
+        n_waveform_units_absent_from_activity,
+        stratum_order,
+    )
 
-    for stratum_label in stratum_order:
-        stratum_units = merged.loc[
-            merged["hier_waveform_stratum"].astype(str).eq(stratum_label)
-        ].copy()
-        status = str(stratum_units["hier_waveform_stratum_status"].iloc[0])
-        code = str(stratum_units["hier_waveform_stratum_code"].iloc[0])
-        n_units = int(len(stratum_units))
-        n_recordings = int(stratum_units["recording_id"].nunique())
-        n_subjects = (
-            int(stratum_units[subject_column].nunique())
-            if subject_column is not None
-            else 0
-        )
-        common = {
-            "hier_waveform_stratum": stratum_label,
-            "hier_waveform_stratum_code": code,
-            "hier_waveform_stratum_status": status,
-            "hier_waveform_stratum_selection_reason": str(
-                stratum_units["hier_waveform_stratum_selection_reason"].iloc[0]
-            ),
-            "n_units_in_stratum": n_units,
-            "n_recordings_in_stratum": n_recordings,
-            "n_independent_subjects_in_stratum": n_subjects,
-            "independent_subject_column": subject_column or "",
-        }
 
-        if status in (STRATUM_STATUS_WITHHELD, STRATUM_STATUS_MISSING):
-            # Not a stratum this module fits: the label is carried through
-            # exactly as it arrived (or as the missing-unit bucket), and the
-            # units are recorded as excluded at LEVEL 1 rather than being
-            # dropped from the table.
-            leaf_status = (
-                "withheld_by_waveform_view_not_subdivided"
-                if status == STRATUM_STATUS_WITHHELD
-                else STRATUM_STATUS_MISSING
-            )
-            leaf_parts.append(
-                _leaf_frame(
-                    stratum_units,
-                    leaf=stratum_label,
-                    status=leaf_status,
-                    reason=str(
-                        stratum_units[
-                            "hier_waveform_stratum_selection_reason"
-                        ].iloc[0]
-                    ),
-                    # No level-2 model was fitted, so there is no confidence to
-                    # report. NaN, never 1.0: a fabricated certainty is worse
-                    # than an honest absence.
-                    probability=np.nan,
-                    model_id="not_fitted",
-                )
-            )
-            exclusion_parts.append(
-                _exclusion_rows(
-                    stratum_units,
-                    stratum_label=stratum_label,
-                    code=code,
-                    level="level1_waveform_stratum",
-                    reason=leaf_status,
-                    excluded_from_membership=True,
-                )
-            )
-            selection_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": 0,
-                    "level2_outcome": "not_applicable_no_level2_fit_attempted",
-                    "level2_selection_reason": leaf_status,
-                    "level2_selected_model_id": "not_fitted",
-                    "level2_selected_method": "none",
-                    "level2_selected_k": 0,
-                    "level2_n_leaves": 0,
-                    "level2_required_minimum_cluster_size": 0,
-                    "level2_max_clusters_allowed": 0,
-                    "level2_method_agreement_ari": np.nan,
-                    "level2_consensus_partner_status": pd.NA,
-                    "level2_n_candidates_evaluated": 0,
-                    "level2_stability_group_column": pd.NA,
-                }
-            )
-            stratum_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": 0,
-                    "n_units_terminal_members": 0,
-                    "hier_leaf_labels": "",
-                    "hier_leaf_unit_counts": "",
-                }
-            )
-            continue
+def _record_withheld_or_missing_stratum(
+    stratum_units: pd.DataFrame,
+    stratum_label: str,
+    code: str,
+    status: str,
+    common: dict[str, Any],
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Build leaf, exclusion, selection, and stratum rows for a level-1 withheld/missing stratum."""
+    leaf_status = (
+        "withheld_by_waveform_view_not_subdivided"
+        if status == STRATUM_STATUS_WITHHELD
+        else STRATUM_STATUS_MISSING
+    )
+    leaf = _leaf_frame(
+        stratum_units,
+        leaf=stratum_label,
+        status=leaf_status,
+        reason=str(stratum_units["hier_waveform_stratum_selection_reason"].iloc[0]),
+        probability=np.nan,
+        model_id="not_fitted",
+    )
+    excl = _exclusion_rows(
+        stratum_units,
+        stratum_label=stratum_label,
+        code=code,
+        level="level1_waveform_stratum",
+        reason=leaf_status,
+        excluded_from_membership=True,
+    )
+    selection_row = {
+        **common,
+        "stratum_subdivided": False,
+        "n_units_fit_eligible": 0,
+        "n_subjects_fit_eligible": 0,
+        "level2_outcome": "not_applicable_no_level2_fit_attempted",
+        "level2_selection_reason": leaf_status,
+        "level2_selected_model_id": "not_fitted",
+        "level2_selected_method": "none",
+        "level2_selected_k": 0,
+        "level2_n_leaves": 0,
+        "level2_required_minimum_cluster_size": 0,
+        "level2_max_clusters_allowed": 0,
+        "level2_method_agreement_ari": np.nan,
+        "level2_consensus_partner_status": pd.NA,
+        "level2_n_candidates_evaluated": 0,
+        "level2_stability_group_column": pd.NA,
+    }
+    stratum_row = {
+        **common,
+        "stratum_subdivided": False,
+        "n_units_fit_eligible": 0,
+        "n_subjects_fit_eligible": 0,
+        "n_units_terminal_members": 0,
+        "hier_leaf_labels": "",
+        "hier_leaf_unit_counts": "",
+    }
+    return leaf, excl, selection_row, stratum_row
 
-        # A clusterable stratum. The feature matrix is built even when the depth
-        # gate will refuse to subdivide, because its exclusion table is what
-        # makes design decision 2 auditable: it names the units an activity FIT
-        # would have dropped and which are nevertheless MEMBERS of the terminal
-        # taxon.
-        built = build_activity_feature_matrix(stratum_units, config)
-        n_eligible = int(len(built.kept))
-        n_eligible_subjects = (
-            int(built.kept[subject_column].dropna().astype(str).nunique())
-            if (
-                subject_column is not None
-                and subject_column in built.kept.columns
-                and not built.kept.empty
-            )
-            else 0
-        )
-        manifest = built.feature_manifest.copy()
-        manifest.insert(0, "hier_waveform_stratum", stratum_label)
-        manifest.insert(1, "hier_waveform_stratum_code", code)
-        # The scaler was fitted on this stratum's rows only. Saying so on the
-        # feature manifest is the point of the whole design: whole-cohort
-        # medians would place a stratum off-center and make its internal
-        # structure look like a shift rather than a split.
-        manifest["scaler_fit_scope"] = "within_waveform_stratum"
-        manifest["waveform_used_as_level1_stratum_only"] = True
-        manifest_parts.append(manifest)
 
-        if n_units < min_stratum_units or n_eligible < min_stratum_units:
-            gate_reason = "stratum_not_subdivided_insufficient_units"
-        elif subject_column is None:
-            # Independence cannot be verified at all: there is no fully
-            # annotated subject/recording column. Not subdividing is the only
-            # honest outcome, and it gets its own reason rather than being
-            # reported as "too few subjects" (which would imply we counted).
-            gate_reason = "stratum_not_subdivided_no_independent_subject_column"
-        elif n_subjects < min_stratum_subjects or n_eligible_subjects < min_stratum_subjects:
-            gate_reason = "stratum_not_subdivided_insufficient_subjects"
-        else:
-            gate_reason = ""
+def _check_stratum_depth_gates_or_record_unsplit(
+    stratum_units: pd.DataFrame,
+    built,
+    stratum_label: str,
+    code: str,
+    common: dict[str, Any],
+    *,
+    subject_column: str | None,
+    n_units: int,
+    n_subjects: int,
+    min_stratum_units: int,
+    min_stratum_subjects: int,
+) -> tuple[int, int, tuple[pd.DataFrame, pd.DataFrame, dict[str, Any], dict[str, Any]] | None]:
+    """Check depth gates for a clusterable stratum; return terminal-taxon outputs if unsplit."""
+    n_eligible = int(len(built.kept))
+    n_eligible_subjects = (
+        int(built.kept[subject_column].dropna().astype(str).nunique())
+        if (subject_column is not None and subject_column in built.kept.columns and not built.kept.empty)
+        else 0
+    )
+    if n_units < min_stratum_units or n_eligible < min_stratum_units:
+        gate_reason = "stratum_not_subdivided_insufficient_units"
+    elif subject_column is None:
+        gate_reason = "stratum_not_subdivided_no_independent_subject_column"
+    elif n_subjects < min_stratum_subjects or n_eligible_subjects < min_stratum_subjects:
+        gate_reason = "stratum_not_subdivided_insufficient_subjects"
+    else:
+        return n_eligible, n_eligible_subjects, None
 
-        if gate_reason:
-            leaf_parts.append(
-                _terminal_stratum_assignment(
-                    stratum_units,
-                    code=code,
-                    status="terminal_stratum_not_subdivided",
-                    reason=gate_reason,
-                    # No model was fitted; see the withheld branch above.
-                    probability=np.nan,
-                    model_id="not_fitted",
-                )
-            )
-            exclusion_parts.append(
-                _exclusion_rows(
-                    built.exclusions,
-                    stratum_label=stratum_label,
-                    code=code,
-                    level="level2_activity_fit",
-                    reason=None,
-                    # The stratum was NOT subdivided, so these units are full
-                    # members of the terminal taxon despite being ineligible
-                    # for an activity fit that never happened.
-                    excluded_from_membership=False,
-                )
-            )
-            selection_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": n_eligible,
-                    "n_subjects_fit_eligible": n_eligible_subjects,
-                    "level2_outcome": "stratum_not_subdivided",
-                    "level2_selection_reason": gate_reason,
-                    "level2_selected_model_id": "not_fitted",
-                    "level2_selected_method": "none",
-                    "level2_selected_k": 1,
-                    "level2_n_leaves": 1,
-                    "level2_required_minimum_cluster_size": 0,
-                    "level2_max_clusters_allowed": 0,
-                    "level2_method_agreement_ari": np.nan,
-                    "level2_consensus_partner_status": pd.NA,
-                    "level2_n_candidates_evaluated": 0,
-                    "level2_stability_group_column": pd.NA,
-                }
-            )
-            stratum_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": n_eligible,
-                    "n_subjects_fit_eligible": n_eligible_subjects,
-                    "n_units_terminal_members": n_units,
-                    "hier_leaf_labels": code,
-                    "hier_leaf_unit_counts": str(n_units),
-                }
-            )
-            continue
+    leaf = _terminal_stratum_assignment(
+        stratum_units,
+        code=code,
+        status="terminal_stratum_not_subdivided",
+        reason=gate_reason,
+        probability=np.nan,
+        model_id="not_fitted",
+    )
+    excl = _exclusion_rows(
+        built.exclusions,
+        stratum_label=stratum_label,
+        code=code,
+        level="level2_activity_fit",
+        reason=None,
+        excluded_from_membership=False,
+    )
+    selection_row = {
+        **common,
+        "stratum_subdivided": False,
+        "n_units_fit_eligible": n_eligible,
+        "n_subjects_fit_eligible": n_eligible_subjects,
+        "level2_outcome": "stratum_not_subdivided",
+        "level2_selection_reason": gate_reason,
+        "level2_selected_model_id": "not_fitted",
+        "level2_selected_method": "none",
+        "level2_selected_k": 1,
+        "level2_n_leaves": 1,
+        "level2_required_minimum_cluster_size": 0,
+        "level2_max_clusters_allowed": 0,
+        "level2_method_agreement_ari": np.nan,
+        "level2_consensus_partner_status": pd.NA,
+        "level2_n_candidates_evaluated": 0,
+        "level2_stability_group_column": pd.NA,
+    }
+    stratum_row = {
+        **common,
+        "stratum_subdivided": False,
+        "n_units_fit_eligible": n_eligible,
+        "n_subjects_fit_eligible": n_eligible_subjects,
+        "n_units_terminal_members": n_units,
+        "hier_leaf_labels": code,
+        "hier_leaf_unit_counts": str(n_units),
+    }
+    return n_eligible, n_eligible_subjects, (leaf, excl, selection_row, stratum_row)
 
-        level2 = _level2_config(config)
-        minimum_cluster_size = stratum_min_cluster_size(
-            n_eligible,
-            floor=level2_floor,
-            fraction=level2_fraction,
-        )
-        fit = fit_activity_partition_grid(
-            built.matrix,
-            built.kept,
-            level2,
-            min_cluster_size=minimum_cluster_size,
-            # Advisory, not gating: see design decision 3.
-            require_method_consensus=level2_require_consensus,
-        )
-        diagnostics = fit.diagnostics.copy()
-        if not diagnostics.empty:
-            diagnostics.insert(0, "hier_waveform_stratum", stratum_label)
-            diagnostics.insert(1, "hier_waveform_stratum_code", code)
-            diagnostics_parts.append(diagnostics)
 
-        selected = fit.selected
-        selected_k = int(selected["n_clusters"]) if selected is not None else 0
-        agreement = (
-            float(selected["method_agreement_ari"])
-            if selected is not None and "method_agreement_ari" in selected
-            else np.nan
-        )
-        partner_status = (
-            selected["consensus_partner_status"]
-            if selected is not None and "consensus_partner_status" in selected
-            else pd.NA
-        )
+def _fit_and_assign_stratum_level2(
+    stratum_units: pd.DataFrame,
+    built,
+    stratum_label: str,
+    code: str,
+    common: dict[str, Any],
+    *,
+    config: dict[str, Any],
+    n_units: int,
+    n_eligible: int,
+    n_eligible_subjects: int,
+    level2_floor: int,
+    level2_fraction: float,
+    level2_require_consensus: bool,
+) -> tuple[list[pd.DataFrame], pd.DataFrame | None, pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Run level-2 within-stratum activity grid fit and assign continuum or subdivided leaves."""
+    level2 = _level2_config(config)
+    minimum_cluster_size = stratum_min_cluster_size(
+        n_eligible, floor=level2_floor, fraction=level2_fraction
+    )
+    fit = fit_activity_partition_grid(
+        built.matrix,
+        built.kept,
+        level2,
+        min_cluster_size=minimum_cluster_size,
+        require_method_consensus=level2_require_consensus,
+    )
+    diagnostics = fit.diagnostics.copy()
+    diag_out: pd.DataFrame | None = None
+    if not diagnostics.empty:
+        diagnostics.insert(0, "hier_waveform_stratum", stratum_label)
+        diagnostics.insert(1, "hier_waveform_stratum_code", code)
+        diag_out = diagnostics
 
-        if fit.selected_model_id is None or selected_k <= 1:
-            # Two different reasons for the same structural outcome: no
-            # estimable model at all, or an estimable grid whose k=1 null was
-            # not beaten. The stratum stays whole and becomes the terminal
-            # taxon, and (design decision 2) every member stays a member. No
-            # ``-A\\d+`` leaf label is minted on either path.
-            not_estimable = fit.selected_model_id is None
-            leaf_status = (
-                "level2_not_estimable_stratum_is_terminal_taxon"
-                if not_estimable
-                else "single_activity_continuum_within_stratum"
-            )
-            leaf_parts.append(
-                _terminal_stratum_assignment(
-                    stratum_units,
-                    code=code,
-                    status=leaf_status,
-                    reason=fit.selection_reason,
-                    # A fitted k=1 null DID place every unit in one component
-                    # with probability 1; a grid that never converged did not,
-                    # and reports NaN. Mirrors the flat A view's convention.
-                    probability=np.nan if not_estimable else 1.0,
-                    model_id=str(fit.selected_model_id or "not_fitted"),
-                )
-            )
-            exclusion_parts.append(
-                _exclusion_rows(
-                    built.exclusions,
-                    stratum_label=stratum_label,
-                    code=code,
-                    level="level2_activity_fit",
-                    reason=None,
-                    excluded_from_membership=False,
-                )
-            )
-            selection_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": n_eligible,
-                    "n_subjects_fit_eligible": n_eligible_subjects,
-                    "level2_outcome": (
-                        "level2_not_estimable"
-                        if not_estimable
-                        else "single_activity_continuum_within_stratum"
-                    ),
-                    "level2_selection_reason": fit.selection_reason,
-                    "level2_selected_model_id": str(
-                        fit.selected_model_id or "not_fitted"
-                    ),
-                    "level2_selected_method": (
-                        str(selected["method"]) if selected is not None else "none"
-                    ),
-                    "level2_selected_k": max(selected_k, 1),
-                    "level2_n_leaves": 1,
-                    "level2_required_minimum_cluster_size": int(
-                        fit.minimum_cluster_size
-                    ),
-                    "level2_max_clusters_allowed": int(fit.max_k),
-                    "level2_method_agreement_ari": agreement,
-                    "level2_consensus_partner_status": partner_status,
-                    "level2_n_candidates_evaluated": int(len(fit.diagnostics)),
-                    "level2_stability_group_column": (
-                        fit.stability_group_column or pd.NA
-                    ),
-                }
-            )
-            stratum_rows.append(
-                {
-                    **common,
-                    "stratum_subdivided": False,
-                    "n_units_fit_eligible": n_eligible,
-                    "n_subjects_fit_eligible": n_eligible_subjects,
-                    "n_units_terminal_members": n_units,
-                    "hier_leaf_labels": code,
-                    "hier_leaf_unit_counts": str(n_units),
-                }
-            )
-            continue
+    selected = fit.selected
+    selected_k = int(selected["n_clusters"]) if selected is not None else 0
+    agreement = (
+        float(selected["method_agreement_ari"])
+        if selected is not None and "method_agreement_ari" in selected
+        else np.nan
+    )
+    partner_status = (
+        selected["consensus_partner_status"]
+        if selected is not None and "consensus_partner_status" in selected
+        else pd.NA
+    )
 
-        # Subdivided. Leaves are ordered by ascending median activity level
-        # WITHIN the stratum, and carry a stratum-scoped prefix so they can
-        # never collide with the flat A view's ``A\\d+`` namespace.
-        labels = fit.partitions[str(fit.selected_model_id)]
-        confidence = fit.confidences[str(fit.selected_model_id)]
-        label_map = activity_cluster_label_map(
-            built.kept, labels, prefix=f"{code}-A"
+    if fit.selected_model_id is None or selected_k <= 1:
+        not_estimable = fit.selected_model_id is None
+        leaf_status = (
+            "level2_not_estimable_stratum_is_terminal_taxon"
+            if not_estimable
+            else "single_activity_continuum_within_stratum"
         )
-        leaf = np.array(
-            [
-                label_map.get(int(value), f"{code}-activity_noise")
-                if int(value) >= 0
-                else f"{code}-activity_noise"
-                for value in labels
-            ],
-            dtype=object,
-        )
-        leaf_status = np.full(len(leaf), "stable_within_stratum_activity_leaf", dtype=object)
-        ambiguous = (
-            (np.asarray(labels) < 0)
-            | ~np.isfinite(confidence)
-            | (confidence < fit.confidence_threshold)
-        )
-        # The selected model is always a GMM (only GMM candidates are eligible
-        # for acceptance in the shared grid), so ``confidence_threshold`` is in
-        # posterior units and can be applied directly.
-        leaf[ambiguous] = f"{code}-activity_ambiguous"
-        leaf_status[ambiguous] = "low_confidence_or_density_noise_not_assigned"
-        leaf_parts.append(
-            _leaf_frame(
-                built.kept,
-                leaf=pd.Series(leaf, index=built.kept.index),
-                status=pd.Series(leaf_status, index=built.kept.index),
+        leaves = [
+            _terminal_stratum_assignment(
+                stratum_units,
+                code=code,
+                status=leaf_status,
                 reason=fit.selection_reason,
-                probability=pd.Series(confidence, index=built.kept.index),
+                probability=np.nan if not_estimable else 1.0,
+                model_id=str(fit.selected_model_id or "not_fitted"),
+            )
+        ]
+        excl = _exclusion_rows(
+            built.exclusions,
+            stratum_label=stratum_label,
+            code=code,
+            level="level2_activity_fit",
+            reason=None,
+            excluded_from_membership=False,
+        )
+        selection_row = {
+            **common,
+            "stratum_subdivided": False,
+            "n_units_fit_eligible": n_eligible,
+            "n_subjects_fit_eligible": n_eligible_subjects,
+            "level2_outcome": (
+                "level2_not_estimable" if not_estimable else "single_activity_continuum_within_stratum"
+            ),
+            "level2_selection_reason": fit.selection_reason,
+            "level2_selected_model_id": str(fit.selected_model_id or "not_fitted"),
+            "level2_selected_method": (str(selected["method"]) if selected is not None else "none"),
+            "level2_selected_k": max(selected_k, 1),
+            "level2_n_leaves": 1,
+            "level2_required_minimum_cluster_size": int(fit.minimum_cluster_size),
+            "level2_max_clusters_allowed": int(fit.max_k),
+            "level2_method_agreement_ari": agreement,
+            "level2_consensus_partner_status": partner_status,
+            "level2_n_candidates_evaluated": int(len(fit.diagnostics)),
+            "level2_stability_group_column": fit.stability_group_column or pd.NA,
+        }
+        stratum_row = {
+            **common,
+            "stratum_subdivided": False,
+            "n_units_fit_eligible": n_eligible,
+            "n_subjects_fit_eligible": n_eligible_subjects,
+            "n_units_terminal_members": n_units,
+            "hier_leaf_labels": code,
+            "hier_leaf_unit_counts": str(n_units),
+        }
+        return leaves, diag_out, excl, selection_row, stratum_row
+
+    labels = fit.partitions[str(fit.selected_model_id)]
+    confidence = fit.confidences[str(fit.selected_model_id)]
+    label_map = activity_cluster_label_map(built.kept, labels, prefix=f"{code}-A")
+    leaf = np.array(
+        [
+            label_map.get(int(value), f"{code}-activity_noise")
+            if int(value) >= 0
+            else f"{code}-activity_noise"
+            for value in labels
+        ],
+        dtype=object,
+    )
+    leaf_status_arr = np.full(len(leaf), "stable_within_stratum_activity_leaf", dtype=object)
+    ambiguous = (
+        (np.asarray(labels) < 0)
+        | ~np.isfinite(confidence)
+        | (confidence < fit.confidence_threshold)
+    )
+    leaf[ambiguous] = f"{code}-activity_ambiguous"
+    leaf_status_arr[ambiguous] = "low_confidence_or_density_noise_not_assigned"
+    leaves = [
+        _leaf_frame(
+            built.kept,
+            leaf=pd.Series(leaf, index=built.kept.index),
+            status=pd.Series(leaf_status_arr, index=built.kept.index),
+            reason=fit.selection_reason,
+            probability=pd.Series(confidence, index=built.kept.index),
+            model_id=str(fit.selected_model_id),
+        )
+    ]
+    ineligible = stratum_units.loc[~stratum_units["unit_key"].isin(set(built.kept["unit_key"]))]
+    if len(ineligible):
+        leaves.append(
+            _leaf_frame(
+                ineligible,
+                leaf=f"{code}-activity_invalid",
+                status="insufficient_activity_data_not_assigned_within_subdivided_stratum",
+                reason=fit.selection_reason,
+                probability=np.nan,
                 model_id=str(fit.selected_model_id),
             )
         )
-        # The asymmetric half of design decision 2: this stratum WAS
-        # subdivided, so a unit with no activity coordinates cannot be placed in
-        # any leaf. It keeps its stratum and gets an explicit not-assigned leaf
-        # rather than being quietly assigned to the nearest one.
-        ineligible = stratum_units.loc[
-            ~stratum_units["unit_key"].isin(set(built.kept["unit_key"]))
-        ]
-        if len(ineligible):
-            leaf_parts.append(
-                _leaf_frame(
-                    ineligible,
-                    leaf=f"{code}-activity_invalid",
-                    status=(
-                        "insufficient_activity_data_not_assigned_within_"
-                        "subdivided_stratum"
-                    ),
-                    reason=fit.selection_reason,
-                    probability=np.nan,
-                    model_id=str(fit.selected_model_id),
-                )
-            )
-        exclusion_parts.append(
-            _exclusion_rows(
-                built.exclusions,
-                stratum_label=stratum_label,
-                code=code,
-                level="level2_activity_fit",
-                reason=None,
-                excluded_from_membership=True,
-            )
+    excl = _exclusion_rows(
+        built.exclusions,
+        stratum_label=stratum_label,
+        code=code,
+        level="level2_activity_fit",
+        reason=None,
+        excluded_from_membership=True,
+    )
+    leaf_counts = (
+        pd.Series(np.r_[leaf, np.full(len(ineligible), f"{code}-activity_invalid", dtype=object)])
+        .value_counts()
+        .sort_index()
+    )
+    n_terminal_members = int(
+        sum(
+            int(count)
+            for name, count in leaf_counts.items()
+            if re.match(HIERARCHICAL_LEAF_PATTERN, str(name))
         )
-        # Leaf inventory over EVERY unit of the stratum, so the summary shows
-        # the unplaced ``-activity_invalid`` / ``-activity_ambiguous`` units
-        # rather than only the ones the fit could place.
-        leaf_counts = (
-            pd.Series(
-                np.r_[
-                    leaf,
-                    np.full(
-                        len(ineligible),
-                        f"{code}-activity_invalid",
-                        dtype=object,
-                    ),
-                ]
-            )
-            .value_counts()
-            .sort_index()
-        )
-        n_terminal_members = int(
-            sum(
-                int(count)
-                for name, count in leaf_counts.items()
-                if re.match(HIERARCHICAL_LEAF_PATTERN, str(name))
-            )
-        )
-        selection_rows.append(
-            {
-                **common,
-                "stratum_subdivided": True,
-                "n_units_fit_eligible": n_eligible,
-                "level2_outcome": (
-                    "stable_multicluster_within_stratum_activity_phenotype"
-                ),
-                "level2_selection_reason": fit.selection_reason,
-                "level2_selected_model_id": str(fit.selected_model_id),
-                "level2_selected_method": str(selected["method"]),
-                "level2_selected_k": selected_k,
-                "level2_n_leaves": int(len(label_map)),
-                "level2_required_minimum_cluster_size": int(
-                    fit.minimum_cluster_size
-                ),
-                "level2_max_clusters_allowed": int(fit.max_k),
-                "level2_method_agreement_ari": agreement,
-                "level2_consensus_partner_status": partner_status,
-                "level2_n_candidates_evaluated": int(len(fit.diagnostics)),
-                "level2_stability_group_column": fit.stability_group_column or pd.NA,
-            }
-        )
-        stratum_rows.append(
-            {
-                **common,
-                "stratum_subdivided": True,
-                "n_units_fit_eligible": n_eligible,
-                "n_units_terminal_members": n_terminal_members,
-                "hier_leaf_labels": ";".join(str(name) for name in leaf_counts.index),
-                "hier_leaf_unit_counts": ";".join(
-                    str(int(value)) for value in leaf_counts.to_numpy()
-                ),
-            }
-        )
+    )
+    selection_row = {
+        **common,
+        "stratum_subdivided": True,
+        "n_units_fit_eligible": n_eligible,
+        "n_subjects_fit_eligible": n_eligible_subjects,
+        "level2_outcome": "stable_multicluster_within_stratum_activity_phenotype",
+        "level2_selection_reason": fit.selection_reason,
+        "level2_selected_model_id": str(fit.selected_model_id),
+        "level2_selected_method": str(selected["method"]),
+        "level2_selected_k": selected_k,
+        "level2_n_leaves": int(len(label_map)),
+        "level2_required_minimum_cluster_size": int(fit.minimum_cluster_size),
+        "level2_max_clusters_allowed": int(fit.max_k),
+        "level2_method_agreement_ari": agreement,
+        "level2_consensus_partner_status": partner_status,
+        "level2_n_candidates_evaluated": int(len(fit.diagnostics)),
+        "level2_stability_group_column": fit.stability_group_column or pd.NA,
+    }
+    stratum_row = {
+        **common,
+        "stratum_subdivided": True,
+        "n_units_fit_eligible": n_eligible,
+        "n_subjects_fit_eligible": n_eligible_subjects,
+        "n_units_terminal_members": n_terminal_members,
+        "hier_leaf_labels": ";".join(str(name) for name in leaf_counts.index),
+        "hier_leaf_unit_counts": ";".join(str(int(value)) for value in leaf_counts.to_numpy()),
+    }
+    return leaves, diag_out, excl, selection_row, stratum_row
 
+
+def _assemble_hierarchical_taxonomy_result(
+    merged: pd.DataFrame,
+    leaf_parts: list[pd.DataFrame],
+    diagnostics_parts: list[pd.DataFrame],
+    exclusion_parts: list[pd.DataFrame],
+    manifest_parts: list[pd.DataFrame],
+    selection_rows: list[dict[str, Any]],
+    stratum_rows: list[dict[str, Any]],
+    *,
+    config: dict[str, Any],
+    subject_column: str | None,
+    subject_columns_skipped: list[str],
+    dropped_group_columns: list[str],
+    n_waveform_units_absent_from_activity: int,
+    waveform_source: str,
+    min_stratum_units: int,
+    min_stratum_subjects: int,
+    level2_floor: int,
+    level2_fraction: float,
+    level2_require_consensus: bool,
+) -> HierarchicalTaxonomyResult:
+    """Enforce 1:1 unit invariants and assemble all HierarchicalTaxonomyResult tables."""
     leaves = (
         pd.concat(leaf_parts, ignore_index=True)
         if leaf_parts
@@ -1081,17 +967,11 @@ def cluster_hierarchical_taxonomy(
         )
     )
     if leaves["unit_key"].duplicated().any():
-        # An internal invariant, not a user error: every unit belongs to exactly
-        # one stratum and is placed exactly once. Failing here beats emitting a
-        # table in which some units are counted twice by every composition
-        # statistic downstream.
         raise RuntimeError(
             "hierarchical taxonomy produced duplicate leaf assignments for "
             f"{int(leaves['unit_key'].duplicated().sum())} unit(s)"
         )
-    assignments = merged.merge(
-        leaves, on="unit_key", how="left", validate="one_to_one"
-    )
+    assignments = merged.merge(leaves, on="unit_key", how="left", validate="one_to_one")
     if len(assignments) != len(merged) or assignments["hier_leaf"].isna().any():
         raise RuntimeError(
             "hierarchical taxonomy lost units: "
@@ -1102,21 +982,14 @@ def cluster_hierarchical_taxonomy(
     assignments["hier_taxonomy_phase_scope"] = "declared_baseline_only"
     assignments["group_labels_used_for_clustering"] = False
     assignments["hier_taxonomy_interpretation"] = HIERARCHICAL_TAXONOMY_INTERPRETATION
-    assignments["hier_taxonomy_interpretation_short"] = (
-        HIERARCHICAL_TAXONOMY_INTERPRETATION_SHORT
-    )
+    assignments["hier_taxonomy_interpretation_short"] = HIERARCHICAL_TAXONOMY_INTERPRETATION_SHORT
 
     selection_summary = pd.DataFrame(selection_rows)
     if not selection_summary.empty:
         selection_summary["level1_refit"] = LEVEL1_REFIT
         selection_summary["level1_selected_method"] = LEVEL1_SELECTED_METHOD
         selection_summary["level1_selection_reason"] = LEVEL1_SELECTION_REASON
-        selection_summary["level2_method_consensus_required"] = (
-            level2_require_consensus
-        )
-        # Winner's-curse disclosure, identical in meaning to the flat A view:
-        # every level-2 gate statistic was computed in-sample and the selected
-        # model is the maximum over that stratum's candidate grid.
+        selection_summary["level2_method_consensus_required"] = level2_require_consensus
         selection_summary["gate_statistics_scope"] = "in_sample_grid_maximum"
         selection_summary["min_stratum_units_applied"] = min_stratum_units
         selection_summary["min_stratum_subjects_applied"] = min_stratum_subjects
@@ -1125,8 +998,8 @@ def cluster_hierarchical_taxonomy(
         selection_summary["phase_scope"] = "declared_baseline_only"
         selection_summary["group_labels_used"] = False
         selection_summary["waveform_source"] = str(waveform_source)
-        selection_summary["independent_subject_columns_skipped_missing_values"] = (
-            ";".join(subject_columns_skipped)
+        selection_summary["independent_subject_columns_skipped_missing_values"] = ";".join(
+            subject_columns_skipped
         )
         selection_summary["interpretation"] = HIERARCHICAL_TAXONOMY_INTERPRETATION_SHORT
 
@@ -1140,8 +1013,6 @@ def cluster_hierarchical_taxonomy(
     manifest = pd.DataFrame(
         [
             {
-                # The four flags the reference pipeline demands be checkable by
-                # a machine, not asserted in prose.
                 "group_label_used": False,
                 "response_or_treatment_features_used": False,
                 "waveform_used_as_level1_stratum_only": True,
@@ -1159,32 +1030,21 @@ def cluster_hierarchical_taxonomy(
                 "min_stratum_units": min_stratum_units,
                 "min_stratum_subjects": min_stratum_subjects,
                 "independent_subject_column": subject_column or "",
-                "independent_subject_columns_skipped_missing_values": ";".join(
-                    subject_columns_skipped
-                ),
-                "group_annotation_columns_dropped_before_fitting": ";".join(
-                    dropped_group_columns
-                ),
-                "n_group_annotation_columns_dropped": int(
-                    len(dropped_group_columns)
-                ),
+                "independent_subject_columns_skipped_missing_values": ";".join(subject_columns_skipped),
+                "group_annotation_columns_dropped_before_fitting": ";".join(dropped_group_columns),
+                "n_group_annotation_columns_dropped": int(len(dropped_group_columns)),
                 "waveform_source": str(waveform_source),
                 "n_units_in_taxonomy": int(len(assignments)),
-                "n_waveform_units_absent_from_activity_features": (
-                    n_waveform_units_absent_from_activity
-                ),
+                "n_waveform_units_absent_from_activity_features": n_waveform_units_absent_from_activity,
                 "interpretation": HIERARCHICAL_TAXONOMY_INTERPRETATION,
             }
         ]
     )
-
     return HierarchicalTaxonomyResult(
         assignments=assignments,
         stratum_summary=stratum_summary,
         level2_model_diagnostics=(
-            pd.concat(diagnostics_parts, ignore_index=True)
-            if diagnostics_parts
-            else _empty_diagnostics()
+            pd.concat(diagnostics_parts, ignore_index=True) if diagnostics_parts else _empty_diagnostics()
         ),
         exclusions=(
             pd.concat(exclusion_parts, ignore_index=True)
@@ -1203,13 +1063,140 @@ def cluster_hierarchical_taxonomy(
                 ]
             )
         ),
-        feature_manifest=(
-            pd.concat(manifest_parts, ignore_index=True)
-            if manifest_parts
-            else pd.DataFrame()
-        ),
+        feature_manifest=(pd.concat(manifest_parts, ignore_index=True) if manifest_parts else pd.DataFrame()),
         selection_summary=selection_summary,
         group_blindness_manifest=manifest,
+    )
+
+
+def cluster_hierarchical_taxonomy(
+    activity_features: pd.DataFrame,
+    waveform_classes: pd.DataFrame,
+    recordings: pd.DataFrame,
+    config: dict[str, Any] | None = None,
+    *,
+    waveform_source: str = "unspecified",
+) -> HierarchicalTaxonomyResult:
+    """Fit the two-level taxonomy: W strata (verbatim) x within-stratum A leaves."""
+    config = dict(config or {})
+    min_stratum_units = int(config.get("min_stratum_units", 24))
+    min_stratum_subjects = int(config.get("min_stratum_subjects", 3))
+    level2_floor = int(config.get("level2_min_cluster_floor", 4))
+    level2_fraction = float(config.get("level2_min_cluster_fraction", 0.08))
+    level2_require_consensus = bool(config.get("level2_require_method_consensus", False))
+
+    (
+        merged,
+        subject_column,
+        subject_columns_skipped,
+        dropped_group_columns,
+        n_waveform_units_absent_from_activity,
+        stratum_order,
+    ) = _prepare_hierarchical_inputs(activity_features, waveform_classes, recordings, config)
+
+    leaf_parts: list[pd.DataFrame] = []
+    diagnostics_parts: list[pd.DataFrame] = []
+    exclusion_parts: list[pd.DataFrame] = []
+    manifest_parts: list[pd.DataFrame] = []
+    selection_rows: list[dict[str, Any]] = []
+    stratum_rows: list[dict[str, Any]] = []
+
+    for stratum_label in stratum_order:
+        stratum_units = merged.loc[merged["hier_waveform_stratum"].astype(str).eq(stratum_label)].copy()
+        status = str(stratum_units["hier_waveform_stratum_status"].iloc[0])
+        code = str(stratum_units["hier_waveform_stratum_code"].iloc[0])
+        n_units = int(len(stratum_units))
+        n_subjects = int(stratum_units[subject_column].nunique()) if subject_column is not None else 0
+        common = {
+            "hier_waveform_stratum": stratum_label,
+            "hier_waveform_stratum_code": code,
+            "hier_waveform_stratum_status": status,
+            "hier_waveform_stratum_selection_reason": str(
+                stratum_units["hier_waveform_stratum_selection_reason"].iloc[0]
+            ),
+            "n_units_in_stratum": n_units,
+            "n_recordings_in_stratum": int(stratum_units["recording_id"].nunique()),
+            "n_independent_subjects_in_stratum": n_subjects,
+            "independent_subject_column": subject_column or "",
+        }
+        if status in (STRATUM_STATUS_WITHHELD, STRATUM_STATUS_MISSING):
+            leaf, excl, sel_row, strat_row = _record_withheld_or_missing_stratum(
+                stratum_units, stratum_label, code, status, common
+            )
+            leaf_parts.append(leaf)
+            exclusion_parts.append(excl)
+            selection_rows.append(sel_row)
+            stratum_rows.append(strat_row)
+            continue
+
+        built = build_activity_feature_matrix(stratum_units, config)
+        manifest = built.feature_manifest.copy()
+        manifest.insert(0, "hier_waveform_stratum", stratum_label)
+        manifest.insert(1, "hier_waveform_stratum_code", code)
+        manifest["scaler_fit_scope"] = "within_waveform_stratum"
+        manifest["waveform_used_as_level1_stratum_only"] = True
+        manifest_parts.append(manifest)
+
+        n_eligible, n_eligible_subjects, unsplit = _check_stratum_depth_gates_or_record_unsplit(
+            stratum_units,
+            built,
+            stratum_label,
+            code,
+            common,
+            subject_column=subject_column,
+            n_units=n_units,
+            n_subjects=n_subjects,
+            min_stratum_units=min_stratum_units,
+            min_stratum_subjects=min_stratum_subjects,
+        )
+        if unsplit is not None:
+            leaf, excl, sel_row, strat_row = unsplit
+            leaf_parts.append(leaf)
+            exclusion_parts.append(excl)
+            selection_rows.append(sel_row)
+            stratum_rows.append(strat_row)
+            continue
+
+        leaves, diag_out, excl, sel_row, strat_row = _fit_and_assign_stratum_level2(
+            stratum_units,
+            built,
+            stratum_label,
+            code,
+            common,
+            config=config,
+            n_units=n_units,
+            n_eligible=n_eligible,
+            n_eligible_subjects=n_eligible_subjects,
+            level2_floor=level2_floor,
+            level2_fraction=level2_fraction,
+            level2_require_consensus=level2_require_consensus,
+        )
+        leaf_parts.extend(leaves)
+        if diag_out is not None:
+            diagnostics_parts.append(diag_out)
+        exclusion_parts.append(excl)
+        selection_rows.append(sel_row)
+        stratum_rows.append(strat_row)
+
+    return _assemble_hierarchical_taxonomy_result(
+        merged,
+        leaf_parts,
+        diagnostics_parts,
+        exclusion_parts,
+        manifest_parts,
+        selection_rows,
+        stratum_rows,
+        config=config,
+        subject_column=subject_column,
+        subject_columns_skipped=subject_columns_skipped,
+        dropped_group_columns=dropped_group_columns,
+        n_waveform_units_absent_from_activity=n_waveform_units_absent_from_activity,
+        waveform_source=waveform_source,
+        min_stratum_units=min_stratum_units,
+        min_stratum_subjects=min_stratum_subjects,
+        level2_floor=level2_floor,
+        level2_fraction=level2_fraction,
+        level2_require_consensus=level2_require_consensus,
     )
 
 

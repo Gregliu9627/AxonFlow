@@ -16,12 +16,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import h5py
 import numpy as np
 import pandas as pd
 
 from .contracts import read_table
-from .io import _discover_maxwell_datastore, inspect_maxwell_h5, split_recording_paths
+from .io import _discover_maxwell_datastore, _open_h5_read, _scalar, split_recording_paths
 
 
 PULSE_COLUMNS = (
@@ -35,6 +34,41 @@ PULSE_COLUMNS = (
     "blank_after_ms",
     "source",
 )
+
+
+def _read_h5_frame_header(
+    handle: Any,
+    *,
+    well: str | None = None,
+    rec: str | None = None,
+) -> tuple[str, int, float, float, int, int]:
+    """Read O(1) datastore & frame-endpoint header without scanning all frame_nos chunks."""
+    datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+    raw_path = f"{datastore}/groups/routed/raw"
+    fn_path = f"{datastore}/groups/routed/frame_nos"
+    samp_path = f"{datastore}/settings/sampling"
+    missing = [p for p in (raw_path, fn_path, samp_path) if p not in handle]
+    if missing:
+        raise ValueError(f"Not a supported routed MaxOne recording; missing: {missing}")
+    raw = handle[raw_path]
+    frame_nos = handle[fn_path]
+    if raw.ndim != 2 or not raw.shape[1] or frame_nos.shape != (raw.shape[1],):
+        raise ValueError(f"frame_nos length must match raw frames: {frame_nos.shape} vs {raw.shape}")
+    n_frames = int(raw.shape[1])
+    sampling = float(_scalar(handle[samp_path]))
+    if not np.isfinite(sampling) or sampling <= 0:
+        raise ValueError(f"Invalid sampling rate in {datastore}: {sampling}")
+    frame_start = int(frame_nos[0])
+    frame_stop = int(frame_nos[-1]) + 1
+    frame_span_extra = frame_stop - frame_start - n_frames
+    allowed_span_extra = max(1, int(np.ceil(n_frames * 1e-4)))
+    if frame_span_extra < 0 or frame_span_extra > allowed_span_extra:
+        raise ValueError(
+            "frame_nos span does not match raw frame count within the allowed "
+            f"0.01% drop tolerance: extra={frame_span_extra}, "
+            f"allowed={allowed_span_extra}"
+        )
+    return datastore, n_frames, sampling, float(n_frames) / sampling, frame_start, frame_stop
 
 
 def extract_maxwell_h5_pulses(
@@ -58,24 +92,27 @@ def extract_maxwell_h5_pulses(
     all_times: list[np.ndarray] = []
     time_offset_s = 0.0
     for seg_path in parts:
-        info = inspect_maxwell_h5(seg_path, hash_mode="none", well=well, rec=rec)
         if recording_id is None and time_offset_s == 0.0:
-            rec_id = str(info.recording_id)
-        with h5py.File(seg_path, "r") as handle:
-            datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+            rec_id = str(seg_path.stem)
+        with _open_h5_read(seg_path) as handle:
+            datastore, n_frames, sampling, seg_dur_s, frame_start, frame_stop = _read_h5_frame_header(
+                handle,
+                well=well,
+                rec=rec,
+            )
             events_path = f"{datastore}/events"
             if events_path not in handle:
-                time_offset_s += float(info.duration_s)
+                time_offset_s += seg_dur_s
                 continue
             ds = handle[events_path]
             if len(ds) == 0:
-                time_offset_s += float(info.duration_s)
+                time_offset_s += seg_dur_s
                 continue
             data = ds[:]
             names = set(data.dtype.names or ())
             frame_field = "frameno" if "frameno" in names else ("frame" if "frame" in names else None)
             if frame_field is None:
-                time_offset_s += float(info.duration_s)
+                time_offset_s += seg_dur_s
                 continue
 
             # Exclude obvious non-stimulus assay text notes/comments when MaxLab stores
@@ -112,24 +149,27 @@ def extract_maxwell_h5_pulses(
                     )
 
             frames = np.asarray(data[frame_field], dtype=np.int64)
-            keep = keep_type & (frames >= info.raw_frame_start) & (frames < info.raw_frame_stop_exclusive)
+            keep = keep_type & (frames >= frame_start) & (frames < frame_stop)
             frames = frames[keep]
-            has_frame_drops = (info.raw_frame_stop_exclusive - info.raw_frame_start) != info.n_frames
+            has_frame_drops = (frame_stop - frame_start) != n_frames
             frame_nos_path = f"{datastore}/groups/routed/frame_nos"
-            frame_nos = (
-                np.asarray(handle[frame_nos_path][:], dtype=np.int64)
-                if has_frame_drops and len(frames) > 0 and frame_nos_path in handle
-                else None
-            )
+            frame_nos = None
+            if has_frame_drops and len(frames) > 0 and frame_nos_path in handle:
+                frame_nos = np.asarray(handle[frame_nos_path][:], dtype=np.int64)
+                if len(frame_nos) > 1 and not bool(np.all(np.diff(frame_nos) >= 0)):
+                    raise ValueError(
+                        "frame_nos is not monotonically non-decreasing: cannot align H5 events "
+                        f"in {seg_path.name}"
+                    )
 
         if len(frames) > 0:
             if frame_nos is not None and len(frame_nos) > 0:
                 sample_idx = np.clip(np.searchsorted(frame_nos, frames, side="left"), 0, len(frame_nos) - 1)
-                seg_times = time_offset_s + sample_idx.astype(float) / float(info.sampling_rate_hz)
+                seg_times = time_offset_s + sample_idx.astype(float) / sampling
             else:
-                seg_times = time_offset_s + (frames - info.raw_frame_start) / float(info.sampling_rate_hz)
+                seg_times = time_offset_s + (frames - frame_start) / sampling
             all_times.append(seg_times)
-        time_offset_s += float(info.duration_s)
+        time_offset_s += seg_dur_s
 
     if not all_times:
         return pd.DataFrame(columns=PULSE_COLUMNS)
@@ -176,8 +216,18 @@ def expand_pulse_train_specs(
     rows: list[dict[str, Any]] = []
     for idx, spec in enumerate(train_specs.to_dict(orient="records"), start=1):
         rec_id = str(spec["recording_id"]).strip()
-        train_id = str(spec.get("train_id") or f"train_{idx:03d}")
-        stim_type = str(spec.get("stim_type") or "electrical").strip().lower()
+        raw_tid = spec.get("train_id")
+        train_id = (
+            str(raw_tid).strip()
+            if raw_tid is not None and pd.notna(raw_tid) and str(raw_tid).strip()
+            else f"train_{idx:03d}"
+        )
+        raw_st = spec.get("stim_type")
+        stim_type = (
+            str(raw_st).strip().lower()
+            if raw_st is not None and pd.notna(raw_st) and str(raw_st).strip()
+            else "electrical"
+        )
         start_s = float(spec["start_s"])
         if not np.isfinite(start_s) or start_s < 0:
             raise ValueError(f"Invalid start_s={start_s} in train {train_id!r}")
@@ -251,48 +301,49 @@ def _remap_wall_clock_times_to_stored(
     rec: str | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Remap wall-clock pulse times onto stored-sample seconds when H5 segments dropped frames."""
+    if len(times_s) == 0:
+        return times_s, False
     parts = split_recording_paths(h5_path)
     if not parts or not all(p.is_file() and p.suffix.lower() in {".h5", ".hdf5"} for p in parts):
         return times_s, False
-    seg_infos = [inspect_maxwell_h5(p, hash_mode="none", well=well, rec=rec) for p in parts]
-    any_drops = any(
-        (si.raw_frame_stop_exclusive - si.raw_frame_start) != si.n_frames for si in seg_infos
-    )
+    seg_headers: list[tuple[str, int, float, float, int, int]] = []
+    for p in parts:
+        with _open_h5_read(p) as handle:
+            seg_headers.append(_read_h5_frame_header(handle, well=well, rec=rec))
+    any_drops = any((stop - start) != n_fr for _, n_fr, _, _, start, stop in seg_headers)
     if not any_drops:
         return times_s, False
     out = np.asarray(times_s, dtype=float).copy()
     wall_offset_s = 0.0
     stored_offset_s = 0.0
     remapped = False
-    for seg_path, seg_info in zip(parts, seg_infos):
-        wall_dur_s = float(seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) / float(
-            seg_info.sampling_rate_hz
-        )
+    for seg_path, (datastore, n_frames, sampling, seg_dur_s, frame_start, frame_stop) in zip(parts, seg_headers):
+        wall_dur_s = float(frame_stop - frame_start) / sampling
         in_seg = (times_s >= wall_offset_s) & (times_s < wall_offset_s + wall_dur_s)
         if np.any(in_seg):
-            has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
-            if has_drops and seg_info.frame_numbers_monotonic:
-                with h5py.File(seg_path, "r") as handle:
-                    datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+            has_drops = (frame_stop - frame_start) != n_frames
+            if has_drops:
+                with _open_h5_read(seg_path) as handle:
                     fn_path = f"{datastore}/groups/routed/frame_nos"
-                    if fn_path in handle and len(handle[fn_path]) == int(seg_info.n_frames):
+                    if fn_path in handle and len(handle[fn_path]) == n_frames:
                         frame_nos = np.asarray(handle[fn_path][:], dtype=np.int64)
-                        target_frames = seg_info.raw_frame_start + np.rint(
-                            (times_s[in_seg] - wall_offset_s) * float(seg_info.sampling_rate_hz)
-                        ).astype(np.int64)
-                        sample_idx = np.clip(
-                            np.searchsorted(frame_nos, target_frames, side="left"),
-                            0,
-                            len(frame_nos) - 1,
-                        )
-                        out[in_seg] = stored_offset_s + sample_idx.astype(float) / float(
-                            seg_info.sampling_rate_hz
-                        )
-                        remapped = True
+                        if len(frame_nos) <= 1 or bool(np.all(np.diff(frame_nos) >= 0)):
+                            target_frames = frame_start + np.rint(
+                                (times_s[in_seg] - wall_offset_s) * sampling
+                            ).astype(np.int64)
+                            sample_idx = np.clip(
+                                np.searchsorted(frame_nos, target_frames, side="left"),
+                                0,
+                                len(frame_nos) - 1,
+                            )
+                            out[in_seg] = stored_offset_s + sample_idx.astype(float) / sampling
+                            remapped = True
             else:
                 out[in_seg] = stored_offset_s + (times_s[in_seg] - wall_offset_s)
+                if not np.isclose(stored_offset_s, wall_offset_s, rtol=0.0, atol=1e-12):
+                    remapped = True
         wall_offset_s += wall_dur_s
-        stored_offset_s += float(seg_info.duration_s)
+        stored_offset_s += seg_dur_s
     return out, remapped
 
 
@@ -308,8 +359,16 @@ def resolve_stimulus_pulses(
     default_blank_before_ms: float = 0.2,
     default_blank_after_ms: float = 1.5,
     pulse_timeline: str = "wall_clock",
+    well: str | None = None,
+    rec: str | None = None,
+    reader_kwargs: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Unify H5 events, external TTL/CSV tables, and lab-sheet train specs into one pulse table."""
+    from .io import extract_well_rec
+
+    rk_well, rk_rec = extract_well_rec(reader_kwargs)
+    eff_well = well if well is not None else rk_well
+    eff_rec = rec if rec is not None else rk_rec
     rec_id = str(recording_id)
     parts: list[pd.DataFrame] = []
 
@@ -322,6 +381,8 @@ def resolve_stimulus_pulses(
                     recording_id=rec_id,
                     default_blank_before_ms=default_blank_before_ms,
                     default_blank_after_ms=default_blank_after_ms,
+                    well=eff_well,
+                    rec=eff_rec,
                 )
                 if not h5_pulses.empty:
                     parts.append(h5_pulses)
@@ -373,8 +434,16 @@ def resolve_stimulus_pulses(
                             if "pulse_id" in ext.columns
                             else [f"ext_pulse_{i:06d}" for i in range(1, len(ext) + 1)]
                         ),
-                        "train_id": ext["train_id"].astype(str).tolist() if "train_id" in ext.columns else "external_ttl",
-                        "stim_type": ext["stim_type"].astype(str).str.lower().tolist() if "stim_type" in ext.columns else "electrical",
+                        "train_id": (
+                            ext["train_id"].fillna("external_ttl").astype(str).tolist()
+                            if "train_id" in ext.columns
+                            else "external_ttl"
+                        ),
+                        "stim_type": (
+                            ext["stim_type"].fillna("electrical").astype(str).str.lower().tolist()
+                            if "stim_type" in ext.columns
+                            else "electrical"
+                        ),
                         "pulse_time_s": pd.to_numeric(ext[t_col], errors="coerce").to_numpy(float),
                         "pulse_duration_ms": (
                             pd.to_numeric(ext["pulse_duration_ms"], errors="coerce").fillna(0.0).clip(lower=0.0).to_numpy(float)
@@ -401,7 +470,8 @@ def resolve_stimulus_pulses(
         return pd.DataFrame(columns=PULSE_COLUMNS)
 
     combined = pd.concat(parts, ignore_index=True)
-    if combined["pulse_time_s"].isna().any() or (combined["pulse_time_s"] < 0).any():
+    pt_arr = pd.to_numeric(combined["pulse_time_s"], errors="coerce").to_numpy(float)
+    if (~np.isfinite(pt_arr)).any() or (pt_arr < 0).any():
         raise ValueError("Stimulus pulse timestamps must be finite and non-negative")
     if pulse_timeline == "wall_clock" and h5_path is not None:
         ext_mask = combined["source"].astype(str) != "maxwell_h5_events"
@@ -410,6 +480,8 @@ def resolve_stimulus_pulses(
                 remapped_t, did_remap = _remap_wall_clock_times_to_stored(
                     combined.loc[ext_mask, "pulse_time_s"].to_numpy(float),
                     h5_path,
+                    well=eff_well,
+                    rec=eff_rec,
                 )
                 if did_remap:
                     combined.loc[ext_mask, "pulse_time_s"] = remapped_t
@@ -472,6 +544,13 @@ def pulse_blanking_frame_periods(
         if "pulse_duration_ms" in rows.columns
         else np.zeros(len(times), dtype=float)
     )
+    finite_p = np.isfinite(times) & (times >= 0.0) & np.isfinite(before_ms) & np.isfinite(after_ms)
+    if not np.any(finite_p):
+        return np.empty((0, 2), dtype=np.int64)
+    times = times[finite_p]
+    before_ms = np.maximum(0.0, before_ms[finite_p])
+    after_ms = np.maximum(0.0, after_ms[finite_p])
+    dur_ms = np.where(np.isfinite(dur_ms[finite_p]) & (dur_ms[finite_p] > 0.0), dur_ms[finite_p], 0.0)
     starts_list = [np.clip(np.floor((times - before_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)]
     stops_list = [np.clip(np.ceil((times + after_ms / 1000.0) * fs).astype(np.int64), 0, n_frames)]
     has_dur = np.isfinite(dur_ms) & (dur_ms > 0.0)
