@@ -2,6 +2,19 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.0.8
+
+- **Publication Plotting Engine & Multi-Panel Recipe Dashboards**:
+  - Added `maxone_mea.downstream.plotting` (`OKABE_ITO_PALETTE`, `build_cohort_palette`, `publication_style_context`, `despine_axes`, `place_smart_legend`, `save_publication_figure`, `plot_paired_trajectory_and_shift_panel`, `plot_raster_and_dual_psth`, `plot_waveform_and_array_atlas`, `plot_unified_group_comparison_grid`), delivering 300-DPI PNG + editable SVG figures with deterministic cohort colors, outside legends for >=4 strata, explicit replicate counts (`n=`), and despined Nature/Neuron typography.
+  - Upgraded all 4 standard downstream recipes (`washin-washout`, `dose-response`, `blocker-challenge`, `cohort-compare`) in `recipes/standard_recipes.py` from 1-panel line charts to 2-panel trajectory + box-strip publication dashboards.
+- **Unified Methodology-Locked Cohort Comparison Engine**:
+  - Added `ComparisonSpec` and `run_unified_cohort_comparison` (`maxone_mea.downstream.comparison`) locking one uniform specification (`comparison_methodology_lock.json`: `quality_tiers`, `entity_reducer`, `baseline_transform`, `detrend_method`, cohort-wide uniform statistical test family, Kruskal-Wallis omnibus when >=3 independent strata exist, tiered BH-FDR, and Okabe-Ito color palette) across every group, arm, phase, endpoint, table, and figure.
+  - Added `reducer="median" | "mean"` alias validation to `SubjectInferenceEngine.aggregate_to_inference_units`.
+- **Preflight Inspector, First-Pass-Valid Custom Sessions & `mea resume` Network Auto-Computation**:
+  - Added `inspect_bundle_capabilities` and `format_bundle_inspection_markdown` (`maxone_mea.downstream.preflight`) for sub-second auditing of cohort replicate counts `N`, pairing topology, multi-dose phases, 0-SUA slices, stimulus pulses, LFP eligibility, and pre-filled CLI commands.
+  - Added `CustomAnalysisSession` (`maxone_mea.downstream.session`) and explicit `declared_subset_scope` (with mandatory `rationale`) validation in `downstream/_validator_checks.py` so bespoke user/AI scripts pass `validate_custom_analysis_dir` on the first run without weakening silent-drop detection.
+  - Upgraded `mea resume` with `--with-network/--no-with-network` (default `True`) to automatically compute per-recording `network` burst and STTC tables before locking `bundle_lock.json`.
+
 ## 2.0.7
 
 - **PyPI Packaging, Namespace Identity, Security & CLI Hardening**:

@@ -43,9 +43,9 @@ from typer.testing import CliRunner
 
 def test_v207_alias_single_instance_identity_and_version() -> None:
     """axonflow, axonflow_mea, and maxone_mea share one exact module instance per submodule."""
-    assert maxone_mea.__version__ == "2.0.7"
-    assert axonflow.__version__ == "2.0.7"
-    assert axonflow_mea.__version__ == "2.0.7"
+    assert maxone_mea.__version__ == "2.0.8"
+    assert axonflow.__version__ == "2.0.8"
+    assert axonflow_mea.__version__ == "2.0.8"
 
     m_bundle = importlib.import_module("maxone_mea.core.bundle")
     a_bundle = importlib.import_module("axonflow.core.bundle")

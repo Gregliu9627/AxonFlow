@@ -272,11 +272,18 @@ class SubjectInferenceEngine:
         *,
         label_column: str = "phase",
         entity_agg: str = "median",
+        reducer: str | None = None,
         passthrough_recording_cols: Sequence[str] = ("treatment_arm",),
     ) -> pd.DataFrame:
         """Two-stage aggregation: (entity -> recording) then (recording -> animal/inference_unit)."""
         if entity_or_recording_table is None or entity_or_recording_table.empty:
             raise ValueError("Input table is empty")
+        eff_entity_agg = str(reducer if reducer is not None else entity_agg).strip().lower()
+        if eff_entity_agg not in {"median", "mean"}:
+            raise ValueError(
+                f"Unsupported entity aggregation reducer {eff_entity_agg!r}; expected 'median' or 'mean'."
+            )
+        entity_agg = eff_entity_agg
         df = entity_or_recording_table.copy()
         if "recording_id" not in df.columns:
             raise ValueError("Input table must carry 'recording_id'")

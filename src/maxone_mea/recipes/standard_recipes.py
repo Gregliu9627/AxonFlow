@@ -130,103 +130,23 @@ def _save_trajectory_svg(
     y_label: str,
     group_col: str = "group",
     x_order: Sequence[str] | None = None,
+    stats_df: pd.DataFrame | None = None,
 ) -> list[str]:
-    """Render clean publication SVG + PNG trajectories (headless matplotlib or pure-SVG fallback)."""
-    fig_dir = out_dir / "figures"
-    fig_dir.mkdir(parents=True, exist_ok=True)
-    saved: list[str] = []
-    if subject_df is None or subject_df.empty or y_col not in subject_df.columns:
-        return saved
+    """Render 2-panel 300-DPI publication SVG + PNG trajectories via `maxone_mea.downstream.plotting`."""
+    from ..downstream.plotting import plot_paired_trajectory_and_shift_panel
 
-    try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        observed_labels = list(dict.fromkeys(subject_df[x_col].astype(str)))
-        if x_order is not None:
-            ordered_pref = [str(lab) for lab in x_order]
-            labels = [lab for lab in ordered_pref if lab in observed_labels] + [
-                lab for lab in observed_labels if lab not in ordered_pref
-            ]
-        else:
-            labels = observed_labels
-        x_map = {lab: idx for idx, lab in enumerate(labels)}
-
-        fig, ax = plt.subplots(figsize=(6.8, 4.2), dpi=200)
-        palette = ["#1d4ed8", "#dc2626", "#059669", "#d97706", "#7c3aed", "#0891b2", "#be185d"]
-        has_group = group_col in subject_df.columns
-        has_multi_arm = (
-            "treatment_arm" in subject_df.columns
-            and subject_df["treatment_arm"].astype(str).nunique() > 1
-        )
-        plot_df = subject_df.copy()
-        if has_group and has_multi_arm:
-            plot_df["_plot_stratum"] = (
-                plot_df[group_col].astype(str) + " / " + plot_df["treatment_arm"].astype(str)
-            )
-            stratum_col = "_plot_stratum"
-        elif has_multi_arm:
-            stratum_col = "treatment_arm"
-        elif has_group:
-            stratum_col = group_col
-        else:
-            plot_df["_plot_stratum"] = "all"
-            stratum_col = "_plot_stratum"
-
-        groups = list(dict.fromkeys(plot_df[stratum_col].astype(str)))
-
-        for g_idx, g_name in enumerate(groups):
-            color = palette[g_idx % len(palette)]
-            sub = plot_df.loc[plot_df[stratum_col].astype(str) == g_name]
-            for _, u_grp in sub.groupby("inference_unit_id", sort=False):
-                order_x = np.array([x_map[str(v)] for v in u_grp[x_col]], dtype=int)
-                ys_raw = pd.to_numeric(u_grp[y_col], errors="coerce").to_numpy(float)
-                sort_idx = np.argsort(order_x, kind="mergesort")
-                ax.plot(order_x[sort_idx], ys_raw[sort_idx], marker="o", alpha=0.30, linewidth=1.1, color=color)
-
-            meds, q25s, q75s, gx = [], [], [], []
-            for lab in labels:
-                vals = pd.to_numeric(sub.loc[sub[x_col].astype(str) == lab, y_col], errors="coerce").dropna().to_numpy(float)
-                if len(vals):
-                    gx.append(x_map[lab])
-                    meds.append(float(np.median(vals)))
-                    q25s.append(float(np.percentile(vals, 25)))
-                    q75s.append(float(np.percentile(vals, 75)))
-            if gx:
-                ax.plot(gx, meds, marker="s", linewidth=2.4, color=color, label=f"{g_name} (median ± IQR)")
-                ax.fill_between(gx, q25s, q75s, color=color, alpha=0.14)
-
-        ax.set_xticks(range(len(labels)))
-        ax.set_xticklabels(labels, rotation=20, ha="right")
-        ax.set_ylabel(y_label)
-        ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.grid(axis="y", linestyle="--", alpha=0.35)
-        if len(groups) >= 1:
-            ax.legend(frameon=False, fontsize=8.5)
-        fig.tight_layout()
-        for ext in ("svg", "png"):
-            target = fig_dir / f"{stem}.{ext}"
-            fig.savefig(target)
-            saved.append(str(target))
-        plt.close(fig)
-        return saved
-    except Exception:
-        import html as _html
-
-        # Minimal pure-SVG fallback if matplotlib is unavailable
-        svg_path = fig_dir / f"{stem}.svg"
-        safe_title = _html.escape(str(title))
-        svg_path.write_text(
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="600" height="120">'
-            f'<rect width="100%" height="100%" fill="#f8fafc"/>'
-            f'<text x="20" y="55" font-family="sans-serif" font-size="14" fill="#0f172a">{safe_title}</text>'
-            f'<text x="20" y="85" font-family="sans-serif" font-size="12" fill="#475569">Source data written beside figures/</text>'
-            f"</svg>\n",
-            encoding="utf-8",
-        )
-        return [str(svg_path)]
+    return plot_paired_trajectory_and_shift_panel(
+        out_dir,
+        stem,
+        subject_df,
+        x_col=x_col,
+        y_col=y_col,
+        title=title,
+        y_label=y_label,
+        group_col=group_col,
+        x_order=x_order,
+        stats_df=stats_df,
+    )
 
 
 def _is_settle_phase_or_role(role_val: str, phase_val: str) -> bool:

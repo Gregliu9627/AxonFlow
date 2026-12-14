@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the AxonFlow (v2.0.7) stage flowchart used by the learning manual.
+"""Render the AxonFlow (v2.0.8) stage flowchart used by the learning manual.
 
 The stage list and the default/opt-in split are read from the pipeline driver
 itself, so the figure cannot drift away from the code it documents.

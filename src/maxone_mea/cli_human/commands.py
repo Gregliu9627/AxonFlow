@@ -1176,6 +1176,13 @@ def resume_cmd(
         bool,
         typer.Option("--ignore-manual-curation", help="Deliberately bypass manual review (recorded in bundle_lock.json)."),
     ] = False,
+    with_network: Annotated[
+        bool,
+        typer.Option(
+            "--with-network/--no-with-network",
+            help="Automatically compute per-recording network burst & STTC tables before locking bundle (default: True).",
+        ),
+    ] = True,
 ) -> None:
     """Apply human waveform curation CSV, extract/refresh unit features, and freeze `bundle_lock.json`."""
     valid_sorter = safe_name(sorter, "sorter name") if sorter else None
@@ -1290,6 +1297,36 @@ def resume_cmd(
             if ignore_manual_curation:
                 uf_cmd.append("--ignore-manual-curation")
             _run_stage_cmd(uf_cmd, env=env, stage_label=f"unit-features:{rid}")
+
+        if with_network and (layout.features / "sorted_unit_spikes.parquet").is_file():
+            net_summary = layout.network / "network_condition_summary.parquet"
+            net_manifest = run_manifest_path(layout.network)
+            net_needs_run = (
+                not net_summary.is_file()
+                or not net_manifest.is_file()
+                or bool(stale_manifest_inputs(net_manifest))
+                or bool(stale_manifest_config(net_manifest, loaded_cfg))
+            )
+            if net_needs_run:
+                net_cmd = [
+                    *cli_base, "network",
+                    "--spikes", str(layout.features / "sorted_unit_spikes.parquet"),
+                    "--events", str(events_csv),
+                    "--recording-id", rid,
+                    "--config", str(cfg_path),
+                    "-o", str(layout.network),
+                ]
+                if (layout.artifacts / "bad_intervals.parquet").is_file():
+                    net_cmd += ["--bad-intervals", str(layout.artifacts / "bad_intervals.parquet")]
+                for p_cand in (
+                    layout.pulses / "stim_pulses.parquet",
+                    layout.artifacts / "stim_pulses.parquet",
+                    deriv / "metadata" / "pulses.csv",
+                ):
+                    if p_cand.is_file():
+                        net_cmd += ["--pulses", str(p_cand)]
+                        break
+                _run_stage_cmd(net_cmd, env=env, stage_label=f"network:{rid}")
 
     bundle = freeze_canonical_bundle(
         deriv,

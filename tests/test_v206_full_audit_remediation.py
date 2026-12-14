@@ -20,8 +20,8 @@ import maxone_mea
 
 
 def test_v206_version_alias_and_lazy_downstream_import() -> None:
-    assert maxone_mea.__version__ == "2.0.7"
-    assert axonflow.__version__ == "2.0.7"
+    assert maxone_mea.__version__ == "2.0.8"
+    assert axonflow.__version__ == "2.0.8"
     assert axonflow.maxone_mea is maxone_mea
 
     # Subprocess verification: importing ExposureClock & validate_custom_analysis_dir must NOT eagerly load sklearn

@@ -636,6 +636,98 @@ def _populate_bundle_exposure_caches(
             except (TypeError, ValueError):
                 min_n_required = 6
 
+    protocol_events_by_rec = dict(rec_caches["protocol_events_by_rec"])
+    raw_subset_scope = manifest_extra.get("declared_subset_scope")
+    if isinstance(raw_subset_scope, dict):
+        rationale = str(raw_subset_scope.get("rationale") or "").strip()
+        if not rationale:
+            issues.append(
+                _issue(
+                    "INVALID_SUBSET_SCOPE_DECLARATION",
+                    manifest_path,
+                    "declared_subset_scope in run_manifest.json must provide a non-empty 'rationale'.",
+                )
+            )
+        else:
+            raw_recs = raw_subset_scope.get("recordings")
+            if isinstance(raw_recs, (list, tuple, set)) and raw_recs:
+                decl_recs = {str(r).strip() for r in raw_recs if str(r).strip()}
+                unknown_recs = sorted(decl_recs - expected_recordings)
+                if unknown_recs:
+                    issues.append(
+                        _issue(
+                            "INVALID_SUBSET_SCOPE_DECLARATION",
+                            manifest_path,
+                            f"declared_subset_scope.recordings contains unknown recording(s) {unknown_recs}.",
+                        )
+                    )
+                else:
+                    expected_recordings = decl_recs
+                    nonempty_unit_recordings = nonempty_unit_recordings & decl_recs
+                    expected_subjects = {
+                        rec_to_subject[r] for r in decl_recs if r in rec_to_subject
+                    }
+                    nonempty_unit_subjects = {
+                        rec_to_subject[r] for r in nonempty_unit_recordings if r in rec_to_subject
+                    }
+                    zero_unit_subjects = expected_subjects - nonempty_unit_subjects
+            raw_subjs = raw_subset_scope.get("subjects")
+            if isinstance(raw_subjs, (list, tuple, set)) and raw_subjs:
+                decl_subjs = {str(s).strip() for s in raw_subjs if str(s).strip()}
+                all_bundle_subjs = set(rec_to_subject.values())
+                unknown_subjs = sorted(decl_subjs - all_bundle_subjs)
+                if unknown_subjs:
+                    issues.append(
+                        _issue(
+                            "INVALID_SUBSET_SCOPE_DECLARATION",
+                            manifest_path,
+                            f"declared_subset_scope.subjects contains unknown subject(s) {unknown_subjs}.",
+                        )
+                    )
+                else:
+                    expected_subjects = decl_subjs
+                    nonempty_unit_subjects = nonempty_unit_subjects & decl_subjs
+                    zero_unit_subjects = expected_subjects - nonempty_unit_subjects
+            raw_ev_map = raw_subset_scope.get("events_by_recording")
+            if isinstance(raw_ev_map, dict) and raw_ev_map:
+                new_ev_by_rec = dict(protocol_events_by_rec)
+                new_ph_by_rec = dict(protocol_phases_by_rec)
+                for r_k, ev_list in raw_ev_map.items():
+                    r_str = str(r_k).strip()
+                    if r_str not in protocol_events_by_rec or not isinstance(ev_list, (list, tuple, set)):
+                        continue
+                    decl_evs = {str(e).strip() for e in ev_list if str(e).strip()}
+                    unknown_evs = sorted(decl_evs - protocol_events_by_rec[r_str])
+                    if unknown_evs:
+                        issues.append(
+                            _issue(
+                                "INVALID_SUBSET_SCOPE_DECLARATION",
+                                manifest_path,
+                                f"declared_subset_scope.events_by_recording[{r_str!r}] contains unknown event(s) {unknown_evs}.",
+                            )
+                        )
+                    elif decl_evs:
+                        new_ev_by_rec[r_str] = decl_evs
+                        sub_ev_rows = ev_table.loc[
+                            (ev_table["recording_id"].astype(str) == r_str)
+                            & (ev_table["event_id"].astype(str).isin(decl_evs))
+                        ]
+                        new_ph_by_rec[r_str] = set(sub_ev_rows["phase"].astype(str))
+                protocol_events_by_rec = new_ev_by_rec
+                protocol_phases_by_rec = new_ph_by_rec
+                protocol_phases_by_subject = {s: set() for s in expected_subjects}
+                for r_id_p, ph_set in protocol_phases_by_rec.items():
+                    if r_id_p not in expected_recordings:
+                        continue
+                    subj_p = rec_to_subject.get(r_id_p)
+                    if subj_p in protocol_phases_by_subject:
+                        protocol_phases_by_subject[subj_p].update(ph_set)
+                all_proto_phases = (
+                    set().union(*(protocol_phases_by_rec[r] for r in expected_recordings if r in protocol_phases_by_rec))
+                    if expected_recordings
+                    else set()
+                )
+
     return _ValidationContext(
         out=out,
         deriv=deriv,
@@ -662,7 +754,7 @@ def _populate_bundle_exposure_caches(
         expected_event_valid_dur=rec_caches["expected_event_valid_dur"],
         expected_event_shared_valid_dur=rec_caches["expected_event_shared_valid_dur"],
         event_bounds_by_key=rec_caches["event_bounds_by_key"],
-        protocol_events_by_rec=rec_caches["protocol_events_by_rec"],
+        protocol_events_by_rec=protocol_events_by_rec,
         protocol_phases_by_rec=protocol_phases_by_rec,
         declared_sliding_by_rec=declared_sliding_by_rec,
         expected_analysis_labels=expected_analysis_labels,

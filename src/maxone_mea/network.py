@@ -798,7 +798,7 @@ def detect_network_bursts(
             )
 
     rows: list[dict[str, Any]] = []
-    analyzed_duration_by_event: dict[tuple[str, str], float] = {}
+    analyzed_duration_by_event: dict[str, dict[str, float]] = {}
     burst_index = 0
     for event in events.itertuples(index=False):
         rec_key = normalize_id_str(event.recording_id)
@@ -820,7 +820,7 @@ def detect_network_bursts(
             macro_bad,
             micro_bad,
         )
-        analyzed_duration_by_event[(rec_key, ev_key)] = float(ev_analyzed_s)
+        analyzed_duration_by_event.setdefault(rec_key, {})[ev_key] = float(ev_analyzed_s)
         if not interval_bins:
             continue
         if threshold_scope == "recording":
@@ -998,11 +998,18 @@ def summarize_network(
             valid_duration_s = float(all_pairs["valid_duration_s"].max())
         else:
             valid_duration_s = np.nan
-        burst_denom_s = (
-            float(burst_analyzed_map[ev_lookup_key])
-            if ev_lookup_key in burst_analyzed_map
-            else valid_duration_s
-        )
+        def _lookup_burst_dur(bmap: Any, r_k: str, e_k: str) -> float | None:
+            if not isinstance(bmap, Mapping):
+                return None
+            if (r_k, e_k) in bmap:
+                return float(bmap[(r_k, e_k)])
+            rec_entry = bmap.get(r_k)
+            if isinstance(rec_entry, Mapping) and e_k in rec_entry:
+                return float(rec_entry[e_k])
+            return None
+
+        _bd = _lookup_burst_dur(burst_analyzed_map, ev_lookup_key[0], ev_lookup_key[1])
+        burst_denom_s = _bd if _bd is not None else valid_duration_s
         components = list(nx.connected_components(graph))
         rate_var_warning = False
         if has_estimable_pairs and {"source_n_spikes", "target_n_spikes"}.issubset(group.columns):
@@ -1082,9 +1089,13 @@ def summarize_network(
                     _recording_bad_with_pulses(bad_intervals, pulses, key[0], channel_ids=()),
                 )
             )
-            ev_burst_denom_s = (
-                float(burst_analyzed_map[key]) if key in burst_analyzed_map else event_valid_duration_s
-            )
+            _ev_bd = None
+            if isinstance(burst_analyzed_map, Mapping):
+                if key in burst_analyzed_map:
+                    _ev_bd = float(burst_analyzed_map[key])
+                elif isinstance(burst_analyzed_map.get(key[0]), Mapping) and key[1] in burst_analyzed_map[key[0]]:
+                    _ev_bd = float(burst_analyzed_map[key[0]][key[1]])
+            ev_burst_denom_s = _ev_bd if _ev_bd is not None else event_valid_duration_s
             summary_rows.append(
                 {
                     "recording_id": key[0],

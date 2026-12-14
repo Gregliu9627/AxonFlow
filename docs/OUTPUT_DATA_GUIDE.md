@@ -1,6 +1,6 @@
 # AxonFlow Output Files & Custom Downstream Analysis Guide
 
-**Applies to**: `axonflow-mea` (`AxonFlow`) v2.0.7+ and companion `axonflow-agent` v2.0.7+ · [Back to README](../README.md) · [28-Chapter Learning Manual](parts/front.md)
+**Applies to**: `axonflow-mea` (`AxonFlow`) v2.0.8+ and companion `axonflow-agent` v2.0.8+ · [Back to README](../README.md) · [28-Chapter Learning Manual](parts/front.md)
 
 This guide explains every table, JSON summary, and report produced under `<project>/derivatives/` once upstream processing completes, and shows how wet-lab and computational researchers can freely build custom downstream analyses in **Excel / GraphPad Prism**, **Python (`axonflow.downstream`)**, **R**, **MATLAB**, or via **natural-language prompts in `axonflow-agent`**.
 
@@ -159,9 +159,11 @@ Every table below is written in **both `.csv` (Excel / GraphPad Prism / R / MATL
 
 When running the companion [`AxonFlow-Agent`](https://github.com/Gregliu9627/AxonFlow-Agent) CLI playbooks on `derivatives/`, every table is also emitted as dual `.csv` + `.parquet` + `report.md` + `figures/` + `run_manifest.json`:
 
-- **`axonflow-agent sliding-pkpd`**: `unit_sliding_pkpd_timecourse`, `unit_pkpd_kinetics` (`t50_onset_s`, `tau_exp_onset_s`, plateau stability), `subject_sliding_pkpd_timecourse`, `subject_pkpd_kinetics`, `subject_epoch_summary`, `subject_pkpd_contrasts`.
+- **`axonflow-agent compare`** (Playbook 4): `unified_unit_features`, `unified_subject_summary`, `within_group_phase_contrasts`, `between_group_contrasts`, `vehicle_did_contrasts`, `comparison_methodology_lock.json` + 2 multi-panel 300-DPI dashboards (`unified_group_comparison_dashboard.{svg,png}`, `unified_phase_trajectories.{svg,png}`).
+- **`axonflow-agent plot-atlas`** (Playbook 5): 4-figure 300-DPI publication atlas (`fig1_cohort_raster_and_psth`, `fig2_waveform_morphology_and_array_map`, `fig3_unified_group_comparison`, `fig4_network_synchrony_and_coupling`) + `atlas_unit_event_features`, `atlas_subject_phase_summary`, `atlas_psth_summary.csv`.
+- **`axonflow-agent sliding-pkpd`**: `unit_sliding_pkpd_timecourse`, `unit_pkpd_kinetics` (`early_onset_effect_log2fc`, `auc_effect_log2fc_min`, `kinetics_fit_status`, `t50_onset_s`, `tau_exp_onset_s`), `subject_sliding_pkpd_timecourse`, `subject_pkpd_kinetics`, `subject_epoch_summary`, `subject_pkpd_contrasts` (supports `--drug-phase all`).
 - **`axonflow-agent spatial-coupling`**: `unit_spatial_event_rates`, `pairwise_distance_sttc_edges` (`distance_um` + `sttc`), `recording_spatial_coupling_summary` (`short_local_mean_sttc`, `medium_mesoscale_mean_sttc`, `long_range_mean_sttc`, `lambda_decay_um`, `common_pair_*`, `active_to_array_rg_ratio`), `subject_spatial_coupling_summary`, `subject_spatial_coupling_contrasts`.
-- **`axonflow-agent rescue-screen`**: `subject_rescue_scores`, `compound_rescue_ranking`, `vehicle_did_contrasts`, `disease_rescue_model_audit.json`.
+- **`axonflow-agent rescue-screen`**: `subject_rescue_scores`, `compound_rescue_ranking`, `vehicle_did_contrasts`, `disease_rescue_model_audit.json` (supports non-Sham/SNI auto-resolution, `--reference-rescue-arm none`, and `--post-phase all`).
 
 ---
 
@@ -367,10 +369,17 @@ waveforms = parquetread(fullfile(recDir, "sua", "unit_waveform_features.parquet"
 
 ### Workflow D: Natural-Language Custom Analyses & Automated Contract Validation (`axonflow-agent`)
 
-If you also install the companion package (`pip install "axonflow-agent==2.0.7"` and `axonflow-agent install-skill`), you can describe bespoke analyses in plain language to your AI coding assistant (Antigravity, Claude Code, Codex CLI, Cursor), or run the built-in advanced playbooks directly offline:
+If you also install the companion package (`pip install "axonflow-agent==2.0.8"` and `axonflow-agent install-skill`), you can describe bespoke analyses in plain language to your AI coding assistant (Antigravity, Claude Code, Codex CLI, Cursor), or run the preflight inspector and 5 built-in playbooks directly offline:
 
 ```bash
-# Run built-in advanced playbooks directly on a locked bundle
+# Inspect groups, replicate counts N, phases, SUA/LFP readiness & pre-filled commands
+axonflow-agent inspect --derivatives ./my_study/derivatives
+
+# Run unified methodology-locked comparison & 4-figure publication atlas
+axonflow-agent compare --derivatives ./my_study/derivatives --output-dir ./my_study/custom_analysis/compare
+axonflow-agent plot-atlas --derivatives ./my_study/derivatives --output-dir ./my_study/custom_analysis/atlas
+
+# Run specialized playbooks directly on a locked bundle
 axonflow-agent sliding-pkpd --derivatives ./my_study/derivatives --output-dir ./my_study/custom_analysis/pkpd
 axonflow-agent spatial-coupling --derivatives ./my_study/derivatives --output-dir ./my_study/custom_analysis/spatial
 axonflow-agent rescue-screen --derivatives ./my_study/derivatives --output-dir ./my_study/custom_analysis/rescue
