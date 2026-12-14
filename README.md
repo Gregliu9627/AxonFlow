@@ -1,6 +1,6 @@
 # AxonFlow
 
-**Version 2.0.7** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
+**Version 2.0.7** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
 
 **AxonFlow** is a standalone, reproducible scientific toolkit for extracellular **MaxWell MaxOne / MaxTwo high-density microelectrode array (HD-MEA)** ex vivo slice pharmacology and evoked-response experiments, with explicit SpikeInterface `input.reader` extensibility (`nwb_recording`, `mcsraw`, `biocam`, `openephys`, etc.) across multi-platform extracellular recordings.
 
@@ -99,3 +99,15 @@ mea clean ./my_study --apply       # Safely delete hundreds of GB of sorting cac
 3. **Electrical/Optogenetic Pulse & High-K+ Depolarization Protection**: Known stimulus pulses are exempted from `[-1, +5] ms` saturation expansion and bridged smoothly over `[-0.2, +1.5] ms` prior to zero-phase bandpass filtering, preserving `2–50 ms` synaptic evoked responses; depolarizing High-K+ windows use baseline-anchored presence and amplitude stability metrics so real neurons entering depolarization block are never falsely discarded.
 4. **Band-Specific Referencing & Hard LFP Gate**: AP band uses global common median referencing (CMR); standard LFP is strictly gated to continuous recordings with hardware HPF $\le 5\text{ Hz}$ and supports quiet off-tissue fluid referencing (`off_tissue`) and local annulus referencing (`local_annulus`) to avoid cancelling whole-slice slow oscillations.
 5. **Anti-Pseudoreplication & Baseline Integrity**: All downstream inferential tests aggregate strictly to independent animals (`subject_id`) or independent slices (`experimental_unit_id`) — never treating neurons or electrodes as independent biological replicates $N$. Underpowered cells ($N < 6$) report descriptive effect sizes tagged `descriptive_underpowered` without emitting misleading p-values.
+
+---
+
+## 4. Output Files & Custom Downstream Analysis
+
+Once `mea resume` locks `derivatives/bundle_lock.json`, every curated spike train, waveform morphology table, artifact mask, and statistical summary remains permanently available on disk (even after `mea clean --apply` deletes multi-hundred-GB `prepared_ap/recording.dat` sorting caches):
+
+- **Zero-code (Excel / GraphPad Prism)**: Every table under `derivatives/recipes/<recipe>/` is written in **both `.csv` and `.parquet`** (e.g., `unit_phase_features.csv`, `subject_phase_summary.csv`, `paired_contrast_statistics.csv`, `evoked_psth.csv`, `challenge_timecourse.csv`) alongside vector SVG/PNG plots.
+- **Direct columnar access (Python / R / MATLAB)**: Per-recording fine-grained tables live under `derivatives/recordings/<recording_id>/` — including `sorted_unit_spikes.parquet` (`time_s`, `time_is_good`), `unit_condition_features.parquet`, `unit_quality_metrics_manual_curated.parquet`, `unit_waveform_features.parquet`, `channel_qc_effective.parquet`, `bad_intervals.parquet`, `stim_pulses.parquet`, `sttc_edges.parquet`, and (when hardware HPF $\le 5\text{ Hz}$) `lfp_channel_band_power.parquet`.
+- **Guardrailed Python API & AI Co-Pilot**: Import `load_canonical_bundle`, `ExposureClock`, `BaselineAnchor`, `EvokedResponseExtractor`, and `SubjectInferenceEngine` from `axonflow.downstream` (or use the companion [`AxonFlow-Agent`](https://github.com/Gregliu9627/AxonFlow-Agent)) to build arbitrary sliding-window kinetics, waveform-stratified analyses, or spatial coupling models with automatic mask accounting and anti-pseudoreplication checks.
+
+See the complete directory map, column schemas, scientific caveats, and copy-paste Python / R / MATLAB / Prism recipes in the **[Output Files & Custom Downstream Analysis Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md)**.
