@@ -1,5 +1,7 @@
 # AxonFlow
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb)
+
 **Version 2.0.8** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
 
 **AxonFlow** is a standalone, reproducible scientific toolkit for extracellular **MaxWell MaxOne / MaxTwo high-density microelectrode array (HD-MEA)** ex vivo slice pharmacology and evoked-response experiments, with explicit SpikeInterface `input.reader` extensibility (`nwb_recording`, `mcsraw`, `biocam`, `openephys`, etc.) across multi-platform extracellular recordings.
@@ -32,6 +34,11 @@ python -m pip install --no-deps -e .
 # One-command preflight check of Python, PyTorch CUDA GPU, Kilosort4, and free disk space
 mea doctor --dir ./my_study
 ```
+
+### Option 3: Isolated Stress Test & Public Real-Data Benchmark in Google Colab
+Run a clean-room end-to-end stress test of **AxonFlow + AxonFlow-Agent** (GPU Kilosort4 / CPU MountainSort5, native MaxWell `.raw.h5` guardrails, full `pytest` suites, `review-qc`, playbooks, and validator) on automatically downloaded public real HD-MEA datasets (DANDI `001132` human hippocampal slices on MaxWell HD-MEA, GIN MaxOne/MaxTwo `.raw.h5`, DANDI `000618` SpikeForest 600 s / Kampff ground truth, or DANDI `000223` primary cortical HD-MEA):
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb) ([`notebooks/AxonFlow_Colab_Stress_Test.ipynb`](notebooks/AxonFlow_Colab_Stress_Test.ipynb))
 
 ---
 
