@@ -551,6 +551,61 @@ def reconcile_channel_qc_with_artifacts(
     return effective_qc, effective_bad, report
 
 
+def _qualify_common_median_bins(candidates: pd.DataFrame, common_median_sd: float) -> int:
+    """Flag resolution-limited integer shifts without dropping detections or changing masks.
+
+    Differencing a digitized observation and its digitized baseline can
+    accumulate half a count of uncertainty from each. The nominal noise
+    scale of the across-channel median can be much smaller than one count.
+    """
+    if candidates.empty:
+        return 0
+    limited = (
+        candidates["reason"].eq("common_median")
+        & candidates["triage_class"].eq("likely_non_biological_artifact")
+        & candidates["unfiltered_integer_adc"].eq(True)
+        & (candidates["max_common_median_sigma"] * common_median_sd <= np.nextafter(1.0, np.inf))
+    )
+    candidates.loc[limited, "triage_class"] = "adc_resolution_limited"
+    return int(limited.sum())
+
+
+def _highpass_rms_by_channel(
+    traces: np.ndarray, keep: np.ndarray, sos: np.ndarray, filter_fn
+) -> np.ndarray:
+    """Bound zero-phase filter scratch space without splitting the time axis."""
+    n_frames, n_channels = traces.shape
+    # The filter and both medians are independent for each channel. Keep
+    # working buffers small even on a fully routed array (millions of samples).
+    width = max(1, min(64, 512_000 // n_frames))
+    result = np.empty(n_channels, dtype=np.float32)
+    padlen = min(n_frames - 1, 3 * (2 * len(sos) + 1))
+    for start in range(0, n_channels, width):
+        columns = slice(start, start + width)
+        part = traces[:, columns]
+        centered = part - np.median(part[keep], axis=0)
+        hp = filter_fn(sos, centered, axis=0, padlen=padlen).astype(np.float32, copy=False)
+        clean = hp[keep]
+        clean -= np.median(clean, axis=0, keepdims=True)
+        np.square(clean, out=clean)
+        result[columns] = np.sqrt(np.mean(clean, axis=0, dtype=np.float64))
+    return result
+
+
+def _expand_flat_seeds(step_flat: np.ndarray, flat_seed: np.ndarray) -> np.ndarray:
+    """Keep entire constant runs containing a seed, including carried chunk edges."""
+    out = np.zeros_like(step_flat, dtype=bool)
+    for ch in np.flatnonzero(flat_seed.any(axis=0)):
+        edges = np.flatnonzero(np.diff(np.r_[False, step_flat[:, ch], False]))
+        # Each seed lies inside a run by construction. Locate only occupied runs,
+        # avoiding a Python loop over millions of unseeded ADC plateaus.
+        seeds = np.flatnonzero(flat_seed[:, ch] & step_flat[:, ch])
+        runs = np.unique(np.searchsorted(edges[1::2], seeds, side="right"))
+        for idx in runs:
+            out[edges[2 * idx]:edges[2 * idx + 1], ch] = True
+    return out
+
+
 def scan_artifacts(
     h5_path: str | Path,
     channel_qc: pd.DataFrame,
@@ -723,6 +778,7 @@ def scan_artifacts(
 
     if scan_all:
         scan_chunk_frames = min(scan_chunk_frames, max(1, 16_000_000 // len(all_ids)))
+    voltage_hpf_frames = 0
     for chunk_start in range(0, stop_frame, scan_chunk_frames):
         chunk_stop = min(stop_frame, chunk_start + scan_chunk_frames)
         raw = (routed if scan_all else selected).get_traces(
@@ -764,12 +820,8 @@ def scan_artifacts(
                                 raw_hpf_in[b0:b1] = raw_hpf_in[b0 - 1]
                             elif b1 < len(raw_hpf_in):
                                 raw_hpf_in[b0:b1] = raw_hpf_in[b1]
-                    centered_hpf = raw_hpf_in - np.median(raw_hpf_in[keep_rms], axis=0)
-                    padlen = min(len(centered_hpf) - 1, 3 * (2 * len(hpf_sos) + 1))
-                    hp = sosfiltfilt(hpf_sos, centered_hpf, axis=0, padlen=padlen).astype(np.float32, copy=False)
-                    hp_clean = hp[keep_rms]
-                    hp_med = np.median(hp_clean, axis=0, keepdims=True)
-                    rms = np.sqrt(np.mean(np.square(hp_clean - hp_med), axis=0, dtype=np.float64)).astype(np.float32)
+                    rms = _highpass_rms_by_channel(raw_hpf_in, keep_rms, hpf_sos, sosfiltfilt)
+                    del raw_hpf_in
                 else:
                     rms = np.std(raw[keep_rms], axis=0, dtype=np.float32)
                 ratios = np.divide(rms, rms_reference, out=np.full(len(all_ids), np.nan),
@@ -813,21 +865,26 @@ def scan_artifacts(
                 from scipy.ndimage import uniform_filter1d
 
                 local_base = uniform_filter1d(raw_f, size=fast_win, axis=0, mode="nearest")
-                local_excursion = np.abs(raw_f - local_base)
+                np.subtract(raw_f, local_base, out=local_base)
+                local_excursion = np.abs(local_base, out=local_base)
+                del local_base
             else:
                 local_excursion = np.abs(raw_f - ch_med[None, :])
             # Guard against slow LFP waves / DC drift on ~1 Hz hardware-HPF wideband files:
             # trigger flat_top_clipping on fast local excursion above HPF MAD OR proximity to ADC rails.
             high_excursion = local_excursion >= (flat_top_amp_sigma * all_noise[None, :])
+            del local_excursion
             if saturation_detection_enabled:
                 rail_margin = max(16.0, 0.02 * (adc_max - adc_min))
                 near_rail = (raw_f <= (adc_min + rail_margin)) | (raw_f >= (adc_max - rail_margin))
-                high_excursion = high_excursion | near_rail
+                high_excursion |= near_rail
+                del near_rail
             elif len(raw_f) < fast_win:
                 high_excursion = high_excursion | (
                     np.abs(raw_f - ch_med[None, :]) >= (flat_top_amp_sigma * all_noise[None, :])
                 )
-            diffs_back = np.full_like(raw_f, np.inf)
+            diffs_back = np.empty_like(raw_f)
+            diffs_back[0] = np.inf
             prev_high = np.zeros(len(all_ids), dtype=bool)
             if prev_last_sample is not None:
                 diffs_back[0] = np.abs(raw_f[0] - prev_last_sample)
@@ -837,7 +894,8 @@ def scan_artifacts(
                     else (np.abs(prev_last_sample - ch_med) >= (flat_top_amp_sigma * all_noise))
                 )
             if len(raw_f) > 1:
-                diffs_back[1:] = np.abs(raw_f[1:] - raw_f[:-1])
+                np.subtract(raw_f[1:], raw_f[:-1], out=diffs_back[1:])
+                np.abs(diffs_back[1:], out=diffs_back[1:])
             prev_sample_high = np.empty_like(high_excursion)
             prev_sample_high[0] = prev_high
             if len(raw_f) > 1:
@@ -846,20 +904,13 @@ def scan_artifacts(
             # an open flat-top run from the previous chunk) and latch across the full flat plateau
             # so long (>50 ms) analog clipping plateaus are not self-canceled by the local boxcar.
             step_flat = diffs_back <= flat_top_max_step
+            del diffs_back
             flat_seed = high_excursion & prev_sample_high & step_flat
             if len(raw_f) > 0:
                 continuing = (open_flat_run >= 0) & step_flat[0]
                 if np.any(continuing):
                     flat_seed[0, continuing] = True
-            flat_mask = flat_seed.copy()
-            seeded_chs = np.flatnonzero(np.any(flat_seed, axis=0))
-            for ch in seeded_chs:
-                sf = step_flat[:, ch]
-                sd = flat_seed[:, ch]
-                run_edges = np.flatnonzero(np.diff(np.concatenate(([False], sf, [False]))))
-                for r0, r1 in zip(run_edges[0::2], run_edges[1::2]):
-                    if np.any(sd[r0:r1]):
-                        flat_mask[int(r0):int(r1), ch] = True
+            flat_mask = _expand_flat_seeds(step_flat, flat_seed)
             if saturation_detection_enabled:
                 # Avoid double-reporting samples already pinned at the digital ADC rails.
                 flat_mask &= ~((raw <= adc_min) | (raw >= adc_max))
@@ -874,10 +925,13 @@ def scan_artifacts(
                     finish_flat_run(ch, chunk_start + frame)
             prev_last_sample = raw_f[-1].copy()
             prev_last_high = high_excursion[-1].copy()
+            del raw_f, flat_mask, f_trans, flat_seed, step_flat, prev_sample_high, high_excursion
 
         traces = raw[:, subset] if scan_all else raw
         traces_f = traces.astype(np.float32, copy=False)
-        if voltage_hpf_sos is not None and len(traces_f) >= voltage_hpf_min_frames:
+        voltage_hpf_applied = voltage_hpf_sos is not None and len(traces_f) >= voltage_hpf_min_frames
+        if voltage_hpf_applied:
+            voltage_hpf_frames += len(traces_f)
             from scipy.signal import sosfiltfilt
 
             tr_centered = traces_f - np.median(traces_f, axis=0, keepdims=True)
@@ -959,6 +1013,7 @@ def scan_artifacts(
                         "source": "voltage_scan",
                         "max_channel_occupancy": max_occupancy,
                         "max_common_median_sigma": max_common,
+                        "unfiltered_integer_adc": not voltage_hpf_applied and raw.dtype.kind in "iu",
                         "max_saturation_occupancy": max_saturation,
                         "hf_spike_occupancy": hf_occ,
                         "triage_class": triage,
@@ -981,6 +1036,7 @@ def scan_artifacts(
         "rms_ratio",
         "max_channel_occupancy",
         "max_common_median_sigma",
+        "unfiltered_integer_adc",
         "max_saturation_occupancy",
         "hf_spike_occupancy",
         "triage_class",
@@ -1015,6 +1071,7 @@ def scan_artifacts(
             config = {**config, "hard_mask_candidate_reasons": sorted(hard_mask_reasons)}
 
     candidates = pd.DataFrame(candidate_rows, columns=candidate_columns)
+    n_limited = _qualify_common_median_bins(candidates, common_median_sd)
     merged, n_hard_candidate_bins = build_bad_intervals_from_candidates(
         candidates,
         recording_id=recording_id,
@@ -1034,6 +1091,10 @@ def scan_artifacts(
         "additional_local_bad_duration_s": masked_seconds - shared_seconds,
         "additional_local_bad_fraction": (masked_seconds - shared_seconds) / scan_stop_s if scan_stop_s else 0.0,
         "rms_scan_window_s": scan_chunk_frames / fs,
+        "common_median_sd_count": float(common_median_sd),
+        "n_adc_resolution_limited_bins": n_limited,
+        "voltage_scan_hpf_hz": voltage_hpf_hz,
+        "voltage_scan_hpf_applied_s": voltage_hpf_frames / fs,
         "qc_reference_window_s": float(good_qc.qc_reference_window_s.iloc[0]) if "qc_reference_window_s" in good_qc else None,
         "scan_duration_s": scan_stop_s,
         "recording_duration_s": float(duration_s),

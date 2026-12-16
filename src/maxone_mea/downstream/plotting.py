@@ -294,6 +294,7 @@ def plot_paired_trajectory_and_shift_panel(
     x_order: Sequence[str] | None = None,
     shift_col: str | None = None,
     shift_y_label: str | None = None,
+    reference_labels: Sequence[str] | None = None,
     stats_df: pd.DataFrame | None = None,
     dpi: int = 300,
 ) -> list[str]:
@@ -341,7 +342,7 @@ def plot_paired_trajectory_and_shift_panel(
             fig, (ax_a, ax_b) = plt.subplots(
                 1,
                 2,
-                figsize=(11.6, 4.5),
+                figsize=(max(11.6, 1.55 * len(labels)), 4.5),
                 gridspec_kw={"width_ratios": [1.22, 1.0]},
             )
 
@@ -399,15 +400,20 @@ def plot_paired_trajectory_and_shift_panel(
             despine_axes(ax_a, grid_axis="y")
 
             # Panel B: Non-baseline (or final-phase) distribution box + individual subject strip
+            # Prefer explicit baseline/settling roles, including custom labels.
+            excluded = set(reference_labels or ())
             non_base_labels = [
-                lab for lab in labels if not str(lab).strip().lower().startswith(("baseline", "settle"))
+                lab for lab in labels
+                if lab not in excluded and not str(lab).strip().lower().startswith(
+                    ("baseline", "settle", "pre_baseline_settle", "equilibration")
+                )
             ]
             target_labels_b = non_base_labels if non_base_labels else labels
             if len(strata) > 1 and len(target_labels_b) >= 2:
                 # Grouped multi-phase box+strip: x-axis displays clean phase labels while colors
                 # match the shared figure-level stratum legend above — zero tick-label collisions!
                 rng_b = np.random.default_rng(42)
-                show_phases = target_labels_b[:4]
+                show_phases = target_labels_b
                 n_s = len(strata)
                 cluster_w = 0.72
                 step_w = cluster_w / max(1, n_s)
@@ -469,7 +475,7 @@ def plot_paired_trajectory_and_shift_panel(
                 despine_axes(ax_b, grid_axis="y")
             elif len(strata) == 1:
                 groups_data_b: list[tuple[str, np.ndarray, str]] = []
-                for idx_l, lab in enumerate(target_labels_b[:6]):
+                for idx_l, lab in enumerate(target_labels_b):
                     sub = plot_df.loc[plot_df[x_col].astype(str) == lab]
                     vals = pd.to_numeric(sub[panel_b_col], errors="coerce").dropna().to_numpy(float)
                     groups_data_b.append((lab, vals, OKABE_ITO_PALETTE[idx_l % len(OKABE_ITO_PALETTE)]))
@@ -711,7 +717,7 @@ def plot_raster_and_dual_psth(
             shown_units = ordered_units[: int(max_raster_units)]
             raster_data = [np.asarray(trains[uid], dtype=float) / 60.0 for uid in shown_units]
             if raster_data:
-                ax_r.eventplot(
+                raster_artists = ax_r.eventplot(
                     raster_data,
                     lineoffsets=np.arange(1, len(shown_units) + 1),
                     linelengths=0.78,
@@ -720,6 +726,9 @@ def plot_raster_and_dual_psth(
                     alpha=0.78,
                     zorder=3,
                 )
+                if sum(map(len, raster_data)) > 20_000:
+                    for artist in raster_artists:
+                        artist.set_rasterized(True)
             ax_r.set_ylim(0.2, max(1.8, len(shown_units) + 0.8))
             ax_r.set_ylabel(f"Curated Units\n(shown {len(shown_units)}/{len(ordered_units)})")
             ax_r.set_title(
@@ -817,11 +826,18 @@ def plot_waveform_and_array_atlas(
             import matplotlib.pyplot as plt
 
             fig, (ax_tpl, ax_scat, ax_arr) = plt.subplots(1, 3, figsize=(13.2, 4.35))
+            if "recording_id" in wf and wf["recording_id"].nunique() == 1:
+                fig.suptitle(f"Recording {wf['recording_id'].iloc[0]} · {len(wf)} curated units")
 
             # Panel A: Normalized mean ± SD waveform templates by anonymous morphology stratum
             plotted_tpl = False
             if template_waveforms_df is not None and not template_waveforms_df.empty:
                 tpl = template_waveforms_df.copy()
+                if "normalized_value" in tpl and "amplitude_norm" not in tpl:
+                    tpl = tpl.rename(columns={"normalized_value": "amplitude_norm"})
+                if "unit_id" in tpl:
+                    tpl["unit_id"] = tpl["unit_id"].astype(str)
+                    wf["unit_id"] = wf["unit_id"].astype(str)
                 # Detect time & amplitude columns across long or wide format
                 if {"unit_id", "time_ms", "amplitude_norm"}.issubset(tpl.columns):
                     join_cols = [c for c in ("recording_id", "unit_id") if c in tpl.columns and c in wf.columns]
@@ -943,7 +959,12 @@ def plot_waveform_and_array_atlas(
                             .reset_index()
                         )
                         map_df = map_df.merge(u_med, on=j_cols, how="left")
-                rate_vals = pd.to_numeric(map_df.get("_mean_rate_hz", pd.Series(1.0, index=map_df.index)), errors="coerce").fillna(0.5)
+                rate_vals = pd.to_numeric(map_df.get("_mean_rate_hz", pd.Series(np.nan, index=map_df.index)), errors="coerce")
+                finite = np.isfinite(rate_vals)
+                if not finite.all():
+                    ax_arr.scatter(map_df.loc[~finite, x_col_u], map_df.loc[~finite, y_col_u],
+                                   marker="x", c="#64748b", label="Rate unavailable")
+                map_df, rate_vals = map_df.loc[finite], rate_vals[finite]
                 sizes = np.clip(28.0 + 18.0 * np.log1p(np.maximum(rate_vals.to_numpy(float), 0.0)), 26.0, 140.0)
                 sc = ax_arr.scatter(
                     pd.to_numeric(map_df[x_col_u], errors="coerce"),
@@ -956,8 +977,11 @@ def plot_waveform_and_array_atlas(
                     alpha=0.90,
                     zorder=3,
                 )
-                cbar = fig.colorbar(sc, ax=ax_arr, fraction=0.046, pad=0.04)
-                cbar.set_label("Mean Firing Rate (Hz)", fontsize=8.5)
+                if len(rate_vals):
+                    cbar = fig.colorbar(sc, ax=ax_arr, fraction=0.046, pad=0.04)
+                    cbar.set_label("Mean Firing Rate (Hz)", fontsize=8.5)
+                if not finite.all():
+                    place_smart_legend(ax_arr)
                 ax_arr.set_xlabel("Array X (µm)")
                 ax_arr.set_ylabel("Array Y (µm)")
                 ax_arr.set_aspect("equal", adjustable="datalim")
@@ -993,6 +1017,7 @@ def plot_unified_group_comparison_grid(
     arm_col: str = "treatment_arm",
     x_order: Sequence[str] | None = None,
     methodology_summary: str = "",
+    primary_shift: str = "firing_rate_hz_log2fc_vs_baseline",
     dpi: int = 300,
 ) -> list[str]:
     """Render a 2x2 multi-endpoint publication comparison dashboard with locked group colors."""
@@ -1003,12 +1028,14 @@ def plot_unified_group_comparison_grid(
 
     default_eps = [
         ("firing_rate_hz", "Subject Firing Rate (Hz)"),
-        ("firing_rate_hz_log2fc_vs_baseline", "Firing Rate Shift (log2FC)"),
         ("burst_rate_per_min", "Burst Rate (bursts/min)"),
         ("mean_sttc", "Pairwise Synchrony (STTC)"),
         ("active_entity_fraction", "Active Curated Unit Fraction"),
         ("network_bursts_per_min", "Network Burst Rate (/min)"),
     ]
+    if primary_shift != "firing_rate_hz":
+        shift_label = "Firing Rate Shift (log2FC)" if "log2fc" in primary_shift else "Firing Rate Change (Hz)"
+        default_eps.insert(1, (primary_shift, shift_label))
     chosen_eps = [
         (col, lbl)
         for col, lbl in (endpoints if endpoints is not None else default_eps)

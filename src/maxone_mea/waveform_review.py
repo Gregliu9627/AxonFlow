@@ -9,9 +9,8 @@ Two stages joined by a frozen index table:
    rendered-image-per-unit page would need.
 2. ``apply`` turns the reviewer's marks into a curated quality-metrics table.
 
-The review semantics are deliberately fail-open: **an unmarked unit passes**.
-Marking a unit means "delete this one", so an interrupted review can only ever
-retain units, never silently discard them.
+New pages require an explicit decision for every unit and a reviewer name.
+Historical indices retain the CSV and fingerprinted number-list import paths.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ MANUAL_EXCLUDED_TIER = "manual_excluded_waveform"
 MANUAL_REVIEW_REASON = "manual spike waveform review: delete"
 DECISION_DELETE = "delete"
 DECISION_PASS = "pass"
+REVIEW_SCHEMA = "explicit-v2"
 PRIMARY_TIERS = ("SUA_strict", "SUA_lenient")
 _TIER_RANK = {"SUA_lenient": 0, "SUA_strict": 1}
 # Column binding a review/curation table to the exact automatic quality-metrics
@@ -194,8 +194,8 @@ def manual_curation_ignored() -> bool:
 MANUAL_REVIEW_REQUIRED = (
     "manual SUA review is required before this stage, and {curated} does not "
     "exist. Run the export-waveform-review stage, open "
-    "spike_waveform_review.html, look at every unit (a click marks a unit "
-    "excluded; an untouched unit is retained), download the CSV and run "
+    "spike_waveform_review.html, decide Retain or Exclude for every unit, "
+    "enter your reviewer name, export the CSV and run "
     "apply-waveform-curation. Pass --ignore-manual-curation only to bypass the "
     "review deliberately; the bypass is recorded in the run manifest."
 )
@@ -732,6 +732,18 @@ def build_units_payload(
             {
                 "no": int(row.no),
                 "key": key,
+                "schema": REVIEW_SCHEMA,
+                "source": summary.get("source", ""),
+                "ev": summary.get("evidence", {}),
+                "amp": str(getattr(row, "amplitude_unit", "unknown")),
+                "band": summary.get("band", [10, 90]),
+                "reason": str(getattr(row, "waveform_metric_qc_reason", "") or ""),
+                "confidence": str(getattr(row, "quality_tier_enhanced", "")),
+                "isolation": _round_or_none(_first_finite("isolation_distance"), 2),
+                "lratio": _round_or_none(_first_finite("l_ratio"), 4),
+                "cutoff": _round_or_none(_first_finite("amplitude_cutoff"), 4),
+                "unchecked": int(_first_finite("duplicate_unevaluated_partner_count") or 0),
+                "isi_alert": (_first_finite("isi_violations_ratio_valid_time", "isi_violations_ratio") or 0) > 0.5,
                 "rec": str(row.recording_id),
                 "uid": str(row.unit_id),
                 "ch": str(getattr(row, "main_channel_id", "")),
@@ -755,6 +767,7 @@ def build_units_payload(
                 "n": int(getattr(row, "num_spikes", 0) or 0),
                 "nw": int(summary["n_waveforms"]),
                 "ttp": _round_or_none(getattr(row, "trough_to_peak_ms_upsampled", None), 3),
+                "width": _round_or_none(getattr(row, "negative_half_width_ms_upsampled", None), 3),
                 "base": round(float(baseline_scale(mean, times)), 4),
                 "t": [round(float(value), 3) for value in times],
                 "m": [round(float(value), 2) for value in mean],
@@ -806,6 +819,8 @@ def parse_numbers_file(
     numbers are only meaningful for one generated page.
     """
     index = _validate_index(index)
+    if len(index) and "review_schema" in index:
+        raise ValueError("This page requires decisions and a reviewer for all units. Use --browser-csv.")
     if expected_fingerprint:
         if not provided_fingerprint:
             raise ValueError(
@@ -865,6 +880,25 @@ def parse_browser_csv(
     table = pd.read_csv(StringIO(text.lstrip("\ufeff")), dtype=str, keep_default_na=False)
     if "unit_key" not in table or "manual_decision" not in table:
         raise ValueError("the review CSV needs unit_key and manual_decision columns")
+    explicit = "review_schema" in index and len(index) > 0
+    if explicit:
+        if set(index["review_schema"]) != {REVIEW_SCHEMA}:
+            raise ValueError("Unknown review schema. Export a fresh page.")
+        if "review_fingerprint" not in index:
+            raise ValueError("Missing review fingerprint in index")
+        fingerprints = set(index["review_fingerprint"].astype(str))
+        if len(fingerprints) != 1 or not all(fingerprints):
+            raise ValueError("Missing or mixed review fingerprints in index")
+        if expected_fingerprint and expected_fingerprint not in fingerprints:
+            raise ValueError("review-page fingerprint mismatch for this index")
+        expected_fingerprint = fingerprints.pop()
+        required = {"reviewer", "note", "recording_id", "unit_id", "no", SOURCE_METRICS_HASH_COLUMN}
+        if required - set(table):
+            raise ValueError(f"Missing review CSV columns: {sorted(required - set(table))}")
+        reviewers = table["reviewer"].str.strip()
+        if reviewers.nunique() != 1 or reviewers.eq("").any():
+            raise ValueError("Enter the same non-empty reviewer name for every candidate")
+        table["reviewer"] = reviewers
     if expected_fingerprint:
         if "review_fingerprint" not in table:
             raise ValueError(
@@ -897,16 +931,25 @@ def parse_browser_csv(
             f"unrecognized manual_decision values: {unexpected}; "
             f"expected {DECISION_DELETE!r} or {DECISION_PASS!r}"
         )
-    return _decisions_from_keys(
+    result = _decisions_from_keys(
         index, set(table.loc[decisions.eq(DECISION_DELETE), "unit_key"]), "browser_csv"
     )
+    if explicit:
+        aligned = table.set_index("unit_key").loc[result["unit_key"]]
+        for column in ("recording_id", "unit_id", "no", SOURCE_METRICS_HASH_COLUMN):
+            if not np.array_equal(aligned[column].astype(str).values, result[column].astype(str).values):
+                raise ValueError(f"review CSV {column} mismatch for this index")
+        result["reviewer"] = aligned["reviewer"].values
+        result["note"] = aligned["note"].values
+    return result
+
 
 
 def _decisions_from_keys(
     index: pd.DataFrame, delete_keys: set[str], source: str
 ) -> pd.DataFrame:
     decisions = index.drop(columns=["manual_decision"], errors="ignore").copy()
-    # Unmarked means reviewed and kept: the reviewer only ever marks deletions.
+    # The browser path has already validated a decision for every key.
     decisions["manual_decision"] = np.where(
         decisions["unit_key"].isin(delete_keys), DECISION_DELETE, DECISION_PASS
     )
@@ -943,6 +986,11 @@ def curate_quality_metrics(
     keyed = decisions.copy()
     keyed["unit_key"] = keyed["unit_key"].astype(str)
     decision_by_key = dict(zip(keyed["unit_key"], keyed["manual_decision"]))
+    for source, target in (("reviewer", "manual_reviewer"), ("note", "manual_review_note")):
+        if source in keyed:
+            field = keyed.set_index("unit_key")[source]
+            curated[target] = [field.get(unit_key(rec, uid), "") for rec, uid in
+                               zip(curated["recording_id"], curated["unit_id"])]
     number_by_key = dict(zip(keyed["unit_key"], keyed.get("no", pd.Series(dtype=int))))
     keys = [
         unit_key(recording_id, unit)
@@ -1027,317 +1075,11 @@ def render_review_html(
     title: str = "Spike waveform manual review",
     storage_key: str | None = None,
     review_fingerprint: str | None = None,
+    recordings: dict[str, int] | None = None,
 ) -> str:
     """Render the standalone review page around an embedded unit payload."""
+    from .review_page import render_page
+
     fingerprint = review_fingerprint or payload_fingerprint(payload)
-    if storage_key is None:
-        # Namespacing the browser storage by content means a re-sorted or
-        # re-exported page never silently preloads marks made on other units.
-        storage_key = f"maxone_mea_waveform_review_{fingerprint}"
-    import html as _html
-
-    def _safe_script_json(obj: Any) -> str:
-        return (
-            json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-            .replace("</", "<\\/")
-            .replace("<!--", "<\\!--")
-        )
-
-    return (
-        _HTML_TEMPLATE.replace("__TITLE__", _html.escape(str(title)))
-        .replace("__STORAGE_KEY__", _safe_script_json(storage_key))
-        .replace("__FINGERPRINT__", _safe_script_json(fingerprint))
-        .replace("__N__", str(len(payload)))
-        .replace("__UNITS_JSON__", _safe_script_json(payload))
-    )
-
-
-_HTML_TEMPLATE = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__TITLE__</title>
-<style>
-:root { color-scheme: light; }
-* { box-sizing: border-box; }
-body { margin: 0; font: 13px/1.45 -apple-system, "Segoe UI", "Helvetica Neue", Arial,
-       "PingFang SC", "Microsoft YaHei", sans-serif; color: #1c2024; background: #f4f5f7; }
-header { position: sticky; top: 0; z-index: 5; background: #fff; border-bottom: 1px solid #d8dce1;
-         padding: 10px 14px; box-shadow: 0 1px 4px rgba(0,0,0,.05); }
-h1 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
-.legend { font-size: 12px; color: #4a5560; margin: 0 0 8px; }
-.legend b { color: #b4232a; }
-.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.controls label { font-size: 12px; color: #4a5560; display: flex; gap: 4px; align-items: center; }
-select, input[type=search] { font: inherit; padding: 3px 6px; border: 1px solid #c3c9d0;
-                             border-radius: 4px; background: #fff; }
-button { font: inherit; padding: 4px 10px; border: 1px solid #c3c9d0; border-radius: 4px;
-         background: #fff; cursor: pointer; }
-button:hover { background: #eef1f4; }
-button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
-button.primary:hover { background: #1a5fd0; }
-.counts { margin-left: auto; font-size: 12px; color: #4a5560; }
-.counts b { color: #b4232a; font-size: 14px; }
-#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
-        gap: 10px; padding: 12px 14px 24px; }
-.card { background: #fff; border: 1px solid #d8dce1; border-radius: 6px; padding: 7px 8px 5px;
-        cursor: pointer; user-select: none; transition: border-color .08s, box-shadow .08s; }
-.card:hover { border-color: #9aa4af; }
-.card.marked { border-color: #b4232a; box-shadow: inset 0 0 0 2px #b4232a; background: #fff6f6; }
-.card.marked .mark::after { content: "DELETE"; }
-.head { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; font-size: 11px; }
-.no { font-weight: 700; color: #1f6feb; }
-.mark { margin-left: auto; font-size: 10px; font-weight: 700; color: #b4232a; }
-.pill { font-size: 10px; padding: 0 5px; border-radius: 8px; line-height: 15px; }
-.t-strict { background: #dff3e4; color: #1a6b33; }
-.t-lenient { background: #fdf0d5; color: #8a5b00; }
-.t-other { background: #eceff2; color: #5a636c; }
-.p-dup { background: #fbe0e1; color: #b4232a; }
-.p-wf { background: #ece2f7; color: #6b3fa0; }
-.metrics { font-size: 10px; color: #5a636c; margin: 3px 0 1px; }
-svg { display: block; width: 100%; height: auto; }
-.axis { font-size: 9px; fill: #8a939c; }
-.foot { font-size: 9px; color: #8a939c; display: flex; justify-content: space-between; }
-.empty { padding: 30px; text-align: center; color: #8a939c; }
-#out { width: 100%; height: 54px; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-       margin-top: 6px; border: 1px solid #c3c9d0; border-radius: 4px; padding: 4px 6px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>__TITLE__</h1>
-  <p class="legend">Click a card to mark as <b>DELETE</b>; click again to unmark. <b>Unmarked units pass curation by default</b> — no per-unit confirmation is required. Marks are saved automatically in this browser (scoped to this page). Page fingerprint <code id="fp"></code> — pass this value via <code>apply-waveform-curation --review-fingerprint</code> when using the &ldquo;Copy numbers&rdquo; workflow.</p>
-  <div class="controls">
-    <label>View
-      <select id="view">
-        <option value="full">Full scale + 10–90% envelope</option>
-        <option value="base">Zoom baseline / tail</option>
-      </select>
-    </label>
-    <label>recording <select id="rec"><option value="">All</option></select></label>
-    <label>tier <select id="tier"><option value="">All</option></select></label>
-    <label>State
-      <select id="state">
-        <option value="">All</option>
-        <option value="marked">Marked only</option>
-        <option value="unmarked">Unmarked only</option>
-      </select>
-    </label>
-    <input type="search" id="q" placeholder="Search # / recording / unit / channel" size="26">
-    <button id="mark-dups">Mark all duplicate candidates</button>
-    <button id="clear">Clear marks</button>
-    <button id="copy">Copy numbers</button>
-    <button id="csv" class="primary">Download review CSV</button>
-    <span class="counts">Marked <b id="nmark">0</b> / __N__ · Showing <span id="nshow">0</span></span>
-  </div>
-  <div id="dup-warn" style="display:none;margin-top:6px;padding:6px 10px;border-radius:4px;background:#fff1f2;border:1px solid #fda4af;color:#9f1239;font-size:12px;"></div>
-  <textarea id="out" readonly placeholder="Marked unit numbers to delete will appear here"></textarea>
-</header>
-<div id="grid"></div>
-<script>
-const UNITS = __UNITS_JSON__;
-const STORAGE_KEY = __STORAGE_KEY__;
-const FINGERPRINT = __FINGERPRINT__;
-const grid = document.getElementById("grid");
-const marked = new Set();
-
-try {
-  const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
-  if (Array.isArray(saved)) saved.forEach(k => marked.add(k));
-} catch (e) { /* corrupted state is not worth failing the page over */ }
-
-function esc(value) {
-  return String(value == null ? "" : value).replace(/[&<>"]/g,
-    c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-}
-function num(value, digits) { return value == null ? "–" : Number(value).toFixed(digits); }
-
-const W = 255, H = 118, PADX = 4, PADY = 6;
-function project(unit, scale) {
-  const t = unit.t, n = t.length;
-  const t0 = t[0], t1 = t[n - 1];
-  const sx = i => PADX + (t[i] - t0) / (t1 - t0) * (W - 2 * PADX);
-  const sy = v => {
-    const clamped = Math.max(-scale, Math.min(scale, v));
-    return PADY + (scale - clamped) / (2 * scale) * (H - 2 * PADY);
-  };
-  return { sx, sy, n };
-}
-function linePath(unit, values, scale) {
-  const { sx, sy, n } = project(unit, scale);
-  let d = "";
-  for (let i = 0; i < n; i++) d += (i ? "L" : "M") + sx(i).toFixed(1) + " " + sy(values[i]).toFixed(1);
-  return d;
-}
-function bandPath(unit, scale) {
-  const { sx, sy, n } = project(unit, scale);
-  let d = "";
-  for (let i = 0; i < n; i++) d += (i ? "L" : "M") + sx(i).toFixed(1) + " " + sy(unit.hi[i]).toFixed(1);
-  for (let i = n - 1; i >= 0; i--) d += "L" + sx(i).toFixed(1) + " " + sy(unit.lo[i]).toFixed(1);
-  return d + "Z";
-}
-function scaleFor(unit) {
-  if (document.getElementById("view").value === "base") return unit.base;
-  let peak = 1e-9;
-  for (let i = 0; i < unit.t.length; i++) {
-    peak = Math.max(peak, Math.abs(unit.lo[i]), Math.abs(unit.hi[i]), Math.abs(unit.m[i]));
-  }
-  return peak * 1.05;
-}
-function tierClass(tier) {
-  if (tier === "SUA_strict") return "t-strict";
-  if (tier === "SUA_lenient") return "t-lenient";
-  return "t-other";
-}
-
-function footprintSvg(unit) {
-  if (!Array.isArray(unit.fp) || unit.fp.length === 0) return "";
-  const pts = unit.fp.filter(p => Array.isArray(p) && p.length >= 3);
-  if (!pts.length) return "";
-  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const p of pts) {
-    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
-    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
-  }
-  const span = Math.max(maxX - minX, maxY - minY, 35);
-  const cx = 0.5 * (minX + maxX), cy = 0.5 * (minY + maxY);
-  const S = 56, P = 7;
-  const circles = pts.map(p => {
-    const x = P + ((p[0] - cx) / span + 0.5) * (S - 2 * P);
-    const y = P + (0.5 - (p[1] - cy) / span) * (S - 2 * P);
-    const amp = Math.max(0.08, Math.min(1.0, Number(p[2]) || 0.1));
-    const r = (1.5 + 3.8 * amp).toFixed(1);
-    const fill = amp >= 0.85 ? "#b4232a" : "#1f6feb";
-    return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + r + '" fill="' + fill + '" opacity="' + (0.25 + 0.75 * amp).toFixed(2) + '"/>';
-  }).join("");
-  return '<svg viewBox="0 0 ' + S + ' ' + S + '" style="width:56px;height:56px;flex:0 0 56px;border:1px solid #e2e6ea;border-radius:4px;background:#fafbfc" title="2D spatial footprint">' + circles + '</svg>';
-}
-
-function cardHtml(unit) {
-  const scale = scaleFor(unit);
-  const zero = PADY + (H - 2 * PADY) / 2;
-  const snrBasis = unit.snr_basis === "valid-time" ? " (valid-time)" : "";
-  const fpHtml = footprintSvg(unit);
-  const spreadTxt = unit.spread != null ? (" · spread " + num(unit.spread, 1) + " µm") : "";
-  return '<article class="card' + (marked.has(unit.key) ? " marked" : "") + '" data-key="' +
-    esc(unit.key) + '">' +
-    '<div class="head"><span class="no">#' + unit.no + '</span>' +
-      '<span>' + esc(unit.rec) + '</span><span>u' + esc(unit.uid) + '</span>' +
-      '<span>ch' + esc(unit.ch) + '</span>' +
-      (unit.electrode == null ? '' : '<span>electrode ' + esc(unit.electrode) + '</span>') +
-      '<span class="pill ' + tierClass(unit.tier) + '">' + esc(unit.tier) + '</span>' +
-      (unit.dup ? '<span class="pill p-dup"' + (unit.dup_partners ? ' title="duplicate of u' + esc(unit.dup_partners.replace(/,/g, ", u")) + '"' : '') + '>duplicate' + (unit.dup_partners ? ' (u' + esc(unit.dup_partners) + ')' : '') + '</span>' : '') +
-      (unit.wfok ? '' : '<span class="pill p-wf">metric invalid</span>') +
-      '<span class="mark"></span></div>' +
-    '<div class="metrics">SNR ' + num(unit.snr, 2) + snrBasis + ' · ' + num(unit.rate, 2) + ' Hz · presence ' +
-      num(unit.pres, 2) + ' · ISI ' + num(unit.isi, 3) + ' · ' + unit.n + ' spikes' + spreadTxt + '</div>' +
-    '<div style="display:flex;gap:6px;align-items:center">' +
-    '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none">' +
-      '<line x1="0" y1="' + zero + '" x2="' + W + '" y2="' + zero + '" stroke="#e2e6ea"/>' +
-      '<path d="' + bandPath(unit, scale) + '" fill="#1f6feb" opacity=".16"/>' +
-      '<path d="' + linePath(unit, unit.m, scale) + '" fill="none" stroke="#12325c" stroke-width="1.3"/>' +
-    '</svg>' + fpHtml + '</div>' +
-    '<div class="foot"><span>' + unit.t[0].toFixed(2) + ' → ' +
-      unit.t[unit.t.length - 1].toFixed(2) + ' ms</span>' +
-      '<span>ttp ' + num(unit.ttp, 2) + ' ms · n=' + unit.nw + '</span></div>' +
-    '</article>';
-}
-
-function visible() {
-  const rec = document.getElementById("rec").value;
-  const tier = document.getElementById("tier").value;
-  const state = document.getElementById("state").value;
-  const query = document.getElementById("q").value.trim().toLowerCase();
-  return UNITS.filter(unit => {
-    if (rec && unit.rec !== rec) return false;
-    if (tier && unit.tier !== tier) return false;
-    if (state === "marked" && !marked.has(unit.key)) return false;
-    if (state === "unmarked" && marked.has(unit.key)) return false;
-    if (query) {
-      const hay = (unit.no + " " + unit.rec + " " + unit.uid + " " + unit.ch).toLowerCase();
-      if (hay.indexOf(query) < 0) return false;
-    }
-    return true;
-  });
-}
-
-function render() {
-  const shown = visible();
-  grid.innerHTML = shown.length
-    ? shown.map(cardHtml).join("")
-    : '<div class="empty">No units match the current filters</div>';
-  document.getElementById("nshow").textContent = shown.length;
-  document.getElementById("nmark").textContent = marked.size;
-  const unmarkedDups = UNITS.filter(u => u.dup && !marked.has(u.key));
-  const dupWarn = document.getElementById("dup-warn");
-  if (dupWarn) {
-    if (unmarkedDups.length > 0) {
-      dupWarn.style.display = "block";
-      dupWarn.textContent = "⚠️ " + unmarkedDups.length + " duplicate candidate unit(s) (duplicate_candidate_exclude) remain unmarked; exporting as-is will double-count split units downstream. Click \"Mark all duplicate candidates\" above to exclude them.";
-    } else {
-      dupWarn.style.display = "none";
-    }
-  }
-  const numbers = UNITS.filter(u => marked.has(u.key)).map(u => u.no).sort((a, b) => a - b);
-  document.getElementById("out").value = numbers.join(", ");
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify([...marked])); } catch (e) {}
-}
-
-grid.addEventListener("click", event => {
-  const card = event.target.closest(".card");
-  if (!card) return;
-  const key = card.dataset.key;
-  if (marked.has(key)) marked.delete(key); else marked.add(key);
-  render();
-});
-["view", "rec", "tier", "state"].forEach(id =>
-  document.getElementById(id).addEventListener("change", render));
-document.getElementById("q").addEventListener("input", render);
-document.getElementById("mark-dups").addEventListener("click", () => {
-  UNITS.filter(u => u.dup).forEach(u => marked.add(u.key));
-  render();
-});
-document.getElementById("clear").addEventListener("click", () => {
-  if (marked.size && confirm("Clear all " + marked.size + " mark(s)?")) { marked.clear(); render(); }
-});
-document.getElementById("copy").addEventListener("click", () => {
-  const out = document.getElementById("out");
-  out.removeAttribute("readonly"); out.select();
-  try { document.execCommand("copy"); } catch (e) {}
-  out.setAttribute("readonly", "readonly");
-});
-document.getElementById("csv").addEventListener("click", () => {
-  const csvCell = v => {
-    const s = String(v == null ? "" : v);
-    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-  };
-  const header = "unit_key,no,recording_id,unit_id,manual_decision,review_fingerprint\n";
-  const body = UNITS.map(u => [u.key, u.no, u.rec, u.uid,
-    marked.has(u.key) ? "delete" : "pass", FINGERPRINT].map(csvCell).join(",")).join("\n");
-  const blob = new Blob(["﻿" + header + body + "\n"], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url; link.download = "manual_waveform_review.csv";
-  document.body.appendChild(link); link.click(); link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-});
-
-(function initFilters() {
-  const fill = (id, values) => {
-    const select = document.getElementById(id);
-    [...new Set(values)].sort().forEach(value => {
-      const option = document.createElement("option");
-      option.value = value; option.textContent = value;
-      select.appendChild(option);
-    });
-  };
-  fill("rec", UNITS.map(u => u.rec));
-  fill("tier", UNITS.map(u => u.tier));
-})();
-document.getElementById("fp").textContent = FINGERPRINT;
-render();
-</script>
-</body>
-</html>
-"""
+    return render_page(payload, title, fingerprint, storage_key or f"maxone_mea_waveform_review_{fingerprint}",
+                       recordings or {})

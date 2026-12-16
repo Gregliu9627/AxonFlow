@@ -286,6 +286,15 @@ def scan_artifacts_command(
         config=cfg,
         extra=summary,
     )
+    if summary.get("n_adc_resolution_limited_bins", 0):
+        typer.echo(
+            f"WARNING: {summary['n_adc_resolution_limited_bins']} common-mode windows are within "
+            "one ADC count of baseline. These shifts alone cannot establish a motion artifact.",
+            err=True,
+        )
+    if summary.get("voltage_scan_hpf_hz", 0) > 0 and summary.get("voltage_scan_hpf_applied_s") == 0:
+        typer.echo("WARNING: Voltage scan chunks too short or sampling rate too low for the "
+                   "requested high-pass filter. Common-mode diagnostics used median centering only.", err=True)
     typer.echo(
         f"Artifact scan complete: {summary['n_bad_intervals']} intervals, "
         f"{summary['bad_fraction']:.3%} of scanned time"

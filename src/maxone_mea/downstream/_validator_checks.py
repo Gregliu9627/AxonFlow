@@ -1248,6 +1248,8 @@ def _validate_subject_stage_table(
                 "phase_band",
                 "amp_band",
                 "distance_bin",
+                "drug_phase_tested",
+                "post_phase_tested",
                 "stratum",
             )
         )

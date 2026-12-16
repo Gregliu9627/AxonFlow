@@ -549,6 +549,33 @@ def unit_features_stale_reasons(
     return reasons
 
 
+def _require_reviewed_events(events: pd.DataFrame) -> None:
+    """Allow legacy externally reviewed protocols, never implicit Excel confirmation."""
+    source = events.get("source", pd.Series("", index=events.index)).fillna("").astype(str)
+    sheet = source.str.startswith("experiment_sheet:")
+    if "phase_source" in events:
+        sheet |= events["phase_source"].notna()
+    status = events.get("confirm_status", pd.Series("", index=events.index)).fillna("").astype(str).str.strip().str.lower()
+    # External protocols sometimes include both the origin of a correction
+    # and a pending confirmation in the same status, separated by underscores.
+    unresolved = status.str.contains(
+        r"(?:^|[^a-z0-9])(?:pending|draft|unconfirmed|not[\W_]+confirmed)(?:$|[^a-z0-9])",
+        na=False,
+    )
+    pending = (sheet & status.ne("confirmed")) | unresolved
+    # Earlier compilers stamped unedited sample protocols as confirmed.
+    legacy = sheet & ("phase_source" not in events)
+    pending |= legacy & events["condition"].astype(str).isin(["DRUG", "INHIBITOR"])
+    if pending.any():
+        examples = ", ".join(status[pending].replace("", "(blank)").unique()[:3])
+        raise ValueError(
+            f"Cannot freeze {int(pending.sum())} unconfirmed phase(s). Review subject IDs, "
+            f"baseline/settling, timing, compound and concentration. Status values include {examples}. "
+            "Set Phases.confirm_status to confirmed for each reviewed workbook row, or resolve "
+            "the outstanding confirmations in the source event table. Rerun mea precheck."
+        )
+
+
 def freeze_canonical_bundle(
     derivatives: str | Path,
     recordings_path: str | Path | None = None,
@@ -570,8 +597,10 @@ def freeze_canonical_bundle(
     if not rec_src.is_file() or not ev_src.is_file():
         raise FileNotFoundError(f"recordings.csv and events.csv are required to freeze bundle (checked {rec_src}, {ev_src})")
 
+    raw_events = read_table(ev_src)
+    _require_reviewed_events(raw_events)
     recordings_df, events_df, issues, report = validate_analysis_contracts(
-        read_table(rec_src), read_table(ev_src), require_source_files=False
+        read_table(rec_src), raw_events, require_source_files=False
     )
     if not report["valid"]:
         raise ValueError("Cannot freeze bundle with invalid contracts: " + "; ".join(issues["message"]))
@@ -777,6 +806,12 @@ def freeze_canonical_bundle(
             "n_good_channels": n_good_ch,
             "n_curated_sua_units": n_sua,
             "manual_review_applied": bool(review_info.get("manual_curation_applied", False)),
+            "review_stale_metrics_override": (
+                bool(metrics_df["review_stale_metrics_override"].any())
+                if "review_stale_metrics_override" in metrics_df and not metrics_df.empty
+                and metrics_df["review_stale_metrics_override"].notna().all()
+                else None
+            ),
             "manual_review_bypassed": bool(ignore_manual_curation),
             "lfp_eligible": lfp_eligible,
             "drift_primary_status": drift_status,

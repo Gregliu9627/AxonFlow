@@ -94,7 +94,7 @@ Cross-recording waveform review takes place after `postprocess` has completed fo
 
 At two points in the pipeline, experimenter judgment cannot be replaced by any default setting.
 
-**The first is manual waveform review, and it is mandatory.** `export-waveform-review` is part of the default stage set: after finishing `postprocess`, the driver renders the review page and exits with code 3, refusing to execute any stage that consumes sorted units until review decisions have been applied. It compiles candidate units across all recordings into a standalone offline `spike_waveform_review.html` sorted "most suspicious first" (duplicate candidates → invalid waveform metrics → quality tier → ascending SNR); clicking a card marks the unit for deletion, and clicking again unmarks it. The default semantics are deliberately fail-open: **unmarked units pass**, so an interrupted review never silently discards data. Once review is complete, export the CSV and invoke manually:
+**The first is manual waveform review.** After postprocessing the default driver exports an offline review page and pauses before consuming sorted units. Select Retain or Exclude on every card. Press P to locate missed units, provide the reviewer name and export the completed CSV. Apply it manually with the following command.
 
 ```bash
 python -m maxone_mea.cli apply-waveform-curation \
@@ -276,8 +276,7 @@ spikes, SNR ≥[3], ISI violation ratio ≤[0.5]); all other units remained
 multi_unit_or_noise. An orthogonal high-confidence sensitivity tier using
 presence ratio, drift, isolation distance, L-ratio and nearest-neighbour
 metrics is reported separately. [If manual review was performed: Every candidate
-waveform was reviewed manually; unmarked units passed and [K] units were
-deleted. Automatic tiers are preserved as automated_quality_tier.]
+waveform received an explicit manual decision. The reviewer excluded [K] units. Automatic tiers are preserved as automated_quality_tier.]
 
 Phenotype views. [views actually used among W/A/P/E] labels were fitted
 group-blind. A multi-cluster solution was accepted only after beating an
@@ -415,7 +414,7 @@ The CLI (`axonflow <command>` / `mea <command>` / `python -m maxone_mea.cli <com
 | `inventory` | Audits H5 structure and generates filename-derived perfusion intervals | `--input-glob` `--output-dir` `--hash-mode` |
 | `sort` | Sorts directly from H5 (includes `--duration-s` / `--max-channels` strictly for smoke tests) | `--recording` `--channel-qc` `--bad-intervals` `--sorter` |
 | `group-summary` | Aggregates endpoints to the declared experimental/inference unit | `--features` `--mua-rates` `--network-summary` `--analysis-plan` |
-| `apply-waveform-curation` | Applies manual curation decisions; **never called by the driver** | `--derivatives` `--browser-csv` or `--numbers-file` (the latter requires `--review-fingerprint`); optional `--recording-id` `--sorter` `--review-dir` |
+| `apply-waveform-curation` | Applies manual curation decisions; **never called by the driver** | `--derivatives` `--browser-csv` or legacy `--numbers-file` (the latter requires `--review-fingerprint`); optional `--recording-id` `--sorter` `--review-dir` |
 | `score-phenotype-signature` | Applies a frozen disease axis to an independent validation cohort | `--phenotype-matrix` `--model` `--signature-plan` |
 
 Almost every command accepts `--config` / `-c`, defaulting to the packaged `bundled_configs/default.yaml` (corresponding to `configs/default.yaml` at the repository root).

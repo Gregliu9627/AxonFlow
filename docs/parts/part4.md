@@ -261,7 +261,7 @@ Imagine the opposite design—treating missing values as passing. If `postproces
 The same function enforces one additional guard: if a rule name is not present in `mapping`, it immediately raises `ValueError: Unknown curation rule`. A misspelled key (such as writing `snr_minimum` instead of `snr_min`) is never silently skipped as "unconfigured" and therefore cannot quietly loosen quality thresholds.
 
 > **What should happen when a quality metric cannot be computed?**  
-> Record it as `missing:<column>` and fail the rule—never pass it silently. Automated tiering is a machine that cannot inspect waveforms; the only guarantee it can offer is "every criterion I checked passed." A metric that could not be computed means that guarantee does not exist, so labeling the unit `SUA_strict` asserts something without evidence. The opposite direction—passing by human oversight—is handled in the next chapter, where the default must instead be fail-open.
+> Record it as `missing:<column>` and fail the rule—never pass it silently. Automated tiering is a machine that cannot inspect waveforms; the only guarantee it can offer is "every criterion I checked passed." A metric that could not be computed means that guarantee does not exist, so labeling the unit `SUA_strict` asserts something without evidence. Manual curation requires an explicit decision for each candidate and preserves the automated quality tier.
 
 ---
 
@@ -292,24 +292,15 @@ DERIVATIVES/group/<sorter>/waveform_review/
 └── run_manifest.json               # sha256 checksums for each of the three files
 ```
 
-Waveforms are embedded as numeric JSON and drawn as inline SVG in the browser rather than pre-rendering one image per unit—keeping hundreds of units around one megabyte instead of tens of megabytes.
+The offline HTML contains waveform snippets summarized as means and quantile bands, with optional spatial and timing evidence from the saved analyzer. Display order prioritizes possible duplicates, waveform warnings, lenient candidates and lower SNR. A review number is local to its page.
 
-Cards are ordered "most suspicious first" (`triage_sort`): duplicate candidates → invalid automated waveform metrics → lenient before strict → ascending SNR. That way, even if a review session pauses halfway through, the units most needing inspection have already been examined. Each card shows the mean waveform with its 10–90% percentile envelope, `SNR / rate / presence / ISI / spike count`, tier plus duplicate/metric-invalid badges, and two panels: a full-scale view and a view magnified by `baseline_scale` specifically for inspecting baseline stability and tail noise. The magnified baseline view is key to judging whether a trace truly represents an extracellular action potential that returns cleanly to baseline.
+## 12.2 Explicit decisions
 
-## 12.2 Unmarked Units Pass
+Every candidate starts pending. Clicking a card focuses it. Use R to retain, E to exclude, U to undo, J/K to navigate and P to find missed units across recordings and filters. Notes are optional. Excluding a unit preserves the original quality table. Retaining one preserves its automated eligibility. The review page saves browser drafts under the page fingerprint. It requires a reviewer name and all decisions before export. An all-excluded review is valid.
 
-The review semantics are intentionally fail-open, as stated explicitly in the module docstring: **unmarked units pass**. Clicking a card marks "delete this unit"; clicking it again cancels the mark.
+The short-ISI fraction counts adjacent intervals shorter than 2 ms within each valid span. The existing ISI violation ratio has its own normalization and configured refractory threshold. A fraction above 2% or a ratio above 0.5 prompts inspection without changing a tier. The 0–25 ms histogram omits longer intervals from the plot while retaining them in the fraction denominator.
 
-Consequently, an interrupted review can only retain data—it can never silently discard data. Consider the opposite convention, where every unit must be confirmed individually to be kept: a reviewer is interrupted at unit 400 and exports decisions the next day, causing all 1600 unexamined units that follow to be marked for deletion. Worse, that loss is invisible downstream: you see fewer units without seeing why.
-
-This does not contradict the fail-closed rule in Chapter 11; the asymmetry is principled:
-
-| Step | Default | Rationale |
-| --- | --- | --- |
-| Automated tiering | Fail-closed (missing = fail) | The machine claims "I checked this"; without evidence it cannot make that claim |
-| Manual review | Fail-open (unmarked = pass) | Not having inspected a unit does not mean declaring it bad; silence is not grounds for deletion |
-
-The instructions displayed at the top of the review page state this rule directly to the reviewer; `run_manifest.json` likewise records `default_semantics: "unmarked units pass; marked units are deleted"` and explicitly notes `review_numbers_are_stable: false`.
+Expanded panels use the saved channel geometry and ten equal time bins. Rate divides the count by valid exposure in each bin. Amplitude shows the median peak-to-peak value among sampled waveforms. ACG excludes self-pairs. CCG shows the comparison unit relative to the selected unit, using common valid spans. The comparison is the most template-similar pair with shared channels from duplicate screening. PCA is fitted jointly on balanced samples from up to three shared channels when both trains are fully observed. Neither overlap plots nor missing panels constitute a duplicate decision.
 
 ## 12.3 What Page Fingerprints Solve
 
@@ -322,13 +313,13 @@ The fix computes a content fingerprint for every export: `payload_fingerprint` t
 | Location | Role |
 | --- | --- |
 | Browser `localStorage` key `maxone_mea_waveform_review_<fingerprint>` | Namespaces saved state by fingerprint so a newly exported page never preloads marks made on a different unit set |
-| On-page display `<code id="fp">` | Lets the reviewer read and transcribe the fingerprint |
+| On-page display `<span id="fp">` | Lets the reviewer read and transcribe the fingerprint |
 | `review_fingerprint` column in the exported CSV | Travels alongside the review decisions |
 | `review_fingerprint` column in `waveform_review_index.csv` | Expected value enforced on the apply side |
 
 Whenever the index carries a fingerprint, `parse_browser_csv` requires the CSV to contain a `review_fingerprint` column with a single unique value matching the index; any mismatch is rejected with an error explicitly stating that these decisions came from a different export (for example, an earlier sorting) and cannot be applied here.
 
-The review-number file path is even more fragile because `triage_sort` depends on SNR and flag statuses, so re-exporting reshuffles every review number. Therefore `parse_numbers_file` requires `--review-fingerprint` to be passed **explicitly**, raising an error if it is missing or mismatched. It also validates that no numbers are duplicated and no numbers fall outside the index.
+For new indices the importer checks the reviewer, unit key, recording and unit IDs, review number, metrics SHA-256, page fingerprint and explicit decision. It stores reviewer and note in the decisions CSV and the curated table. The older number-list option remains available only with legacy indices. Apply older exports against their matching original index.
 
 ## 12.4 How Curation Propagates Downstream
 
@@ -363,8 +354,8 @@ python -m maxone_mea.bundled_workflows.run_mea_pipeline ... \
 
 `apply-waveform-curation` is **never** invoked automatically by the driver—excluding units is a decision that requires human sign-off. When the driver halts, it prints the recordings awaiting review, the exact apply command, and the downstream stages to resume afterward (for example, `--stages cluster-waveforms-group,unit-features,network,array-waveform-map`). Once review is complete, do not re-run `sort-prepared` or `postprocess`: doing so would overwrite the quality table to which the review is bound, and the driver refuses to run them when a completed review already exists unless you explicitly pass `--discard-manual-review` (which entails re-reviewing). `--ignore-manual-curation` allows explicitly skipping manual review and records that choice in every stage manifest.
 
-> **Why must "unmarked" mean "keep"?**  
-> Because silence has two possible meanings—"I inspected it and it looked fine" versus "I never got this far"—and the system cannot distinguish them. Interpreting silence as deletion turns every interruption into silent data destruction; interpreting silence as retention means that in the worst case some units that should have been excluded remain, still carrying their automated tier labels and still visible to downstream `quality_tier` filtering. **Recoverable errors are preferable to invisible errors**—the very same principle behind page fingerprints.
+> **What happens after an interruption?**
+> Reopen the same page in the same browser to resume the local draft. Press P to locate pending cards, then finish those decisions before exporting the CSV.
 
 ---
 

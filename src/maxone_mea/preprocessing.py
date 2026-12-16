@@ -10,14 +10,27 @@ from .intervals import bad_for_recording, normalize_id_series, normalize_id_str
 from .io import load_recording
 
 
+def validate_ap_band(sampling_rate_hz: float, config: dict[str, Any]) -> tuple[float, float]:
+    """Check the requested waveform band against the acquisition clock without retuning it."""
+    freq_min = float(config["freq_min_hz"])
+    freq_max = float(config["freq_max_hz"])
+    fs = float(sampling_rate_hz)
+    if not np.isfinite(fs) or fs <= 0:
+        raise ValueError(f"Expected a finite positive sampling rate, got {fs} Hz")
+    if not 0 < freq_min < freq_max < fs / 2:
+        raise ValueError(
+            f"Invalid AP band {freq_min:g}–{freq_max:g} Hz at {fs:g} Hz sampling. "
+            f"Set 0 < preprocessing.freq_min_hz < preprocessing.freq_max_hz < {fs / 2:g} Hz "
+            "(Nyquist) in the pipeline YAML before sorting. No automatic cutoff adjustment."
+        )
+    return freq_min, freq_max
+
+
 def apply_ap_signal_processing(recording, config: dict[str, Any]):
     """Apply the reproducible zero-phase AP band-pass and common reference chain."""
     import spikeinterface.preprocessing as spre
 
-    freq_min = float(config["freq_min_hz"])
-    freq_max = float(config["freq_max_hz"])
-    if freq_max >= recording.sampling_frequency / 2:
-        raise ValueError("AP upper cutoff must be below Nyquist")
+    freq_min, freq_max = validate_ap_band(recording.sampling_frequency, config)
     filter_mode = str(config.get("filter_direction", "forward-backward"))
     filter_margin_ms = float(config.get("filter_margin_ms", 30.0))
     recording = spre.bandpass_filter(
@@ -630,6 +643,8 @@ def build_ap_recording(
         reader=str(config.get("reader", "auto")),
         reader_kwargs=config.get("reader_kwargs"),
     )
+    if apply_signal_processing:
+        validate_ap_band(recording.sampling_frequency, config)
     if bool(config.get("require_channel_geometry", True)):
         try:
             locations = np.asarray(recording.get_channel_locations(), dtype=float)

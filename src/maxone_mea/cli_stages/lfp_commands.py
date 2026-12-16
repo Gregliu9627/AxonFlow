@@ -317,6 +317,11 @@ def lfp_command(
         channel_qc=channel_qc,
     )
 
+    from ..lfp import ExactWindowCache
+
+    window_cache_mib = int(lfp_cfg.get("exact_window_cache_mib", 640))
+    if window_cache_mib > 0:
+        recording = ExactWindowCache(recording, window_cache_mib * 1024**2)
     output_class = "standard_lfp" if verdict["eligible"] else "300hz_hpf_residual"
     with scipy_fft.set_workers(int(lfp_cfg.get("fft_workers", 1))):
         channel_band_power, condition_psd, summary = compute_condition_psd(
@@ -357,6 +362,7 @@ def lfp_command(
     summary.update(
         {
             "eligibility": verdict,
+            "exact_window_cache_hits": getattr(recording, "hits", 0),
             "output_class": output_class,
             "computed": True,
             "bad_intervals_applied": bad_intervals is not None,

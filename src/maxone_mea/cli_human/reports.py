@@ -370,6 +370,19 @@ def _has_placeholder_subject_ids(root: Path) -> bool:
     return bool(manifest.get("placeholder_subject_ids_detected", False))
 
 
+def _phase_review_warning(root: Path) -> str:
+    from ..core.bundle import _require_reviewed_events
+
+    path = root / "metadata" / "events.csv"
+    if not path.is_file():
+        return ""
+    try:
+        _require_reviewed_events(pd.read_csv(path))
+    except (ValueError, OSError, KeyError) as exc:
+        return f"Exploratory QC only. Phase review incomplete. {exc}"
+    return ""
+
+
 def generate_qc_report_html(
     derivatives: str | Path,
     *,
@@ -461,6 +474,8 @@ def generate_qc_report_html(
                             else (
                                 '<span class="badge b-warn">Likely Perfusion / Motion Artifact</span>'
                                 if t_cls == "likely_non_biological_artifact"
+                                else '<span class="badge b-muted">Within one ADC count · uncertain</span>'
+                                if t_cls == "adc_resolution_limited"
                                 else f'<span class="badge b-muted">{escape(t_cls)}</span>'
                             )
                         )
@@ -503,6 +518,7 @@ def generate_qc_report_html(
   <h1>MaxOne MEA Pre-Sorting QC &amp; Drift Audit Report (Pre-Sorting QC)</h1>
   <div class="subtitle">Output directory: {escape(str(root))} · Verify good-channel yield, closed-loop bad-channel demotion, and MUA drift diagnostics before launching multi-hour GPU spike sorting</div>
   {placeholder_banner}
+  <strong style="color:#9a3412">{escape(_phase_review_warning(root))}</strong>
 
   <div class="cards">
     <div class="card"><div class="k">Scanned Recordings</div><div class="v">{len(rec_ids)}</div></div>
@@ -672,14 +688,14 @@ def build_methods_draft(derivatives: str | Path) -> str:
         rec_ids = mdf["recording_id"].astype(str).tolist()
 
     fs_vals, hpf_vals, n_ch_vals, n_excl_vals, n_sua_vals = [], [], [], [], []
-    trans_before, trans_after = 10.0, 60.0
+    configured_steps: list[str] = []
     ap_freq_min, ap_freq_max, ap_ref_op = 300.0, 6000.0, "median"
     ap_filter_dir = "forward-backward"
     ap_ref_scope = "global"
     silence_taper_ms = 3.0
     input_reader = "maxwell"
     lfp_max_hpf_hz = 5.0
-    seed = 20260715
+    seed = "unverified"
     si_ver, ks_ver = "0.103.0", "4.1.1"
     sorter_name = str(lock.get("sorter") or "")
     if not sorter_name and rec_ids:
@@ -690,6 +706,9 @@ def build_methods_draft(derivatives: str | Path) -> str:
 
     n_qc_done = 0
     n_art_done = 0
+    scan_evidence: list[str] = []
+    legacy_reviews = 0
+    unknown_reviews = 0
     n_drift_done = 0
     n_sorted = 0
     n_postprocessed = 0
@@ -711,9 +730,15 @@ def build_methods_draft(derivatives: str | Path) -> str:
             n_good = int(dem) if dem is not None else int(qc_s.get("n_good_channels", 0))
             n_ch_vals.append(n_ch)
             n_excl_vals.append(max(0, n_ch - n_good))
-        if art_s:
+        if art_s.get("full_recording_scanned") is True:
             n_art_done += 1
-        if drift_s:
+            scan_evidence.append(
+                f"{rid} (screened channels {art_s.get('n_scan_channels', 'unknown')}, "
+                f"rails {art_s.get('n_saturation_scan_channels', 'unknown')}, "
+                f"flat-top detection {art_s.get('flat_top_detection_enabled', 'unknown')}, "
+                f"RMS {art_s.get('n_rms_scan_channels', 'unknown')})"
+            )
+        if drift_s and drift_s.get("primary_status") not in {None, "INSUFFICIENT_WINDOWS"}:
             n_drift_done += 1
         lfp_e = _read_json_safe(rec_root / "lfp" / "lfp_eligibility.json")
         if lfp_e.get("hardware_hpf_hz") is not None:
@@ -721,9 +746,6 @@ def build_methods_draft(derivatives: str | Path) -> str:
         if art_m and isinstance(art_m.get("config"), dict):
             cfg = art_m["config"]
             seed = cfg.get("project", {}).get("random_seed", seed)
-            ev_cfg = cfg.get("events", {})
-            trans_before = ev_cfg.get("transition_exclude_before_s", trans_before)
-            trans_after = ev_cfg.get("transition_exclude_after_s", trans_after)
             prep_cfg = cfg.get("preprocessing", {})
             if prep_cfg.get("freq_min_hz") is not None:
                 ap_freq_min = float(prep_cfg["freq_min_hz"])
@@ -740,6 +762,11 @@ def build_methods_draft(derivatives: str | Path) -> str:
             in_cfg = cfg.get("input", {})
             if isinstance(in_cfg, dict) and in_cfg.get("reader") not in {None, "", "auto"}:
                 input_reader = str(in_cfg["reader"]).strip().lower()
+            if prep_cfg.get("silence_taper_ms") is not None or in_cfg.get("reader"):
+                details = [f"reader: {input_reader}"] if in_cfg.get("reader") else []
+                if prep_cfg.get("silence_taper_ms") is not None:
+                    details.append(f"silence taper {silence_taper_ms:g} ms")
+                configured_steps.append(f"{rid} ({', '.join(details)})")
             lfp_cfg_m = cfg.get("lfp", {})
             if isinstance(lfp_cfg_m, dict) and lfp_cfg_m.get("max_hardware_hpf_hz") is not None:
                 lfp_max_hpf_hz = min(10.0, float(lfp_cfg_m["max_hardware_hpf_hz"]))
@@ -782,6 +809,9 @@ def build_methods_draft(derivatives: str | Path) -> str:
                 n_curation_bypassed += 1
             elif bool(r_entry.get("manual_review_applied", False)):
                 n_manually_curated += 1
+                override = r_entry.get("review_stale_metrics_override")
+                legacy_reviews += int(override is True)
+                unknown_reviews += int(override is None)
         elif sorter_name:
             s_dir = rec_root / "spikes" / sorter_name
             if (s_dir / "sorting" / "sorting_summary.json").is_file() or (s_dir / "sorting" / "sorting").is_dir():
@@ -823,13 +853,18 @@ def build_methods_draft(derivatives: str | Path) -> str:
     if not mdf.empty and "subject_id" in mdf.columns:
         n_subjects = int(mdf["subject_id"].astype(str).nunique())
 
-    fs_str = f"{np.median(fs_vals):g}" if fs_vals else "20"
+    fs_str = "/".join(f"{v:g}" for v in sorted(set(fs_vals))) or "unverified"
     hpf_str = "/".join(f"{v:g}" for v in sorted(set(hpf_vals))) if hpf_vals else "unspecified"
     ch_str = f"{int(np.median(n_ch_vals))}" if n_ch_vals else "routed"
     excl_str = f"{int(np.sum(n_excl_vals))}" if n_excl_vals else "0"
     sua_total = int(np.sum(n_sua_vals)) if n_sua_vals else 0
     ver_str = str(lock.get("pipeline_version") or _pkg_version)
 
+    lfp_results = sum(
+        (root / "recordings" / rid / "lfp" / "lfp_condition_psd.parquet").is_file() for rid in rec_ids
+    )
+    lfp_note = (f"LFP condition PSD files are available for {lfp_results}/{n_recs} recordings. "
+                f"Check eligibility logs and the configured hardware high-pass limit (<={lfp_max_hpf_hz:g} Hz).")
     # 1. QC & Drift section (driven by actual QC / scan-artifacts / drift-audit completion)
     platform_desc = (
         "a MaxWell CMOS HD-MEA"
@@ -860,12 +895,9 @@ def build_methods_draft(derivatives: str | Path) -> str:
             f"processed with AxonFlow (v{ver_str}; random seed {seed}). Signals were acquired on {platform_desc} "
             f"(~{ch_str} routed channels per recording, {fs_str} kHz sampling rate, hardware "
             f"high-pass filter {hpf_str} Hz). Explicit half-open experimental phase intervals were validated against "
-            f"measured recording frame counts. A two-stage closed-loop quality-control pass combined distributed chunk "
-            f"noise screening with a full-duration per-channel rail, flat-top clipping, and RMS drift scan; {excl_str} "
-            f"chronically noisy, flat, or intermittently saturating channels across the cohort were excluded prior to "
-            f"array-wide masking so individual unstable electrodes could not blank healthy channels. Verified saturation "
-            f"intervals (with {silence_taper_ms:g} ms raised-cosine boundary tapers) and reviewed solution-exchange transition buffers "
-            f"(-{trans_before:g} s to +{trans_after:g} s) were excluded from downstream rate denominators."
+            f"measured recording frame counts. The QC summaries list {excl_str} excluded channels. "
+            f"Full-duration artifact scan coverage by recording: {', '.join(scan_evidence)}. "
+            "Only exclusions documented in the artifact tables should be reported. "
             f"{drift_sentence}"
         )
     else:
@@ -875,6 +907,12 @@ def build_methods_draft(derivatives: str | Path) -> str:
             f"artifact scan completed for {n_art_done}/{n_recs} recording(s) under AxonFlow v{ver_str}. "
             f"Complete `mea precheck` across all recordings before finalizing QC Methods.]"
         )
+
+    if configured_steps:
+        qc_section += "\nConfigured parameters only. Verify execution from the stage outputs. " + ", ".join(configured_steps)
+    warning = _phase_review_warning(root)
+    if warning:
+        qc_section = warning + "\n\n" + qc_section
 
     # 2. Spike Sorting & Curation section (4 explicit evidence-backed states)
     effective_sorter = sorter_name or "configured sorter"
@@ -920,6 +958,14 @@ def build_methods_draft(derivatives: str | Path) -> str:
             f"recording(s)); {sua_total} candidate units were retained solely by automated quality-metric thresholds "
             "for exploratory screening and have NOT undergone human waveform inspection."
         )
+    elif legacy_reviews or unknown_reviews:
+        sorting_section = (
+            "Spike Sorting and Human Waveform Curation.\n"
+            f"The frozen bundle contains {sua_total} curated putative single units from {n_recs} "
+            f"recordings sorted with {effective_sorter}. Review-to-source binding requires verification "
+            f"({legacy_reviews} stale_metrics_override=true, {unknown_reviews} unknown). "
+            "Verify original review hashes and preprocessing from the acquisition and sorting records."
+        )
     else:
         # State 4: Locked, verified, and 100% manually curated across all recordings
         sorting_section = (
@@ -957,8 +1003,7 @@ def build_methods_draft(derivatives: str | Path) -> str:
             "Downstream Quantification and Statistical Inference.\n"
             f"[PENDING: {'canonical bundle not yet locked' if not has_lock else 'no current downstream recipes bound to the latest bundle_lock.json'}; "
             f"planned biological sample size is n = {n_subjects} independent subject(s) across {n_recs} recording(s).{stale_note} "
-            f"Standard LFP spectral analyses are restricted exclusively to continuous wideband recordings passing the <={lfp_max_hpf_hz:g} Hz "
-            "hardware high-pass eligibility gate.]\n"
+            f"{lfp_note}]\n"
         )
     else:
         recipe_detail_parts: list[str] = []
@@ -1025,8 +1070,7 @@ def build_methods_draft(derivatives: str | Path) -> str:
         )
         downstream_section = (
             "Downstream Quantification and Statistical Inference.\n"
-            f"{replication_note}{stale_note} Standard LFP spectral analyses were restricted exclusively to continuous wideband "
-            f"recordings passing the <={lfp_max_hpf_hz:g} Hz hardware high-pass eligibility gate.\n"
+            f"{replication_note}{stale_note} {lfp_note}\n"
         )
 
     placeholder_methods_note = (
@@ -1221,6 +1265,7 @@ def generate_summary_report_html(
   <div class="subtitle">Pipeline version: {escape(str(lock.get('pipeline_version', _pkg_version)))} · Lock status: {escape(lock_status_str)} · Directory: {escape(str(root))}</div>
   {integrity_banner}
   {placeholder_banner}
+  <strong style="color:#9a3412">{escape(_phase_review_warning(root))}</strong>
   {n_subj_note}
 
   <h2>1. Frozen Canonical MEA Bundle Inventory</h2>

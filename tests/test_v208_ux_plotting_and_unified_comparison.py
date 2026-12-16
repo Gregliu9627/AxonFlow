@@ -146,6 +146,8 @@ def test_v208_version_preflight_and_unified_comparison(tmp_path: Path) -> None:
     assert report["detected_disease_group"] == "KO"
     assert report["detected_vehicle_arm"] == "Vehicle"
     assert report["feasibility"]["unified_comparison"]["feasible"] is True
+    assert report["feasibility"]["lfp_analysis"]["feasible"] == bool(report["lfp_band_power_recordings"])
+    assert "already generated" not in report["feasibility"]["lfp_analysis"]["reason"]
     md = format_bundle_inspection_markdown(report)
     assert "Cohort Replicate Matrix" in md
     assert "axonflow-agent compare" in md

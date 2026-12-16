@@ -443,6 +443,19 @@ class SubjectInferenceEngine:
             .reset_index()
         )
         subject_df = subject_df.merge(n_slices, on=count_keys, how="left")
+        # A physical clock interval is not an outcome. Never report a mean
+        # onset/offset for repeated windows or unaligned technical replicates.
+        bounds = ["start_s", "stop_s"]
+        if set(bounds) <= set(subject_df):
+            spans = df[["recording_id", "analysis_label", *bounds]].drop_duplicates()
+            spans = spans.merge(rec_meta, on="recording_id", validate="many_to_one")
+            spans["inference_unit_id"] = spans[self.unit_source_column].astype(str)
+            spans["inference_unit_type"] = self.inference_unit_type
+            unique = spans[group_keys + bounds].drop_duplicates()
+            unique = unique.loc[~unique.duplicated(group_keys, keep=False)]
+            subject_df = subject_df.drop(columns=bounds).merge(
+                unique, on=group_keys, how="left", validate="one_to_one"
+            )
         assert_inference_unit_table(subject_df, extra_stratum_columns=extra_pass)
         return subject_df
 
@@ -1041,7 +1054,7 @@ class SubjectInferenceEngine:
                 "tol": 1e-3,
                 "random_state": self.random_seed,
             }
-            if sig.parameters["penalty"].default == "l2":
+            if "penalty" in sig.parameters and sig.parameters["penalty"].default == "l2":
                 kwargs["penalty"] = "elasticnet"
             return LogisticRegression(**kwargs)
 

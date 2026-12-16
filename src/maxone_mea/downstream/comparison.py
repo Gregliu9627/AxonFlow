@@ -32,7 +32,7 @@ from scipy import stats
 
 from ..core.bundle import bundle_lock_path, load_canonical_bundle
 from ..network import compute_sttc_edges, detect_network_bursts, summarize_network
-from ..provenance import write_run_manifest
+from ..provenance import full_sha256, write_run_manifest
 from .baseline import BaselineAnchor, detrend_rundown
 from .exposure import ExposureClock
 from .inference import (
@@ -146,7 +146,48 @@ def _events_with_phase(events: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _recording_network_summary(
+def network_spike_trains(bundle, rid, trains, quality_tiers, *, exclude_duplicates=True):
+    """Apply the pairwise-network eligibility policy independently of rate analysis."""
+    if not exclude_duplicates:
+        return trains
+    cu = bundle.curated_units(rid, quality_tiers=quality_tiers)
+    if "duplicate_candidate_exclude" not in cu:
+        return trains
+    excluded = set(cu.loc[cu["duplicate_candidate_exclude"].fillna(False).astype(bool), "unit_id"].astype(str))
+    return {uid: values for uid, values in trains.items() if str(uid) not in excluded}
+
+
+def comparison_network_config(n_nodes: int) -> dict[str, Any]:
+    """Settings shared by comparison, atlas and their reproducibility records."""
+    return {
+        "sttc_dt_s": 0.02,
+        "sttc_min_spikes": 5,
+        "sttc_min_spikes_per_event": 5,
+        "sttc_min_spikes_total": 5,
+        "sttc_node_scope": "recording",
+        "max_pairs": max(200_000, n_nodes * max(0, n_nodes - 1) // 2 + 1),
+        "bin_s": 0.05,
+        "burst_threshold_mad": 3.5,
+        "burst_min_duration_s": 0.10,
+        "burst_merge_gap_s": 0.15,
+        "burst_min_participants": max(2, min(3, n_nodes)),
+        "burst_threshold_scope": "recording",
+    }
+
+
+def network_method_note() -> str:
+    cfg = comparison_network_config(3)
+    return (
+        f"Network metrics use STTC ±{cfg['sttc_dt_s'] * 1000:g} ms with at least "
+        f"{cfg['sttc_min_spikes_per_event']} spikes per event per unit. "
+        f"Bursts use {cfg['bin_s'] * 1000:g} ms bins, a {cfg['burst_threshold_mad']:g} MAD multiplier, "
+        f"a {cfg['burst_merge_gap_s'] * 1000:g} ms merge gap and a minimum duration of "
+        f"{cfg['burst_min_duration_s'] * 1000:g} ms. Partial trailing bins are excluded. "
+        "The upstream network stage may use different settings."
+    )
+
+
+def recording_network_summary(
     rec_id: str,
     trains: dict[str, np.ndarray],
     rec_events: pd.DataFrame,
@@ -154,6 +195,8 @@ def _recording_network_summary(
     pulses: pd.DataFrame | None,
     duration_s: float,
     unit_channels: dict[str, str] | None,
+    *,
+    edge_tables: list[pd.DataFrame] | None = None,
 ) -> pd.DataFrame:
     keep = ["recording_id", "event_id", "mean_sttc", "network_bursts_per_min"]
     ev_keys = rec_events[["recording_id", "event_id"]].drop_duplicates().copy()
@@ -180,20 +223,7 @@ def _recording_network_summary(
         if sp_parts
         else pd.DataFrame(columns=["recording_id", "unit_id", "time_s"])
     )
-    cfg = {
-        "sttc_dt_s": 0.02,
-        "sttc_min_spikes": 5,
-        "sttc_min_spikes_per_event": 5,
-        "sttc_min_spikes_total": 5,
-        "sttc_node_scope": "recording",
-        "max_pairs": max(200_000, len(trains) * max(0, len(trains) - 1) // 2 + 1),
-        "bin_s": 0.05,
-        "burst_threshold_mad": 3.5,
-        "burst_min_duration_s": 0.10,
-        "burst_merge_gap_s": 0.15,
-        "burst_min_participants": max(2, min(3, len(trains))),
-        "burst_threshold_scope": "recording",
-    }
+    cfg = comparison_network_config(len(trains))
     edges = compute_sttc_edges(
         spikes_df,
         valid_ev,
@@ -203,6 +233,8 @@ def _recording_network_summary(
         pulses=pulses,
         unit_channels=unit_channels,
     )
+    if edge_tables is not None:
+        edge_tables.append(edges)
     bursts = detect_network_bursts(
         spikes_df,
         valid_ev,
@@ -289,11 +321,14 @@ def run_unified_cohort_comparison(
     eff_min_n = max(4, int(cfg.minimum_n_for_test))
 
     ev_all = _events_with_phase(bundle.events)
+    if ev_all.duplicated(["recording_id", "phase"]).any():
+        raise ValueError("Repeated phase names require distinct phase labels per dose and washout.")
     phases_ordered = list(dict.fromkeys(ev_all.sort_values("start_s")["phase"].astype(str)))
 
     # Step 1: Measure complete rectangular unit x event features + network summary per recording
     unit_parts: list[pd.DataFrame] = []
     net_parts: list[pd.DataFrame] = []
+    network_ids: dict[str, list[str]] = {}
     for rid in bundle.recording_ids:
         rec_ev = ev_all.loc[ev_all["recording_id"].astype(str) == str(rid)].copy()
         if rec_ev.empty:
@@ -330,20 +365,12 @@ def run_unified_cohort_comparison(
             unit_parts.append(measured)
 
         # Exclude duplicate candidates for pairwise STTC / network synchrony when configured
-        net_trains = trains
-        if cfg.exclude_duplicate_candidates:
-            try:
-                cu = bundle.curated_units(rid, quality_tiers=cfg.quality_tiers)
-                if "duplicate_candidate_exclude" in cu.columns:
-                    dup_ids = set(
-                        cu.loc[cu["duplicate_candidate_exclude"].fillna(False).astype(bool), "unit_id"].astype(str)
-                    )
-                    if dup_ids:
-                        net_trains = {u: t for u, t in trains.items() if u not in dup_ids}
-            except FileNotFoundError:
-                pass
+        net_trains = network_spike_trains(
+            bundle, rid, trains, cfg.quality_tiers, exclude_duplicates=cfg.exclude_duplicate_candidates
+        )
+        network_ids[str(rid)] = sorted(map(str, net_trains))
         net_parts.append(
-            _recording_network_summary(
+            recording_network_summary(
                 rid,
                 net_trains,
                 rec_ev,
@@ -445,6 +472,11 @@ def run_unified_cohort_comparison(
 
     # Step 2: Uniform within-group longitudinal paired contrasts vs baseline
     base_phases = set(anchor.baseline_events["phase"].astype(str))
+    roles = ev_all.get("role", pd.Series("", index=ev_all.index)).astype(str).str.strip().str.lower()
+    settle_phases = set(ev_all.loc[
+        roles.isin({"settle", "settling", "equilibration", "pre_baseline_settle"})
+        | ev_all["phase"].str.lower().str.startswith(("settle", "pre_baseline_settle", "equilibration")), "phase"
+    ])
     strat_cols = [
         c
         for c in ("group", cfg.arm_column)
@@ -462,7 +494,9 @@ def run_unified_cohort_comparison(
         if len(ordered) < 2:
             continue
         base_lbl = next((p for p in ordered if p in base_phases), ordered[0])
-        contrasts = [(base_lbl, p) for p in ordered if p != base_lbl]
+        contrasts = [(base_lbl, p) for p in ordered if p != base_lbl and p not in settle_phases]
+        if not contrasts:
+            continue
         part = engine.paired_contrasts(
             s_sub,
             contrasts,
@@ -617,7 +651,7 @@ def run_unified_cohort_comparison(
     # Step 4: Optional uniform Time-Matched Vehicle DiD when vehicle_arm + >=1 treatment arm exist
     did_parts: list[pd.DataFrame] = []
     if cfg.arm_column in subj_df.columns:
-        non_base_phases = [p for p in phases_ordered if p not in base_phases]
+        non_base_phases = [p for p in phases_ordered if p not in base_phases | settle_phases]
         base_main = next((p for p in phases_ordered if p in base_phases), phases_ordered[0])
         for g_name, g_sub in subj_df.groupby("group", sort=True, observed=True):
             arms_here = sorted(g_sub[cfg.arm_column].astype(str).unique())
@@ -648,6 +682,7 @@ def run_unified_cohort_comparison(
     palette = build_cohort_palette(strata)
     methodology_lock: dict[str, Any] = {
         "spec": asdict(cfg),
+        "network_config_by_recording": {rid: comparison_network_config(len(ids)) for rid, ids in network_ids.items()},
         "quality_tiers": list(cfg.quality_tiers),
         "inference_unit_type": engine.inference_unit_type,
         "detrend_method_applied": detrend_applied,
@@ -688,6 +723,7 @@ def run_unified_cohort_comparison(
             arm_col=cfg.arm_column,
             x_order=phases_ordered,
             methodology_summary=meth_banner,
+            primary_shift=primary_fr_shift_col,
         )
         figs_traj = plot_paired_trajectory_and_shift_panel(
             stage_dir,
@@ -696,6 +732,7 @@ def run_unified_cohort_comparison(
             x_col="analysis_label",
             y_col="firing_rate_hz",
             shift_col=primary_fr_shift_col,
+            reference_labels=sorted(base_phases | settle_phases),
             title="Unified Cohort Firing Rate Trajectories",
             y_label="Subject Firing Rate (Hz)",
             shift_y_label=f"Primary Shift ({primary_fr_shift_col})",
@@ -716,6 +753,7 @@ def run_unified_cohort_comparison(
             "- **Within-Group Phase Contrasts**: `exact_two_sided_paired_wilcoxon` (Walsh Hodges-Lehmann Δ)",
             f"- **Between-Group / Arm Contrasts**: `{uniform_between_family}` (Omnibus: `{omnibus_family}`)",
             f"- **Multiple-Testing Correction**: Benjamini-Hochberg FDR (tiered by primary vs secondary transforms) | **Inferential Floor**: `N >= {eff_min_n}`",
+            f"- {network_method_note()}",
             f"- **Locked Okabe-Ito Palette**: `{palette}`",
             "",
             "## Between-Stratum Contrast Preview",
@@ -753,7 +791,11 @@ def run_unified_cohort_comparison(
                 "n_recordings": len(bundle.recording_ids),
                 "expected_analysis_labels": sorted(set(subj_df["analysis_label"].astype(str))),
                 "expected_subject_stage_pairs": expected_pairs,
+                "network_unit_ids": network_ids,
                 "methodology_lock_file": "comparison_methodology_lock.json",
+                "methodology_lock_sha256": full_sha256(stage_dir / "comparison_methodology_lock.json"),
+                "output_sha256": {p.name: full_sha256(p) for p in sorted(stage_dir.iterdir())
+                                  if p.suffix in {".csv", ".parquet"}},
                 "figures": all_figs,
             },
         )

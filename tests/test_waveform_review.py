@@ -252,7 +252,10 @@ def test_render_review_html_is_self_contained_and_states_the_semantics() -> None
     assert "<img" not in html and "base64" not in html
     assert "http://" not in html and "https://" not in html
     assert '"key":"r1|1"' in html
-    assert "Unmarked units pass curation by default" in html
+    assert "Unmarked units pass curation by default" not in html
+    assert 'id="nextPending"' in html and 'id="reviewer"' in html
+    assert 'decision:"pending"' in html and 'pending(true)' in html
+    assert 'manual_waveform_review.csv' in html
     assert "manual_decision" in html
 
 
@@ -421,3 +424,59 @@ def test_curated_table_propagates_the_source_hash(tmp_path) -> None:
     curated.to_parquet(curated_path, index=False)
 
     verify_manual_curation_freshness(curated_path, automatic)
+
+
+def test_explicit_review_requires_identity_and_complete_keyed_decisions():
+    from maxone_mea.waveform_review import REVIEW_SCHEMA
+
+    index, fp = _fingerprinted_index()
+    index["review_schema"] = REVIEW_SCHEMA
+    index[SOURCE_METRICS_HASH_COLUMN] = "a" * 64
+    frame = index[["unit_key", "recording_id", "unit_id", "no", "review_fingerprint", SOURCE_METRICS_HASH_COLUMN]].copy()
+    frame["reviewer"] = "陈一"
+    frame["note"] = ['"双引号",第一行\n第二行', "", "NA"]
+    frame["manual_decision"] = ["delete", "pass", "pass"]
+    results = parse_browser_csv("\ufeff" + frame.iloc[::-1].to_csv(index=False), index)
+    assert results["note"].tolist() == frame["note"].tolist()
+    assert results["reviewer"].tolist() == ["陈一"] * len(index)
+    assert results["manual_decision"].tolist() == ["delete", "pass", "pass"]
+    manual = curate_quality_metrics(_quality_metrics(), results)
+    assert set(manual["manual_reviewer"]) == {"", "陈一"}
+    assert manual.set_index("unit_id").loc[frame.iloc[0].unit_id, "manual_review_note"] == frame.iloc[0].note
+    for field, invalid in [
+        ("reviewer", "   "), ("reviewer", "changed"), ("manual_decision", "pending"),
+        ("manual_decision", ""), ("recording_id", "r2"), ("unit_id", "101"),
+        ("no", 42), ("review_fingerprint", "old"), (SOURCE_METRICS_HASH_COLUMN, "0"*64),
+    ]:
+        damaged = frame.copy()
+        damaged.loc[0, field] = invalid
+        with pytest.raises(ValueError):
+            parse_browser_csv(damaged.to_csv(index=False), index)
+    with pytest.raises(ValueError, match="reviewer"):
+        parse_browser_csv(frame.drop(columns="reviewer").to_csv(index=False), index)
+    with pytest.raises(ValueError, match="browser-csv"):
+        parse_numbers_file("", index, expected_fingerprint=fp, provided_fingerprint=fp)
+
+
+def test_masked_isi_and_correlograms_keep_physical_time_and_exclude_self_pairs():
+    from maxone_mea.review_evidence import time_evidence, lag_counts, joint_pca
+
+    # One short ISI and one exactly 2 ms. The gap and spikes inside it must not enter either plot.
+    frames = np.array([0, 1, 3, 4, 5, 6, 8], dtype=np.int64)
+    e = time_evidence(frames, 1000, .01, [(0, .003), (.005, .01)], frames, np.arange(7))
+    assert e["short"] == 2 and e["intervals"] == 3
+    assert sum(e["isi"]) == 3 and e["isi"][2] == 2 and e["isi"][4] == 1
+    assert e["hz"][3:5] == [None, None] and e["hz"][9] == 0
+    assert e["ptp"][3:5] == [None, None] and e["ptp"][5] == 4
+    assert sum(e["acg"]) == 8 and e["acg"][50] == 0
+    acg = lag_counts(frames, frames, 1000, autocorrelation=True)
+    assert sum(acg) == 42 and acg == acg[::-1]
+    ccg = lag_counts(np.array([100]), np.array([99, 100, 102]), 1000)
+    assert ccg[48] == ccg[50] == ccg[54] == 1
+    assert joint_pca(np.ones((2, 4)), np.ones((10, 4))) is None
+
+
+def test_review_escapes_inline_payload_and_keeps_zero_unit_recordings():
+    html = render_review_html([{"key": "</script><script>alert(1)</script>"}], recordings={"empty": 0})
+    assert html.count("</script>") == 1
+    assert '"empty":0' in html

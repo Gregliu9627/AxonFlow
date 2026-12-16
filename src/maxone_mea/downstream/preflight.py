@@ -9,6 +9,7 @@ pulse presence, LFP hardware eligibility, and pre-filled ready-to-run commands.
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -33,56 +34,74 @@ def _clean_str(val: Any) -> str:
 
 def _detect_healthy_and_disease_groups(groups: list[str]) -> tuple[str | None, str | None]:
     """Heuristically identify control/healthy vs disease/model groups when unambiguous."""
-    if len(groups) < 2:
-        return (groups[0] if groups else None), None
-    healthy_tokens = (
-        "sham",
-        "wt",
-        "wildtype",
-        "wild_type",
-        "healthy",
-        "control",
-        "ctrl",
-        "naive",
-        "veh",
-        "vehicle",
-        "saline",
+    def unique(tokens):
+        hits = [g for g in groups if g.strip().lower().split("_")[0] in tokens]
+        return hits[0] if len(hits) == 1 else None
+
+    return unique({"sham", "wt", "wildtype", "healthy", "control", "ctrl", "naive"}), unique(
+        {"sni", "ko", "knockout", "disease", "model", "injured", "mutant"}
     )
-    healthy: str | None = None
-    for tok in healthy_tokens:
-        hits = [
-            g
-            for g in groups
-            if g.strip().lower() == tok or g.strip().lower().startswith(f"{tok}_")
-        ]
-        if hits:
-            healthy = hits[0]
-            break
-    if healthy is None:
-        healthy = groups[0]
-    disease_candidates = [g for g in groups if g != healthy]
-    disease = disease_candidates[0] if disease_candidates else None
-    return healthy, disease
 
 
 def _detect_vehicle_and_reference_arms(arms: list[str]) -> tuple[str | None, str | None]:
-    if not arms:
-        return None, None
-    veh_tokens = ("vehicle", "veh", "saline", "acsf", "dmso", "ctrl", "control", "sham")
-    veh: str | None = None
-    for tok in veh_tokens:
-        hits = [a for a in arms if a.strip().lower() == tok or a.strip().lower().startswith(f"{tok}_")]
-        if hits:
-            veh = hits[0]
-            break
-    ref_tokens = ("ketamine", "ket", "positive", "pos_ctrl", "reference", "ref")
-    ref: str | None = None
-    for tok in ref_tokens:
-        hits = [a for a in arms if a != veh and (a.strip().lower() == tok or a.strip().lower().startswith(tok))]
-        if hits:
-            ref = hits[0]
-            break
-    return veh, ref
+    """A molecule name alone cannot establish a positive-control role."""
+    vehicles = [a for a in arms if a.lower() in {"vehicle", "veh", "saline", "acsf", "dmso"}]
+    refs = [a for a in arms if a.lower().split("_")[0] in {"positive", "reference", "ref"}]
+    return (vehicles[0] if len(vehicles) == 1 else None, refs[0] if len(refs) == 1 else None)
+
+
+def is_drug_window(row: pd.Series) -> bool:
+    role = _clean_str(row.get("role")).lower()
+    phase = _clean_str(row.get("phase")).lower()
+    if role in {"drug", "treatment", "intervention", "pretreatment_blocker", "blocker"}:
+        return True
+    if role in {
+        "baseline",
+        "settle",
+        "equilibration",
+        "pre_baseline_settle",
+        "washout",
+        "recovery",
+        "viability_positive_control",
+        "challenge_depolarizing",
+    }:
+        return False
+    if phase.startswith(
+        (
+            "baseline",
+            "settle",
+            "pre_baseline_settle",
+            "equilibration",
+            "washout",
+            "recovery",
+            "viability",
+            "high_k",
+            "highk",
+            "kcl",
+        )
+    ):
+        return False
+    return phase.startswith(("drug", "treatment", "ket", "cmpd", "blocker", "dose", "veh", "saline", "acsf"))
+
+
+def drug_phase_coverage(events: pd.DataFrame) -> dict[str, list[str]]:
+    """Match phases to recordings using the same role rules as sliding PK/PD."""
+    coverage: dict[str, list[str]] = {}
+    for _, row in events.sort_values("start_s", kind="stable").iterrows():
+        phase = _clean_str(row.get("phase")) or _clean_str(row.get("condition"))
+        if phase and is_drug_window(pd.Series({"phase": phase, "role": row.get("role")})):
+            coverage.setdefault(phase, []).append(str(row["recording_id"]))
+    return coverage
+
+
+def _dose_ladder_recordings(events: pd.DataFrame) -> list[str]:
+    """Find repeated exposures with distinct positive concentrations within a recording."""
+    if "concentration_nM" not in events or events.empty:
+        return []
+    doses = pd.to_numeric(events["concentration_nM"], errors="coerce")
+    valid = doses.gt(0) & doses.lt(float("inf")) & events.apply(is_drug_window, axis=1)
+    counts = doses[valid].groupby(events.loc[valid, "recording_id"]).nunique()
+    return sorted(counts[counts >= 2].index.astype(str))
 
 
 def inspect_bundle_capabilities(
@@ -207,7 +226,8 @@ def inspect_bundle_capabilities(
     ev_sorted = ev_work.sort_values("start_s")
 
     phase_inventory: list[dict[str, Any]] = []
-    drug_phases: list[str] = []
+    phase_coverage = drug_phase_coverage(ev_work)
+    drug_phases = list(phase_coverage)
     baseline_phases: list[str] = []
     has_washout = False
     has_challenge_or_viability = False
@@ -247,10 +267,6 @@ def inspect_bundle_capabilities(
             ("settle", "equilibration", "pre_baseline_settle")
         ):
             pass
-        elif r_set & {"drug", "treatment", "intervention", "pretreatment_blocker", "blocker"} or low_ph.startswith(
-            ("drug", "treatment", "dose", "ket", "cmpd", "blocker")
-        ):
-            drug_phases.append(ph_str)
 
     has_baseline_anchor = False
     try:
@@ -292,12 +308,19 @@ def inspect_bundle_capabilities(
 
     healthy_guess, disease_guess = _detect_healthy_and_disease_groups(groups)
     vehicle_guess, ref_arm_guess = _detect_vehicle_and_reference_arms(arms)
+    unique_doses = all(len(ids) == len(set(ids)) for ids in phase_coverage.values())
+    unique_phases = not ev_work.duplicated(["recording_id", "phase"]).any()
+    complete_phases = unique_doses and all(set(ids) == set(rec_ids) for ids in phase_coverage.values())
     recommended_min_n = 4 if (min_cell_n is not None and 4 <= min_cell_n < 6) else 6
     min_n_flag = f" --minimum-n-for-test {recommended_min_n}" if recommended_min_n != 6 else ""
     min_n_mea = f" --min-n {recommended_min_n}" if recommended_min_n != 6 else ""
     multi_dose = len(drug_phases) > 1
     proj_hint = deriv.parent if deriv.name == "derivatives" else deriv
 
+    # Quote paths with whitespace and shell metacharacters, preserving numeric options.
+    project_arg = shlex.quote(str(proj_hint))
+    deriv_arg = shlex.quote(str(deriv))
+    output_arg = shlex.quote(str(proj_hint / "custom_analysis"))
     # Compute analysis feasibility matrix with exact pre-filled commands
     feasibility: dict[str, dict[str, Any]] = {}
     ready = bundle is not None and len(rec_ids) > 0 and len(zero_sua_recs) < len(rec_ids)
@@ -310,8 +333,8 @@ def inspect_bundle_capabilities(
             else "Requires locked bundle with curated SUA units and a declared baseline phase."
         ),
         "recommended_cli": (
-            f"axonflow-agent compare --derivatives {deriv} --output-dir {proj_hint / 'custom_analysis' / 'unified_comparison'}"
-            + (f" --vehicle-arm {vehicle_guess}" if vehicle_guess else "")
+            f"axonflow-agent compare --derivatives {deriv_arg} --output-dir {output_arg}/unified_comparison"
+            + (f" --vehicle-arm {shlex.quote(vehicle_guess)}" if vehicle_guess else "")
             + min_n_flag
         ),
     }
@@ -324,7 +347,7 @@ def inspect_bundle_capabilities(
             else "Requires locked bundle with >=1 curated SUA unit."
         ),
         "recommended_cli": (
-            f"axonflow-agent plot-atlas --derivatives {deriv} --output-dir {proj_hint / 'custom_analysis' / 'publication_atlas'}"
+            f"axonflow-agent plot-atlas --derivatives {deriv_arg} --output-dir {output_arg}/publication_atlas"
             + min_n_flag
         ),
     }
@@ -332,17 +355,23 @@ def inspect_bundle_capabilities(
     feasibility["washin_washout"] = {
         "feasible": bool(ready and has_baseline_anchor and len(phase_inventory) >= 2),
         "reason": "Standard longitudinal pharmacology recipe." if (ready and has_baseline_anchor) else "Requires locked bundle + baseline + >=1 post phase.",
-        "recommended_cli": f"mea analyze {proj_hint} --recipe washin-washout{min_n_mea}",
+        "recommended_cli": f"mea analyze {project_arg} --recipe washin-washout{min_n_mea}",
     }
 
+    # Multiple phase names can represent repeated treatment at a single dose.
+    # Keep the explicit recipe available for descriptive baseline contrasts.
+    dose_recordings = _dose_ladder_recordings(ev_work)
+    dose_ready = bool(ready and has_baseline_anchor and dose_recordings)
     feasibility["dose_response"] = {
-        "feasible": bool(ready and has_baseline_anchor and (has_concentration or multi_dose)),
+        "feasible": dose_ready,
         "reason": (
-            f"Detected {len(drug_phases)} drug phases (concentration_nM present={has_concentration})."
-            if (has_concentration or multi_dose)
-            else "Single drug phase without concentration_nM ladder."
+            f"{len(dose_recordings)} recording(s) have at least two distinct positive drug concentrations. "
+            "Check that doses correspond to the same compound before interpreting a trend."
+            if dose_ready else
+            "A within-recording dose trend requires a locked bundle with baseline and at least two "
+            "distinct positive drug concentrations. Use washin-washout for a single exposure."
         ),
-        "recommended_cli": f"mea analyze {proj_hint} --recipe dose-response{min_n_mea}",
+        "recommended_cli": f"mea analyze {project_arg} --recipe dose-response{min_n_mea}" if dose_ready else "",
     }
 
     feasibility["blocker_challenge"] = {
@@ -356,12 +385,12 @@ def inspect_bundle_capabilities(
                 else "No stimulus pulses or depolarizing challenge phase detected."
             )
         ),
-        "recommended_cli": f"mea analyze {proj_hint} --recipe blocker-challenge{min_n_mea}",
+        "recommended_cli": f"mea analyze {project_arg} --recipe blocker-challenge{min_n_mea}",
     }
 
-    pkpd_phase_flag = " --drug-phase all" if multi_dose else ""
+    pkpd_phase_flag = " --drug-phase all" if multi_dose or not complete_phases else ""
     feasibility["sliding_pkpd"] = {
-        "feasible": bool(ready and has_baseline_anchor and len(drug_phases) >= 1),
+        "feasible": bool(ready and has_baseline_anchor and drug_phases and unique_doses),
         "reason": (
             f"Multi-dose cohort ({len(drug_phases)} drug phases: {', '.join(drug_phases)}); pass `--drug-phase all` or a single phase name."
             if multi_dose
@@ -372,9 +401,9 @@ def inspect_bundle_capabilities(
             )
         ),
         "recommended_cli": (
-            f"axonflow-agent sliding-pkpd --derivatives {deriv} --output-dir {proj_hint / 'custom_analysis' / 'pkpd'}"
+            f"axonflow-agent sliding-pkpd --derivatives {deriv_arg} --output-dir {output_arg}/pkpd"
             f"{pkpd_phase_flag}"
-            + (f" --vehicle-arm {vehicle_guess}" if vehicle_guess else "")
+            + (f" --vehicle-arm {shlex.quote(vehicle_guess)}" if vehicle_guess else "")
             + min_n_flag
         ),
     }
@@ -388,22 +417,29 @@ def inspect_bundle_capabilities(
             else "Requires >=2 curated SUA units in at least one recording."
         ),
         "recommended_cli": (
-            f"axonflow-agent spatial-coupling --derivatives {deriv} --output-dir {proj_hint / 'custom_analysis' / 'spatial_coupling'}"
+            f"axonflow-agent spatial-coupling --derivatives {deriv_arg} --output-dir {output_arg}/spatial_coupling"
             + min_n_flag
         ),
     }
 
-    rescue_feasible = bool(ready and has_baseline_anchor and len(groups) >= 2 and len(drug_phases) >= 1)
+    design = {(c["group"], c["treatment_arm"]): c["n_inference_units"] for c in cell_counts}
+    rescue_feasible = bool(
+        ready and has_baseline_anchor and drug_phases and complete_phases and unique_phases
+        and healthy_guess and disease_guess and vehicle_guess
+        and design.get((healthy_guess, vehicle_guess), 0) >= 3
+        and design.get((disease_guess, vehicle_guess), 0) >= 3
+        and any(g == disease_guess and a != vehicle_guess for g, a in design)
+    )
     rescue_cli_parts = [
-        f"axonflow-agent rescue-screen --derivatives {deriv} --output-dir {proj_hint / 'custom_analysis' / 'rescue_screen'}"
+        f"axonflow-agent rescue-screen --derivatives {deriv_arg} --output-dir {output_arg}/rescue_screen"
     ]
     if healthy_guess:
-        rescue_cli_parts.append(f"--healthy-group {healthy_guess}")
+        rescue_cli_parts.append(f"--healthy-group {shlex.quote(healthy_guess)}")
     if disease_guess:
-        rescue_cli_parts.append(f"--disease-group {disease_guess}")
+        rescue_cli_parts.append(f"--disease-group {shlex.quote(disease_guess)}")
     if vehicle_guess:
-        rescue_cli_parts.append(f"--vehicle-arm {vehicle_guess}")
-    rescue_cli_parts.append(f"--reference-rescue-arm {ref_arm_guess or 'none'}")
+        rescue_cli_parts.append(f"--vehicle-arm {shlex.quote(vehicle_guess)}")
+    rescue_cli_parts.append(f"--reference-rescue-arm {shlex.quote(ref_arm_guess or 'none')}")
     if multi_dose:
         rescue_cli_parts.append("--post-phase all")
     if min_n_flag:
@@ -414,19 +450,30 @@ def inspect_bundle_capabilities(
             f"Ready with healthy={healthy_guess!r}, disease={disease_guess!r}, vehicle={vehicle_guess!r}, reference={ref_arm_guess or 'none'!r}"
             + (f" across {len(drug_phases)} drug phases." if multi_dose else ".")
             if rescue_feasible
-            else "Requires >=2 groups (e.g. Healthy vs Disease), baseline phase, and >=1 post-treatment phase."
+            else "Check healthy/disease roles, >=3 baseline units per control group, a vehicle and a disease treatment arm, and shared post-treatment phases."
         ),
-        "recommended_cli": " ".join(rescue_cli_parts),
+        "recommended_cli": " ".join(rescue_cli_parts) if rescue_feasible else "",
     }
 
+    if not unique_phases:
+        for recipe in ("washin_washout", "dose_response", "unified_comparison", "publication_atlas", "sliding_pkpd"):
+            feasibility[recipe].update(
+                feasible=False, reason="Assign distinct phase labels within each recording before analysis.",
+                recommended_cli="",
+            )
+
+    lfp_tables = [
+        rid for rid in lfp_eligible_recs
+        if "lfp_channel_band_power" in bundle.entry(rid).get("artifacts", {})
+    ]
     feasibility["lfp_analysis"] = {
-        "feasible": bool(len(lfp_eligible_recs) > 0),
+        "feasible": bool(lfp_tables),
         "reason": (
-            f"{len(lfp_eligible_recs)}/{len(rec_ids)} recording(s) pass hardware_hpf_hz <= 5 Hz gate."
-            if lfp_eligible_recs
-            else "Physically invalid / skipped: 0 recordings pass hardware_hpf_hz <= 5 Hz gate (300 Hz AP HPF)."
+            f"{len(lfp_eligible_recs)}/{len(rec_ids)} recordings marked eligible in the bundle. "
+            f"{len(lfp_tables)} have a locked channel band-power table."
+            if bundle is not None else "LFP eligibility and outputs require a verified bundle."
         ),
-        "recommended_cli": "Standard LFP already generated during `mea precheck` when eligible.",
+        "recommended_cli": "",
     }
 
     warnings_list: list[str] = []
@@ -445,8 +492,12 @@ def inspect_bundle_capabilities(
     if multi_dose:
         warnings_list.append(
             f"Multi-dose protocol detected ({len(drug_phases)} drug phases: {', '.join(drug_phases)}). "
-            "Pass `--drug-phase all` (sliding-pkpd) or `--post-phase all` (rescue-screen), or select a specific phase."
+            "Use `--drug-phase all` for phase-specific recording subsets. Rescue requires shared phases and verified controls."
         )
+    if not complete_phases:
+        warnings_list.append("Drug phase coverage differs by recording. PK/PD uses only matching recordings per phase.")
+    if not healthy_guess or not disease_guess:
+        warnings_list.append("Healthy/disease roles unverified. Group order and compound names do not define disease status.")
     if zero_sua_recs:
         warnings_list.append(f"{len(zero_sua_recs)} recording(s) have 0 curated SUA units: {zero_sua_recs[:5]}.")
     if bundle is not None and len(network_ready_recs) < len(rec_ids):
@@ -476,6 +527,8 @@ def inspect_bundle_capabilities(
         "phases": phase_inventory,
         "baseline_phases": baseline_phases,
         "drug_phases": drug_phases,
+        "drug_phase_coverage": phase_coverage,
+        "dose_ladder_recordings": dose_recordings,
         "is_multi_dose": multi_dose,
         "has_washout": has_washout,
         "has_challenge_or_viability": has_challenge_or_viability,
@@ -485,6 +538,7 @@ def inspect_bundle_capabilities(
         "zero_sua_recordings": zero_sua_recs,
         "single_sua_recordings": single_sua_recs,
         "lfp_eligible_recordings": lfp_eligible_recs,
+        "lfp_band_power_recordings": lfp_tables,
         "network_ready_recordings": network_ready_recs,
         "waveform_ready_recordings": waveform_ready_recs,
         "warnings": warnings_list,
@@ -511,6 +565,11 @@ def format_bundle_inspection_markdown(report: dict[str, Any]) -> str:
     for cell in report["cell_replicate_counts"]:
         lines.append(f"| `{cell['cell']}` | {cell['n_inference_units']} | {cell['n_recordings']} |")
 
+    if report.get("drug_phase_coverage"):
+        lines.extend(["", "## Drug phase coverage", "", "| Phase | Matching recordings |", "| --- | --- |"])
+        for phase, ids in report["drug_phase_coverage"].items():
+            lines.append(f"| `{phase}` | {', '.join(sorted(ids))} |")
+
     if report["warnings"]:
         lines.extend(["", "## Preflight Advisories", ""])
         for warn in report["warnings"]:
@@ -521,7 +580,8 @@ def format_bundle_inspection_markdown(report: dict[str, Any]) -> str:
     lines.append("| :--- | :--- | :--- |")
     for name, info in report["feasibility"].items():
         badge = "READY" if info["feasible"] else "NOT APPLICABLE"
-        lines.append(f"| `{name}` | **{badge}** | {info['reason']} `<br>` `{info['recommended_cli']}` |")
+        cli = f"<br>`{info['recommended_cli']}`" if info["feasible"] and info["recommended_cli"] else ""
+        lines.append(f"| `{name}` | **{badge}** | {info['reason']}{cli} |")
     return "\n".join(lines) + "\n"
 
 

@@ -41,12 +41,22 @@ mea doctor --dir ./my_study
 ```bash
 mea init --h5-dir /path/to/raw_h5 --out ./my_study --template washin-washout
 ```
+For a MaxTwo file with multiple streams, select the well via `input.reader_kwargs.stream_id` and, when needed, `input.reader_kwargs.rec_name` in the YAML passed to `mea init --config`. Use a separate project per selection. Ambiguous selections report the available pairs. For 10 kHz recordings, choose an AP upper cutoff below 5 kHz in `preprocessing.freq_max_hz` after considering the acquisition passband. QC and plan previews warn about incompatible bands. Execution stops before sorting.
+
+The MaxOne 20160704 reader supports continuous uint16 `/sig` matrices with 1,028 rows, a 20 kHz clock, explicit gain, LSB and hardware HPF, and a channel-to-electrode mapping. It reads by mapped row index, validates the last two 16-bit clock words, and aligns optional `/proc0/spikeTimes` detections to stored samples. Counter wraps require separate handling. Treat legacy digital transitions as unverified unless timing has been checked independently. A spike-only NWB table provides electrode detections and cannot substitute for raw voltages or reviewed single units.
+
 Available `--template` presets: `washin-washout` (default 3-phase pharmacology), `dose-response` (cumulative concentration series), `blocker-challenge` (antagonist + electrical/optogenetic or High-K+ challenge), and `cohort-compare` (multi-group comparison with Vehicle DiD).
 
 Open `./my_study/experiment_sheet.xlsx`:
 - **`Recordings` sheet**: Hardware sampling rate, exact duration in seconds, hardware HPF, and estimated cache footprint are pre-populated automatically; verify `subject_id` (animal/donor ID — assign the same `subject_id` to multiple slices from the same animal), `group` (e.g., `Sham` / `SNI`), and `treatment_arm` (e.g., `Vehicle` / `Drug`).
 - **`Phases` sheet**: Specify `role`, `condition`, and start/stop times for each phase (prefer seconds such as `1200`, minutes `20m`, or hours `1.5h` so Excel does not auto-convert unformatted `20:00` cells into 20 hours; **use `END` as the final stop time to snap automatically to each H5 file's exact recording end**).
 - **`Pulses` sheet (electrical / optogenetic stimulation only)**: Enter explicit pulse timestamps, regular pulse trains (start/stop + `frequency_hz` + `n_pulses`), or leave blank to auto-read MaxWell H5 hardware events.
+
+Each generated phase is a draft. Check `phase_source` and `review_note` against the experiment log. Correct compound names, units, exposure boundaries and any missing settling period. Use a unique phase name for each dose and washout within a recording. Set `Phases.confirm_status` to `confirmed` only for reviewed rows. Older workbooks without this column need a new column with that name. Run `mea precheck` again after editing. Pending phases allow exploratory QC and block freezing.
+
+When a project contains different dose schedules, the wash-in/washout recipe keeps each dose and washout distinct. A shared summary has blank time bounds if its source intervals disagree. Use the event table for timing.
+
+For large Maxwell files, the first clock check reads every frame in bounded blocks. Later calls can reuse a checksummed index in `$XDG_CACHE_HOME/axonflow/clock-v1` (normally `~/.cache/axonflow/clock-v1`) for the same file identity and timestamps. Set `AXONFLOW_FRAME_CACHE=0` for an independent rescan. Local staging can help on high-latency file systems. Budget for the full file copy. Set `lfp.exact_window_cache_mib` to 0 to disable the per-command processed-window cache. This limit covers cached windows only.
 
 ### Step 2: Run fast precheck and inspect the offline QC & drift report
 ```bash
@@ -61,7 +71,14 @@ Automatically performs sampled initial channel QC, full-recording two-stage clos
 ```bash
 mea upstream ./my_study
 ```
-Sorts the entire recording in a single pass to preserve neuron identity across experimental phases. Once complete, open the `spike_waveform_review.html` path printed in the terminal (all candidate units pass by default — **click abnormal waveform cards to mark them for deletion**), download the signed review CSV, and freeze the canonical intermediate bundle:
+This sorts each entire recording to preserve neuron identity across experimental phases. Open the offline page `spike_waveform_review.html` printed by the command. Each unit starts pending. Click a card to focus, then choose 保留 (Retain, R) or 排除 (Exclude, E). Use J/K to navigate, P to locate pending units across all recordings and U to undo. Review the waveform envelope, ISI histogram and expandable evidence. Enter your name in 审核人 and use 导出审核 CSV to save `manual_waveform_review.csv`. The browser saves a local draft and requires a decision for every candidate before export. Run the next command with the complete CSV to resume.
+
+The new diagnostics leave tier assignment and manual decisions unchanged. Use the SNR channel filter to compare the largest peak-to-peak channel with the channel used by the estimator. Expand the card to inspect individual snippets, median, signed trough position, spatial footprint and the timing comparison. The pre-AP panel uses up to 64 matched snippets from the same centered, masked native input before digital filtering. It is unavailable after cache cleanup or when the prepared input is already filtered.
+
+The `waveform_review` configuration controls prompts. The defaults highlight records under 300 valid seconds and absolute trough offsets above 0.25 ms. For the nearest 32 clusters within 50 µm of the display channel, the timing screen searches ±2.5 ms with a ±0.2 ms tolerance on up to 4096 events. It checks the selected peer on full eligible trains and flags at least 10 hits covering at least 20% of eligible events and at least twice the median shifted fraction when available. These are descriptive prompts. Strong synchrony can also produce overlap. Inspect the two directional fractions, matched and remaining snippet means, and missing evidence before deciding. The threshold and tier rules remain separate.
+
+Keep each exported HTML, JSON, index and manifest together. An export with changed diagnostic evidence has a different fingerprint. Preserve older drafts and apply each CSV against the directory it came from. The companion `axonflow-agent review-qc --review-dir REVIEW_DIR` checks the files and summarizes evidence without changing manual decisions.
+
 ```bash
 mea resume ./my_study --review-csv ~/Downloads/manual_waveform_review.csv
 ```

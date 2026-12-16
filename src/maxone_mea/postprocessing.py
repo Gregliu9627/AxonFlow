@@ -405,7 +405,9 @@ def analyze_sorting(
     # full recording, artifact-masked (zeroed) time included.  Recompute the
     # duration-sensitive ones on unmasked time only, as NEW columns; the
     # SpikeInterface originals stay untouched for auditability.
-    if int(recording.get_num_channels()) != len(analyzer.channel_ids):
+    if not np.array_equal(
+        np.asarray(recording.channel_ids).astype(str), np.asarray(analyzer.channel_ids).astype(str)
+    ):
         raise ValueError(
             "recording/analyzer channel mismatch: valid-time noise levels "
             f"cannot be aligned ({recording.get_num_channels()} recording "
@@ -453,6 +455,16 @@ def analyze_sorting(
         for uid, ch_idx in extremum_channel_index_by_unit.items()
         if 0 <= int(ch_idx) < len(rec_channel_ids)
     }
+    # Persist the estimator channel separately from the peak-to-peak display
+    # channel. Preserve the original SI and valid-time SNRs and tier rules.
+    metrics["snr_channel_id"] = metrics["unit_id"].astype(str).map(unit_channels_map)
+    metrics["snr_peak_sign"] = peak_sign
+    metrics["snr_peak_mode"] = peak_mode
+    templates = analyzer.get_extension("templates").get_data()
+    display_channels = {
+        str(uid): int(np.argmax(np.ptp(templates[i], axis=0)))
+        for i, uid in enumerate(analyzer.unit_ids)
+    }
     metrics = append_valid_time_quality_metrics(
         metrics,
         recording=recording,
@@ -469,6 +481,7 @@ def analyze_sorting(
         spike_amplitudes_by_unit=spike_amplitudes_by_unit or None,
         pulses=pulses,
         unit_channels=unit_channels_map or None,
+        display_channels=display_channels,
     )
     metrics = assign_quality_tiers(metrics, curation_config)
     # Duplicate knobs are named ``duplicate_*`` in BOTH config blocks
@@ -790,6 +803,7 @@ def append_valid_time_quality_metrics(
     spike_amplitudes_by_unit: dict[str, np.ndarray] | None = None,
     pulses: pd.DataFrame | None = None,
     unit_channels: Mapping[str, str] | None = None,
+    display_channels: Mapping[str, int] | None = None,
 ) -> pd.DataFrame:
     """Append valid-time (mask-aware) companion columns to a metrics table.
 
@@ -964,6 +978,14 @@ def append_valid_time_quality_metrics(
         result["snr_valid_noise"] = snr_vals
     else:
         result["snr_valid_noise"] = np.nan
+    if display_channels is not None:
+        # Only reuse a denominator when it was sampled on common valid
+        # intervals. Never substitute another channel's local noise.
+        cols = [display_channels[uid] for uid in result["unit_id"].astype(str)]
+        result["ptp_channel_id"] = [rec_ch_ids[col] for col in cols]
+        result["ptp_channel_valid_noise"] = [
+            float(valid_noise[col]) if valid_noise is not None else np.nan for col in cols
+        ]
     bin_duration_s = float(config.get("presence_ratio_bin_duration_s", 60.0))
     result["presence_ratio_valid_time"] = [
         presence_ratio_valid_time(

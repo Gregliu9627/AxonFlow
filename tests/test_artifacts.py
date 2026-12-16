@@ -208,3 +208,20 @@ def test_late_noise_on_unselected_channel_is_reviewed_without_blanking(monkeypat
     flagged = candidates.loc[candidates.source == "channel_noise_review"]
     assert flagged[["channel_id", "start_s", "stop_s", "rms_ratio"]].values.tolist() == [["1", .5, 1., 4.]]
     assert summary["n_rms_scan_channels"] == 4 and mask.empty
+
+
+def test_integer_common_median_one_count_is_not_diagnostic_of_motion(monkeypatch):
+    raw = np.full((500, 4), 512, dtype=np.uint16)
+    raw[100:200] += 1
+    raw[300:400] += 2
+    monkeypatch.setattr("maxone_mea.artifacts.load_recording", lambda *args, **kw: _FakeRecording(raw, 1000))
+    qc = _scan_channel_qc()
+    qc["mad_sigma_count"] = 0.12
+    config = _scan_config(common_median_threshold_sigma=12, voltage_threshold_sigma=50)
+    merged, bins, summary = scan_artifacts(Path("fake.h5"), qc, config)
+    assert merged.empty
+    assert summary["voltage_scan_hpf_applied_s"] == 0.0
+    assert summary["n_adc_resolution_limited_bins"] == 1
+    assert list(bins.triage_class) == ["adc_resolution_limited", "likely_non_biological_artifact"]
+    assert list(bins.reason) == ["common_median", "common_median"]
+    assert np.allclose(bins.max_common_median_sigma * summary["common_median_sd_count"], [1.0, 2.0])

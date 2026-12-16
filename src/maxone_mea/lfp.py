@@ -887,8 +887,43 @@ def build_lfp_recording(
     return recording
 
 
+class ExactWindowCache:
+    """Bounded per-command cache of processed LFP windows.
+
+    Only identical requests are reused. Sub-slicing a longer filtered read
+    changes the margins seen by the high-pass filter and resampler.
+    """
+
+    def __init__(self, recording, max_bytes: int):
+        self.recording = recording
+        self.max_bytes = max_bytes
+        self.windows: dict[tuple[int, int], np.ndarray] = {}
+        self.bytes_used = 0
+        self.hits = 0
+
+    def __getattr__(self, name):
+        return getattr(self.recording, name)
+
+    def read(self, start: int, stop: int) -> np.ndarray:
+        key = (start, stop)
+        if key in self.windows:
+            self.hits += 1
+            self.windows[key] = self.windows.pop(key)
+            return self.windows[key]
+        data = _get_traces(self.recording, start, stop)
+        if data.nbytes <= self.max_bytes:
+            while self.bytes_used + data.nbytes > self.max_bytes:
+                self.bytes_used -= self.windows.pop(next(iter(self.windows))).nbytes
+            data.setflags(write=False)
+            self.windows[key] = data
+            self.bytes_used += data.nbytes
+        return data
+
+
 def _get_traces(recording, start_frame: int, end_frame: int) -> np.ndarray:
     """Fetch physical-unit traces when the extractor supports it, else native."""
+    if isinstance(recording, ExactWindowCache):
+        return recording.read(start_frame, end_frame)
     try:
         return np.asarray(
             recording.get_traces(start_frame=start_frame, end_frame=end_frame, return_in_uV=True),

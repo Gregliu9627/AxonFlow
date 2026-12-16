@@ -41,7 +41,7 @@ from ..core.bundle import (
     load_canonical_bundle,
     unit_features_stale_reasons,
 )
-from ..io import extract_well_rec, inspect_maxwell_h5
+from ..io import AmbiguousMaxwellSelection, extract_well_rec, inspect_maxwell_h5
 from ..paths import (
     AUTOMATIC_METRICS_NAME,
     CURATED_METRICS_NAME,
@@ -51,6 +51,7 @@ from ..paths import (
     safe_name,
 )
 from ..provenance import full_sha256, stale_manifest_config, stale_manifest_inputs
+from ..preprocessing import validate_ap_band
 from ..recipes import AVAILABLE_RECIPES, run_standard_recipe
 from ..waveform_review import verify_manual_curation_freshness
 from .excel_sheet import compile_experiment_sheet, init_experiment_project
@@ -714,17 +715,39 @@ def init_cmd(
     overwrite: Annotated[bool, typer.Option("--overwrite", help="Overwrite existing experiment_sheet.xlsx.")] = False,
 ) -> None:
     """Scan .h5 recordings and generate a pre-filled Excel `experiment_sheet.xlsx` + `project.yaml`."""
-    meta = init_experiment_project(
-        h5_dir, out, protocol_template=template, config_path=config, overwrite=overwrite
-    )
+    try:
+        meta = init_experiment_project(
+            h5_dir, out, protocol_template=template, config_path=config, overwrite=overwrite
+        )
+    except AmbiguousMaxwellSelection as exc:
+        raise typer.BadParameter(str(exc)) from exc
     _update_project_state(
         Path(meta["project_dir"]), phase="initialized", n_recordings=meta["n_recordings_discovered"]
     )
+    typer.echo("Draft phases only. Check subject IDs, settling, compounds, concentrations and times. "
+               "Set Phases.confirm_status to confirmed after review, then rerun precheck before freezing.")
     typer.echo(f"Initialized project at {meta['project_dir']}")
     typer.echo(f"  Discovered recordings      : {meta['n_recordings_discovered']}")
     typer.echo(f"  Estimated sorting cache    : {meta['total_estimated_cache_gib']} GiB")
     typer.echo(f"  1) Fill group/phase times in: {meta['sheet_path']} (write 'END' for final stop_time)")
     typer.echo(f"  2) Run pre-sorting QC      : mea precheck {meta['project_dir']}")
+
+
+def _check_project_ap_bands(recordings: pd.DataFrame, cfg: dict, *, sorting: bool) -> None:
+    """Allow exploratory QC, but catch invalid AP bands before any sorter or cache rebuild."""
+    prep = cfg.get("preprocessing", {})
+    if "sampling_rate_hz" not in recordings or not {"freq_min_hz", "freq_max_hz"} <= set(prep):
+        return
+    for rec in recordings.itertuples(index=False):
+        if pd.isna(rec.sampling_rate_hz):
+            continue
+        try:
+            validate_ap_band(rec.sampling_rate_hz, prep)
+        except ValueError as exc:
+            msg = f"{rec.recording_id}: {exc}"
+            if sorting:
+                raise typer.BadParameter(msg) from exc
+            typer.echo(f"WARNING: {msg}", err=True)
 
 
 def precheck_cmd(
@@ -796,7 +819,13 @@ def precheck_cmd(
         raise typer.BadParameter(f"Neither {ctx['sheet_path']} nor {meta_dir / 'recordings.csv'} exists.")
 
     recordings_df = read_table(meta_dir / "recordings.csv")
+    _check_project_ap_bands(recordings_df, loaded_cfg, sorting=False)
     events_csv = meta_dir / "events.csv"
+    from ..core.bundle import _require_reviewed_events
+    try:
+        _require_reviewed_events(read_table(events_csv))
+    except ValueError as exc:
+        typer.echo(f"WARNING: Exploratory QC only. {exc}", err=True)
     pulses_csv = _resolved_pulses_csv(meta_dir)
     env = _py_env()
     cli_base = [sys.executable, "-m", "maxone_mea.cli"]
@@ -995,6 +1024,8 @@ def upstream_cmd(
                     "(ANIMAL_001..N). Fill true animal/donor IDs in experiment_sheet.xlsx and re-run `mea precheck`."
                 )
 
+    if (meta_dir / "recordings.csv").is_file():
+        _check_project_ap_bands(read_table(meta_dir / "recordings.csv"), loaded_cfg, sorting=not dry_run)
     pulses_csv = _resolved_pulses_csv(meta_dir)
     (
         rec_ids,

@@ -184,6 +184,7 @@ def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refres
             {"recording_id": rec_id, "event_id": "ev_hk", "phase": "challenge_high_k", "condition": "HighK", "role": "challenge_depolarizing", "concentration_uM": 25000.0, "start_time": "12", "stop_time": "END"},
         ]
     )
+    wb["Phases"]["confirm_status"] = "confirmed"
     wb["Pulses"] = pd.DataFrame(
         [
             {
@@ -270,9 +271,17 @@ def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refres
     fp_str = str(rev_index.iloc[0]["review_fingerprint"])
 
     csv_exclude_one = tmp_path / "review_drop_first.csv"
+    def reviewed_row(r):
+        return {
+            "reviewer": "Regression fixture", "note": "",
+            **{field: str(r[field]) for field in (
+                "unit_key", "no", "recording_id", "unit_id", "source_metrics_sha256"
+            )},
+        }
+
     rows_drop = [
         {
-            "unit_key": str(r["unit_key"]),
+            **reviewed_row(r),
             "manual_decision": "delete" if str(r["unit_key"]) == target_ukey else "pass",
             "review_fingerprint": fp_str,
         }
@@ -289,7 +298,7 @@ def test_real_upstream_parallel_prepare_sorting_stim_highk_and_recuration_refres
     # WITHOUT refreshing `sorted_unit_spikes.parquet`, `freeze_canonical_bundle` REFUSES the stale spike table!
     csv_keep_all = tmp_path / "review_keep_all.csv"
     pd.DataFrame(
-        [{"unit_key": str(r["unit_key"]), "manual_decision": "pass", "review_fingerprint": fp_str} for _, r in rev_index.iterrows()]
+        [{**reviewed_row(r), "manual_decision": "pass", "review_fingerprint": fp_str} for _, r in rev_index.iterrows()]
     ).to_csv(csv_keep_all, index=False)
     assert (
         runner.invoke(
@@ -537,7 +546,9 @@ def test_multiarm_cohort_compare_zero_exposure_methods_states_and_fold_scaler(tm
     freeze_canonical_bundle(deriv, sorter="kilosort4", ignore_manual_curation=False)
     res_cc = run_standard_recipe(deriv, "cohort-compare", minimum_n_for_test=4)
     m_full = build_methods_draft(deriv)
-    assert "Every candidate single unit underwent mandatory, SHA-256 hash-bound human waveform inspection" in m_full
+    # The legacy fixture has no record of whether stale metrics were allowed.
+    assert "Review-to-source binding requires verification" in m_full
+    assert "SHA-256 hash-bound human waveform inspection" not in m_full
 
     # Verify Finding #7: `cohort-compare` matched all 3 SNI treatment arms (4 animals each) against SNI Vehicle (4 animals, NOT 8!)
     assert res_cc["vehicle_did_executed"] is True

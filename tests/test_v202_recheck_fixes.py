@@ -186,6 +186,7 @@ def test_empty_bad_intervals_schema_freezes_and_partial_scan_is_blocked(tmp_path
             }
         ]
     )
+    wb["Phases"]["confirm_status"] = "confirmed"
     write_excel_workbook(sheet, wb)
 
     res_pre = runner.invoke(app, ["precheck", str(proj)])

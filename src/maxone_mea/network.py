@@ -77,12 +77,19 @@ def _split_macro_and_micro_bad(
 
 
 def _time_bin_edges(start: float, stop: float, bin_s: float) -> np.ndarray:
-    edges = np.arange(start, stop, bin_s, dtype=float)
-    if len(edges) == 0 or not np.isclose(edges[0], start):
-        edges = np.insert(edges, 0, start)
-    if edges[-1] < stop and not np.isclose(edges[-1], stop):
-        edges = np.append(edges, stop)
-    return edges
+    if not np.isfinite(bin_s) or bin_s <= 0:
+        raise ValueError("Network bin_s must be finite and positive.")
+    if stop <= start:
+        return np.asarray([start], dtype=float)
+    # At 7,200 s the default np.isclose tolerance exceeds a full 50 ms
+    # bin. Build from integer offsets to avoid accumulating a rounded step.
+    n = int(np.floor((stop - start) / bin_s))
+    edges = start + np.arange(n + 1, dtype=float) * bin_s
+    tol = 8 * np.finfo(float).eps * max(1.0, abs(start), abs(stop))
+    if n and abs(edges[-1] - stop) <= tol:
+        edges[-1] = stop
+        return edges
+    return np.append(edges, stop)
 
 
 def _drop_partial_trailing_bin(edges: np.ndarray, bin_s: float) -> np.ndarray:
@@ -154,9 +161,12 @@ if _njit is not None:
         j = 0
         for i in range(na):
             t = source[i]
-            while j < nb and target[j] < t - dt:
+            # Inclusive endpoints: allow rounding of two absolute timestamps
+            # and their difference, never a scientifically meaningful extra lag.
+            limit = dt + 4.0 * np.finfo(np.float64).eps * max(1.0, abs(t), abs(dt))
+            while j < nb and t - target[j] > limit:
                 j += 1
-            if j < nb and target[j] <= t + dt:
+            if j < nb and target[j] - t <= limit:
                 count += 1
         return count
 
@@ -211,7 +221,8 @@ def _proportion_close(source: np.ndarray, target: np.ndarray, dt: float) -> floa
     has_right = indices < len(t_sorted)
     left[has_left] = np.abs(source[has_left] - t_sorted[indices[has_left] - 1])
     right[has_right] = np.abs(source[has_right] - t_sorted[indices[has_right]])
-    return float(np.mean(np.minimum(left, right) <= dt))
+    limit = dt + 4.0 * np.finfo(np.float64).eps * np.maximum(max(1.0, abs(dt)), np.abs(source))
+    return float(np.mean(np.minimum(left, right) <= limit))
 
 
 def sttc(
@@ -654,7 +665,9 @@ def detect_network_bursts(
                 continue
             within = ev_spikes.loc[
                 (ev_spikes["time_s"] >= valid_start)
-                & (ev_spikes["time_s"] < valid_stop)
+                # np.histogram closes its final bin. Exclude spikes exactly
+                # at the start of a discarded partial bin before counting.
+                & (ev_spikes["time_s"] < edges[-1])
             ]
             times_arr = within["time_s"].to_numpy(float)
             if len(micro_starts):

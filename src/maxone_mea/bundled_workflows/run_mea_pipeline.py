@@ -1597,7 +1597,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     "# MANUAL REVIEW GATE: the stages below run only after every "
                     f"recording has an applied, current review ({page}; "
-                    "a click excludes a unit, an untouched unit is retained).",
+                    "record a decision for each unit and enter your reviewer name).",
                     flush=True,
                 )
             else:
@@ -1610,8 +1610,8 @@ def main(argv: list[str] | None = None) -> int:
                         "Manual SUA review is pending:\n"
                         + "\n".join(f"  {item}" for item in pending)
                         + generate_hint
-                        + f"\n1. Open {page} and look at every unit: a click marks "
-                        "it excluded, an untouched unit is retained.\n"
+                        + f"\n1. Open {page} and explicitly retain or exclude every "
+                        "unit. Enter your reviewer name. P finds remaining pending cards.\n"
                         "2. Download the CSV from the page and apply it (omit "
                         "--browser-csv only when the page lists no unit at all):\n"
                         f"     {apply_hint}\n"

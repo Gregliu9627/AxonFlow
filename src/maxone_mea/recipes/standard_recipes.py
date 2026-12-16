@@ -131,6 +131,7 @@ def _save_trajectory_svg(
     group_col: str = "group",
     x_order: Sequence[str] | None = None,
     stats_df: pd.DataFrame | None = None,
+    reference_labels: Sequence[str] | None = None,
 ) -> list[str]:
     """Render 2-panel 300-DPI publication SVG + PNG trajectories via `maxone_mea.downstream.plotting`."""
     from ..downstream.plotting import plot_paired_trajectory_and_shift_panel
@@ -146,6 +147,7 @@ def _save_trajectory_svg(
         group_col=group_col,
         x_order=x_order,
         stats_df=stats_df,
+        reference_labels=reference_labels,
     )
 
 
@@ -323,6 +325,10 @@ def _run_washin_washout(
         tuple(grp["phase"].astype(str).tolist())
         for _, grp in ev_sorted.groupby("recording_id", sort=False)
     ]
+    # Map arm-specific names to a shared role only if each role occurs
+    # once per recording. A dose ladder must preserve compound and order.
+    if ev_sorted.duplicated(["recording_id", "phase"]).any():
+        raise ValueError("Repeated phase names require distinct phase labels per dose and washout.")
     use_semantic_stages = len(set(per_rec_phases)) > 1
     if use_semantic_stages:
         sem_labels: list[str] = []
@@ -341,6 +347,9 @@ def _run_washin_washout(
                 sem_labels.append("drug")
         unit_df = unit_df.copy()
         unit_df["semantic_stage"] = sem_labels
+        repeated = unit_df[["recording_id", "event_id", "semantic_stage"]].drop_duplicates()
+        use_semantic_stages = not repeated.duplicated(["recording_id", "semantic_stage"]).any()
+    if use_semantic_stages:
         agg_label_col = "semantic_stage"
         phases_ordered = [
             s for s in ("settle", "baseline", "drug", "washout", "viability_positive_control")
@@ -418,8 +427,24 @@ def _run_washin_washout(
         for other_p in phases_ordered:
             if other_p != base_p:
                 contrasts.append((base_p, other_p))
-        if post_p is not None and wash_p is not None and wash_p != post_p:
-            contrasts.append((post_p, wash_p))
+        if use_semantic_stages:
+            if post_p in post_candidates and wash_p is not None:
+                contrasts.append((post_p, wash_p))
+        else:
+            # Link each washout only to the immediately preceding dose on
+            # the same recording. Chronological order across arms is meaningless.
+            contrasts = []
+            for _, ev_rec in ev_sorted.groupby("recording_id", sort=False):
+                seq = ev_rec["phase"].astype(str).tolist()
+                baseline = next((p for p in seq if p in anchor_base_phases), None)
+                if baseline is None:
+                    continue
+                for prev, cur in zip(seq, seq[1:]):
+                    if cur != baseline and cur not in settle_phases:
+                        contrasts.append((baseline, cur))
+                    if cur in washout_phases and prev in post_candidates:
+                        contrasts.append((prev, cur))
+            contrasts = list(dict.fromkeys(contrasts))
 
     strat_cols = [
         c
@@ -456,39 +481,41 @@ def _run_washin_washout(
     did_executed = False
     if "treatment_arm" in subj_df.columns and post_p is not None:
         did_parts: list[pd.DataFrame] = []
-        for grp_name, grp_sub in subj_df.groupby("group", sort=True, observed=True):
-            arms = sorted(grp_sub["treatment_arm"].astype(str).unique())
-            if str(vehicle_arm) not in arms:
-                continue
-            if not {base_p, post_p} <= set(grp_sub["analysis_label"].astype(str)):
-                continue
-            for t_arm in [a for a in arms if a != str(vehicle_arm)]:
-                arm_pair_sub = grp_sub.loc[
-                    grp_sub["treatment_arm"].astype(str).isin({str(vehicle_arm), str(t_arm)})
-                ]
-                pair_pre_u = set(
-                    arm_pair_sub.loc[arm_pair_sub["analysis_label"].astype(str) == base_p, "inference_unit_id"].astype(str)
-                )
-                pair_post_u = set(
-                    arm_pair_sub.loc[arm_pair_sub["analysis_label"].astype(str) == post_p, "inference_unit_id"].astype(str)
-                )
-                if not (pair_pre_u & pair_post_u):
+        for post_p in post_candidates:
+            for grp_name, grp_sub in subj_df.groupby("group", sort=True, observed=True):
+                arms = sorted(grp_sub["treatment_arm"].astype(str).unique())
+                if str(vehicle_arm) not in arms:
                     continue
-                did_tbl = engine.difference_in_differences(
-                    grp_sub,
-                    pre_label=base_p,
-                    post_label=post_p,
-                    vehicle_arm=str(vehicle_arm),
-                    treatment_arm=t_arm,
-                    endpoints=(
-                        "firing_rate_hz",
-                        "firing_rate_hz_log2fc_vs_baseline",
-                        "burst_rate_per_min",
-                        "active_entity_fraction",
-                    ),
-                )
-                did_tbl.insert(0, "group", str(grp_name))
-                did_parts.append(did_tbl)
+                if not {base_p, post_p} <= set(grp_sub["analysis_label"].astype(str)):
+                    continue
+                for t_arm in [a for a in arms if a != str(vehicle_arm)]:
+                    arm_pair_sub = grp_sub.loc[
+                        grp_sub["treatment_arm"].astype(str).isin({str(vehicle_arm), str(t_arm)})
+                    ]
+                    pair_pre_u = set(
+                        arm_pair_sub.loc[arm_pair_sub["analysis_label"].astype(str) == base_p, "inference_unit_id"].astype(str)
+                    )
+                    pair_post_u = set(
+                        arm_pair_sub.loc[arm_pair_sub["analysis_label"].astype(str) == post_p, "inference_unit_id"].astype(str)
+                    )
+                    matched = arm_pair_sub["inference_unit_id"].astype(str).isin(pair_pre_u & pair_post_u)
+                    if arm_pair_sub.loc[matched, "treatment_arm"].nunique() != 2:
+                        continue
+                    did_tbl = engine.difference_in_differences(
+                        grp_sub,
+                        pre_label=base_p,
+                        post_label=post_p,
+                        vehicle_arm=str(vehicle_arm),
+                        treatment_arm=t_arm,
+                        endpoints=(
+                            "firing_rate_hz",
+                            "firing_rate_hz_log2fc_vs_baseline",
+                            "burst_rate_per_min",
+                            "active_entity_fraction",
+                        ),
+                    )
+                    did_tbl.insert(0, "group", str(grp_name))
+                    did_parts.append(did_tbl)
         if did_parts:
             did_all = pd.concat(did_parts, ignore_index=True)
             did_all = _bh_adjust_by_tier(did_all)
@@ -513,6 +540,7 @@ def _run_washin_washout(
         title="Wash-in / Washout Subject Trajectories",
         y_label="Detrended log2FC vs Baseline" if detrend_applied else "log2FC vs Baseline (descriptive if n < 6)",
         x_order=phases_ordered,
+        reference_labels=sorted(anchor_base_phases | settle_phases),
     )
     out_summary: dict[str, Any] = {
         "recipe": "washin-washout",
@@ -602,6 +630,8 @@ def _run_dose_response(
     subj_df = engine.aggregate_to_inference_units(unit_df, label_column="phase")
 
     ev_with_phase_dr = _events_with_phase(bundle.events)
+    if ev_with_phase_dr.duplicated(["recording_id", "phase"]).any():
+        raise ValueError("Repeated phase names require distinct phase labels per dose and washout.")
     ev_sorted = ev_with_phase_dr.sort_values("start_s")
     phases_ordered = list(dict.fromkeys(ev_sorted["phase"].astype(str)))
     strat_cols = [
@@ -665,7 +695,7 @@ def _run_dose_response(
             | stats_df["comparison"].astype(str).isin(viab_dose_phases)
         )
         stats_df = _bh_adjust_by_tier(stats_df, viability_mask=viab_m)
-    dose_phases = [p for p in phases_ordered if p not in non_dose_phases]
+    dose_phases = [p for p in phases_ordered if p not in non_dose_phases | viab_dose_phases]
 
     # Per-subject Spearman monotonic dose trend on log2FC across baseline + escalating dose levels only
     trend_rows: list[dict[str, Any]] = []
@@ -924,12 +954,12 @@ def _run_dose_response(
     figs = _save_trajectory_svg(
         out_dir,
         "dose_response_curve",
-        subj_df,
+        subj_df.loc[subj_df["analysis_label"].isin(dose_phases)],
         x_col="analysis_label",
         y_col="firing_rate_hz_log2fc_vs_baseline",
-        title="Cumulative Dose-Response Curve",
+        title="Dose Response by Exposure",
         y_label="Firing Rate log2FC vs Baseline",
-        x_order=phases_ordered,
+        x_order=dose_phases,
     )
     return {
         "recipe": "dose-response",

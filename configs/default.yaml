@@ -546,13 +546,22 @@ network:
   descriptive_edge_threshold: 0.05
 
 # Human-in-the-loop spike waveform review (export-waveform-review /
-# apply-waveform-curation). Unmarked units pass by default; only units the
-# reviewer marks in the page are deleted.
+# apply-waveform-curation). New reviews start pending and require a reviewer
+# name plus an explicit retain or exclude decision for each candidate.
 waveform_review:
   primary_tiers: [SUA_strict, SUA_lenient]
   max_spikes_per_unit: 500
   snippet_quantile_low: 0.10
   snippet_quantile_high: 0.90
+  # Diagnostic overlays and prompts only. Never change tiers or decisions.
+  example_count: 12
+  native_compare_count: 64  # 0 disables pre-AP readback
+  duration_warn_s: 300
+  offset_warn_ms: 0.25
+  neighbor_radius_um: 50
+  lag_search_ms: 2.5
+  lag_tolerance_ms: 0.2
+  lag_warn_fraction: 0.20
 
 # LFP branch. Runs ONLY on recordings with a continuous stream and a low
 # hardware high-pass filter. The gate reads the recording's actual hardware HPF:
@@ -649,6 +658,8 @@ lfp:
   filter_margin_ms: 2000.0
   # Bounded memory: read at most this many seconds of a valid window at once.
   psd_chunk_s: 60.0
+  # Per-run identical-window reuse only. Zero disables this in-memory cache.
+  exact_window_cache_mib: 640
   welch_segment_s: 4.0
   welch_overlap: 0.5
   min_window_s: 4.0

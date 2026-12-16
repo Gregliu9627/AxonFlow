@@ -190,6 +190,7 @@ def test_mea_cli_precheck_four_recipes_html_reports_and_safe_clean(tmp_path: Pat
             {"recording_id": "002", "train_id": "t2", "stim_type": "electrical", "pulse_time_s": pd.NA, "start_time": "12", "stop_time": "18", "frequency_hz": 1.0, "n_pulses": 5, "blank_before_ms": 0.2, "blank_after_ms": 1.5},
         ]
     )
+    wb["Phases"]["confirm_status"] = "confirmed"
     write_excel_workbook(sheet_path, wb)
 
     pre_res = runner.invoke(app, ["precheck", str(proj)])

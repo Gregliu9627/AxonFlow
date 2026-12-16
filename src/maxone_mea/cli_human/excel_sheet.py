@@ -37,6 +37,10 @@ import yaml
 from ..config import bundled_config_path, load_config, resolve_config_path
 from ..contracts import read_table, validate_analysis_contracts
 from ..io import (
+    AmbiguousMaxwellSelection,
+    LEGACY_FS,
+    _legacy_mapping,
+    _legacy_maxone,
     _as_bool,
     _discover_maxwell_datastore,
     _open_h5_read,
@@ -661,6 +665,16 @@ def _measure_h5_quick(
             spike_only = False
             for seg_path in parts:
                 with _open_h5_read(seg_path) as handle:
+                    if _legacy_maxone(handle):
+                        mapping = _legacy_mapping(handle, well_id, rec_name)
+                        seg_ch, seg_fs = len(mapping), LEGACY_FS
+                        if n_ch is not None and (seg_ch != n_ch or fs != seg_fs):
+                            raise ValueError("Multi-H5 channel count or sampling rate mismatch")
+                        n_ch, fs = seg_ch, seg_fs
+                        hpf = float(_scalar(handle["settings/hpf"]))
+                        total_frames += handle["sig"].shape[1]
+                        total_events += len(handle["bits"]) if "bits" in handle else 0
+                        continue
                     ds = _discover_maxwell_datastore(handle, well=well_id, rec=rec_name)
                     base = handle[ds]
                     raw = base["groups/routed/raw"]
@@ -702,6 +716,8 @@ def _measure_h5_quick(
                     "events_in_h5": int(total_events),
                     "estimated_cache_gib": round(est_gib, 3),
                 }
+        except AmbiguousMaxwellSelection:
+            raise
         except Exception:
             pass
     rec = load_recording(joined_path, reader=reader, reader_kwargs=reader_kwargs)
@@ -766,8 +782,15 @@ def _try_infer_phase_rows_from_name(
     """Pre-populate Phases from a `<0>_<cond>_<min>_<dose cond>...` folder/file schedule if present."""
     m = _SCHEDULE_START_RE.search(str(name_hint or "").strip())
     if not m:
-        return None
-    sched = m.group(1)
+        # Some exports omit only the leading zero. Accept a named medium
+        # followed by a timed switch, never an arbitrary numeric prefix.
+        m = re.search(r"(?i)(?:^|[\s_-])((?:acsf|vehicle|veh|pbs|saline|buffer)_\d+(?:\.\d+)?_.+)$",
+                      str(name_hint or "").strip())
+        if not m:
+            return None
+        sched = "0_" + m.group(1)
+    else:
+        sched = m.group(1)
     # Split on `_<number>_` boundaries while keeping the leading `0`
     parts = re.split(r"_(\d+(?:\.\d+)?)_", "_" + sched)
     # Expected layout: ['', '0', seg0, '15', seg1, '30', seg2, ...]
@@ -951,6 +974,8 @@ def init_experiment_project(
     for idx, h5_file in enumerate(h5_files, start=1):
         try:
             info = _measure_h5_quick(h5_file, reader=cfg_reader, reader_kwargs=cfg_reader_kwargs)
+        except AmbiguousMaxwellSelection:
+            raise
         except Exception as exc:
             warnings.warn(
                 f"Skipping unreadable/non-MEA HDF5 file {h5_file}: {exc}",
@@ -973,6 +998,7 @@ def init_experiment_project(
                 "group": "Group_A",
                 "treatment_arm": "Drug",
                 "duration_s": info["duration_s"],
+                "sampling_rate_hz": info["sampling_rate_hz"],
                 "hpf_hz": info["hpf_hz"],
                 "lfp_eligible": info["lfp_eligible"],
                 "estimated_cache_gib": info["estimated_cache_gib"],
@@ -985,11 +1011,22 @@ def init_experiment_project(
         ) or _try_infer_phase_rows_from_name(
             h5_file.parent.name, rec_id, float(info["duration_s"])
         )
-        phase_rows.extend(
-            inferred_phases
-            if inferred_phases is not None
-            else _default_phase_rows_for_recording(rec_id, float(info["duration_s"]), protocol_template)
+        # Baseline-only recordings must not acquire an example drug event.
+        baseline_only = bool(re.search(r"(?i)(?:^|[ _-])baseline(?:$|[ _.-])", h5_file.stem + " " + h5_file.parent.name))
+        phases = inferred_phases or _default_phase_rows_for_recording(
+            rec_id, float(info["duration_s"]), "cohort-compare" if baseline_only else protocol_template
         )
+        source = "filename" if inferred_phases else "template"
+        drug_names = sorted({p["condition"] for p in phases if p["role"] == "drug"})
+        note = "Check initial settling and switch times against the lab log."
+        if source == "template":
+            note += " Replace examples with the actual protocol."
+        elif len(drug_names) > 1:
+            note += " Verify distinct compounds or spelling variants: " + ", ".join(drug_names)
+        if any(p["role"] == "drug" and not p["concentration_uM"] for p in phases):
+            note += " Verify missing or zero concentration."
+        for phase in phases:
+            phase_rows.append(dict(phase, phase_source=source, confirm_status="pending", review_note=note))
 
     if not rec_rows:
         raise ValueError(
@@ -1112,9 +1149,11 @@ def compile_experiment_sheet(
         h5_parts_by_rec[rec_id] = r_parts
 
         hpf_val: float | None = None
+        measured_fs = None
         if all(p.exists() for p in r_parts):
             measured = _measure_h5_quick(joined_r_path, reader=reader, reader_kwargs=reader_kwargs)
             dur_s = float(measured["duration_s"])
+            measured_fs = measured.get("sampling_rate_hz")
             if measured.get("hpf_hz") is not None and np.isfinite(float(measured["hpf_hz"])):
                 hpf_val = float(measured["hpf_hz"])
         elif _clean_str(row.get("duration_s")):
@@ -1157,6 +1196,8 @@ def compile_experiment_sheet(
         }
         if hpf_val is not None:
             rec_entry["hpf_hz"] = hpf_val
+        if measured_fs is not None:
+            rec_entry["sampling_rate_hz"] = float(measured_fs)
         rec_records.append(rec_entry)
 
     recordings_df = pd.DataFrame(rec_records)
@@ -1224,6 +1265,10 @@ def compile_experiment_sheet(
                 if conc_um_txt
                 else (float(conc_nm_txt) if conc_nm_txt else np.nan)
             )
+            source_kind = _clean_str(p_row.get("phase_source"), default="worksheet")
+            status = _clean_str(p_row.get("confirm_status"), default="pending").lower()
+            if status not in {"pending", "confirmed"}:
+                raise ValueError(f"{rec_id}/{ev_id}: Phases.confirm_status must be pending or confirmed")
             event_records.append(
                 {
                     "recording_id": rec_id,
@@ -1240,7 +1285,8 @@ def compile_experiment_sheet(
                     "stop_s": stop_s,
                     "source": f"experiment_sheet:{src}",
                     "semantics": "explicit_half_open_intervals_seconds",
-                    "confirm_status": "confirmed",
+                    "phase_source": source_kind,
+                    "confirm_status": status,
                 }
             )
 

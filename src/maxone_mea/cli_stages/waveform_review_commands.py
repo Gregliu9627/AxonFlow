@@ -11,6 +11,8 @@ import pandas as pd
 import typer
 
 from ..config import load_config
+from ..contracts import read_table
+from ..waveform_review import REVIEW_SCHEMA
 from ..paths import (
     AUTOMATIC_METRICS_NAME,
     CURATED_METRICS_NAME,
@@ -21,12 +23,13 @@ from ..paths import (
     run_manifest_path,
     stage_dir,
 )
-from ..provenance import full_sha256, read_run_manifest, write_run_manifest
+from ..provenance import full_sha256, input_fingerprint, read_run_manifest, write_run_manifest
 from .common import (
     DEFAULT_CONFIG_PATH,
     ConfigOption,
     _mkdir,
     _resolve_effective_channel_qc_path,
+    _resolve_pulses_path,
 )
 
 
@@ -145,6 +148,41 @@ def _collect_recording_review_payload(
             )
         except Exception:
             footprints = {}
+        from ..review_evidence import build_evidence
+        from ..review_qc import native_recording
+
+        bad_path = qc_dir.parent / "artifacts" / "bad_intervals.parquet"
+        # Reuse the postprocessing estimator and thresholds, even when the
+        # reviewer only supplies the default export configuration.
+        manifest_path = run_manifest_path(sua_dir)
+        manifest = read_run_manifest(manifest_path) or {}
+        saved = manifest.get("config") or {}
+        if manifest_path.is_file():
+            inputs.append(manifest_path)
+        review_config = cfg.get("waveform_review", {})
+        prepared = qc_dir.parent / "prepared_ap"
+        # A cache regenerated after sorting may still have the same geometry
+        # and duration. Do not mix that data into a historical analyzer.
+        for source, expected in (manifest.get("input_fingerprints") or {}).items():
+            name = Path(source).name
+            if name in ("recording.dat", "recording_metadata.json") and (prepared / name).is_file():
+                if expected.get("kind") == "file" and input_fingerprint(prepared / name) != expected:
+                    raise typer.BadParameter(f"{prepared / name} changed since postprocessing")
+        native = None
+        if review_config.get("native_compare_count", 64):
+            native = native_recording(prepared, analyzer_obj)
+            if native is not None:
+                inputs.extend([prepared / "recording_metadata.json", prepared / "recording.dat"])
+        pulse_path = _resolve_pulses_path(None, bad_intervals_path=bad_path, output_dir=sua_dir)
+        inputs.extend(p for p in (dup_path, bad_path, pulse_path) if p is not None and p.is_file())
+        evidence = build_evidence(
+            analyzer_obj, units, dup_pairs,
+            read_table(bad_path) if bad_path.is_file() else None,
+            read_table(pulse_path) if pulse_path else None,
+            saved.get("postprocessing", cfg.get("postprocessing", {})),
+            review_config=review_config, curation=saved.get("curation", cfg.get("curation", {})),
+            native=native,
+        )
         analyzer_recording_id = str(units["recording_id"].iloc[0])
         source_metrics_hashes[analyzer_recording_id] = quality_sha256
         reviewable_counts[analyzer_recording_id] = int(len(units))
@@ -161,11 +199,14 @@ def _collect_recording_review_payload(
             )
             if str(unit_id) in footprints:
                 summary["footprint"] = footprints[str(unit_id)]
+            summary["evidence"] = evidence.get(str(unit_id), {})
+            summary["source"] = quality_sha256
+            summary["band"] = [quantile_low * 100, quantile_high * 100]
             summaries[key] = summary
             n_samples = len(summary["mean"])
             if analyzer_fs is not None and analyzer_fs > 0:
                 dt_ms = 1000.0 / analyzer_fs
-                nbefore = int(round(ms_before * analyzer_fs / 1000.0))
+                nbefore = int(getattr(analyzer_obj.get_extension("waveforms"), "nbefore", round(ms_before * analyzer_fs / 1000.0)))
                 time_axes[key] = (np.arange(n_samples, dtype=float) - nbefore) * dt_ms
             else:
                 dt_ms = (ms_before + ms_after) / max(1, n_samples)
@@ -245,6 +286,15 @@ def export_waveform_review_command(
         ordered["n_review_waveforms"] = [int(summaries[key]["n_waveforms"]) for key in ordered["unit_key"]]
         index = build_review_index(ordered)
         payload = build_units_payload(ordered, summaries, time_ms=time_axes)
+        # Keep legacy SI columns intact. Explicitly distinguish the SNR
+        # shown on each card from the estimator on its display channel.
+        index["review_snr"] = [u["snr"] for u in payload]
+        index["review_snr_basis"] = [u["snr_basis"] for u in payload]
+        for field in ("snr_channel", "display_snr", "channel_diff", "valid_s", "floor_hz",
+                      "count_limited", "trough_ms", "sampled_n", "native_n"):
+            index["review_" + field] = [u["ev"].get(field) for u in payload]
+        for field in ("peer", "lag_ms", "hits", "n", "control", "alert"):
+            index["review_timing_" + field] = [u["ev"].get("timing", {}).get(field) for u in payload]
     else:
         ordered = pd.DataFrame(columns=["recording_id", "unit_key"])
         index = pd.DataFrame(columns=REVIEW_INDEX_COLUMNS)
@@ -252,12 +302,13 @@ def export_waveform_review_command(
 
     review_fingerprint = payload_fingerprint(payload)
     index["review_fingerprint"] = review_fingerprint
+    index["review_schema"] = REVIEW_SCHEMA
     index[SOURCE_METRICS_HASH_COLUMN] = index["recording_id"].astype(str).map(source_metrics_hashes)
 
     html_path = output_dir / "spike_waveform_review.html"
     index_path = output_dir / "waveform_review_index.csv"
     units_path = output_dir / "units.json"
-    html_path.write_text(render_review_html(payload, review_fingerprint=review_fingerprint), encoding="utf-8")
+    html_path.write_text(render_review_html(payload, review_fingerprint=review_fingerprint, recordings=reviewable_counts), encoding="utf-8")
     index.to_csv(index_path, index=False)
     pd.DataFrame(
         {
@@ -282,7 +333,8 @@ def export_waveform_review_command(
             "scope": "all_units" if all_units else "primary_sua_tiers",
             "primary_tiers": primary_tiers,
             "review_order": "duplicate_candidates, invalid waveform metrics, tier, ascending SNR",
-            "default_semantics": "unmarked units pass; marked units are deleted",
+            "review_schema": REVIEW_SCHEMA,
+            "default_semantics": "pending until explicitly retained or excluded",
             "review_numbers_are_stable": False,
             "review_fingerprint": review_fingerprint,
             "source_metrics_sha256": source_metrics_hashes,
@@ -330,6 +382,8 @@ def _apply_curation_to_recordings(
         stale_metrics_override_used |= bool(metrics_audit["stale_metrics_override"])
         curated = curate_quality_metrics(metrics, decisions, primary_tiers=primary_tiers)
         curated[SOURCE_METRICS_HASH_COLUMN] = metrics_audit["current_metrics_sha256"]
+        # Preserve original review provenance even if the sidecar is moved.
+        curated["review_stale_metrics_override"] = bool(metrics_audit["stale_metrics_override"])
         curated_path = sua_dir / CURATED_METRICS_NAME
         exports.append((curated_path, curated))
         per_recording[recording_id] = {
@@ -396,7 +450,7 @@ def apply_waveform_curation_command(
             "--numbers-file",
             exists=True,
             readable=True,
-            help="Plain list of review numbers copied from the page (fallback).",
+            help="Legacy indices only. List of excluded review numbers.",
         ),
     ] = None,
     review_fingerprint: Annotated[
@@ -425,7 +479,7 @@ def apply_waveform_curation_command(
     ] = False,
     config: ConfigOption = DEFAULT_CONFIG_PATH,
 ) -> None:
-    """Apply a completed waveform review; unmarked units pass, marked ones are dropped."""
+    """Apply decisions from the matching completed waveform review."""
     from ..waveform_review import (
         DECISION_DELETE,
         REVIEW_RECORDINGS_NAME,
@@ -456,8 +510,8 @@ def apply_waveform_curation_command(
     )
     if browser_csv is None and numbers_file is None and len(index):
         raise typer.BadParameter(
-            "Pass exactly one of --browser-csv or --numbers-file (a decisions "
-            "file may only be omitted when the review page lists no unit)"
+            "Pass --browser-csv (legacy indices also accept --numbers-file). A decisions "
+            "file may only be omitted when the review page lists no unit."
         )
     recordings_path = review_dir / REVIEW_RECORDINGS_NAME
     binding = index.reindex(columns=["recording_id", SOURCE_METRICS_HASH_COLUMN]).dropna()
@@ -525,7 +579,9 @@ def apply_waveform_curation_command(
             "stale_metrics_override": stale_metrics_override_used,
             "n_reviewed_units": int(len(decisions)),
             "n_deleted_units": int(len(drops)),
-            "default_semantics": "unmarked units pass; marked units are deleted",
+            "review_schema": export_manifest.get("extra", {}).get("review_schema", "legacy"),
+            "reviewer": str(decisions["reviewer"].iloc[0]) if len(decisions) and "reviewer" in decisions else None,
+            "default_semantics": export_manifest.get("extra", {}).get("default_semantics", "legacy"),
             "preservation_policy": (
                 "automated tiers frozen as automated_quality_tier[_enhanced]; "
                 "unit_quality_metrics.parquet is never modified"

@@ -6,7 +6,11 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .io import _discover_maxwell_datastore, _open_h5_read, inspect_maxwell_h5, read_mapping, split_recording_paths
+from .io import (
+    _LegacyFrameClock, _legacy_maxone,
+    _discover_maxwell_datastore, _open_h5_read, _stored_sample_indices,
+    _validated_frame_runs, inspect_maxwell_h5, read_mapping, split_recording_paths,
+)
 from .intervals import (
     bad_for_recording,
     mask_times_to_intervals,
@@ -19,17 +23,28 @@ from .intervals import (
 
 
 def _assign_conditions(times_s: np.ndarray, events: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Assign half-open windows without expanding a pandas index per detection."""
+    conditions = np.empty(len(times_s), dtype=object)
+    event_ids = np.empty(len(times_s), dtype=object)
+    if events.empty or not len(times_s):
+        conditions.fill("UNASSIGNED")
+        event_ids.fill("UNASSIGNED")
+        return conditions, event_ids
     events = events.sort_values("start_s").reset_index(drop=True)
     starts = events["start_s"].to_numpy(float)
     stops = events["stop_s"].to_numpy(float)
-    index = np.searchsorted(starts, times_s, side="right") - 1
-    valid = (index >= 0) & (index < len(events))
-    valid &= times_s < stops[np.clip(index, 0, len(events) - 1)]
-    conditions = np.full(len(times_s), "UNASSIGNED", dtype=object)
-    event_ids = np.full(len(times_s), "UNASSIGNED", dtype=object)
-    if np.any(valid):
-        conditions[valid] = events.loc[index[valid], "condition"].to_numpy()
-        event_ids[valid] = events.loc[index[valid], "event_id"].to_numpy()
+    # Share label objects across spikes. Index -1 denotes the final sentinel
+    # for pre-window times, gaps, non-finite times and the last stop itself.
+    labels = np.append(events["condition"].to_numpy(dtype=object), "UNASSIGNED")
+    ids = np.append(events["event_id"].to_numpy(dtype=object), "UNASSIGNED")
+    block_size = 250_000
+    for offset in range(0, len(times_s), block_size):
+        block = slice(offset, offset + block_size)
+        t = times_s[block]
+        index = np.searchsorted(starts, t, side="right") - 1
+        index[~(t < stops[index])] = -1
+        conditions[block] = labels[index]
+        event_ids[block] = ids[index]
     return conditions, event_ids
 
 
@@ -140,6 +155,9 @@ def export_vendor_spikes(
             remappable_via_frame_nos = False
             break
         with _open_h5_read(seg_path) as handle:
+            if _legacy_maxone(handle):
+                # Both clock words were validated across the full /sig during inspection.
+                continue
             datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
             fn_path = f"{datastore}/groups/routed/frame_nos"
             if fn_path not in handle or len(handle[fn_path]) != int(seg_info.n_frames):
@@ -187,15 +205,17 @@ def export_vendor_spikes(
     frame_offset = 0
     for seg_path, seg_info in zip(parts, seg_infos):
         if seg_info.has_vendor_spikes:
-            has_drops = (seg_info.raw_frame_stop_exclusive - seg_info.raw_frame_start) != seg_info.n_frames
             with _open_h5_read(seg_path) as handle:
-                datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
-                dataset = handle[f"{datastore}/spikes"]
-                frame_nos = (
-                    np.asarray(handle[f"{datastore}/groups/routed/frame_nos"][:], dtype=np.int64)
-                    if has_drops and len(dataset) > 0 and f"{datastore}/groups/routed/frame_nos" in handle
-                    else None
-                )
+                if _legacy_maxone(handle):
+                    dataset = handle["proc0/spikeTimes"]
+                    clock = _LegacyFrameClock(handle["sig"])
+                else:
+                    datastore = _discover_maxwell_datastore(handle, well=well, rec=rec)
+                    dataset = handle[f"{datastore}/spikes"]
+                    clock = handle[f"{datastore}/groups/routed/frame_nos"]
+                # A repeated frame plus a gap may cancel at the endpoints.
+                # Use the validated interior clock even when the span agrees.
+                runs = _validated_frame_runs(clock)
                 for start in range(0, len(dataset), block_size):
                     data = dataset[start : min(start + block_size, len(dataset))]
                     frames = data["frameno"].astype(np.int64)
@@ -206,14 +226,9 @@ def export_vendor_spikes(
                     frames = frames[keep]
                     channels = data["channel"][keep].astype(int)
                     on_dropped_frame = np.zeros(len(frames), dtype=bool)
-                    if frame_nos is not None and len(frame_nos) > 0:
+                    if len(runs) > 1:
                         frame_nos_remapped = True
-                        sample_idx = np.clip(
-                            np.searchsorted(frame_nos, frames, side="left"),
-                            0,
-                            seg_info.n_frames - 1,
-                        )
-                        on_dropped_frame = frame_nos[sample_idx] != frames
+                        sample_idx, on_dropped_frame = _stored_sample_indices(runs, seg_info.n_frames, frames)
                         n_spikes_on_dropped_frames += int(np.count_nonzero(on_dropped_frame))
                         rel_frames = frame_offset + sample_idx
                         times_s = time_offset_s + sample_idx.astype(float) / seg_info.sampling_rate_hz

@@ -592,9 +592,14 @@ def _filter_duplicate_candidate_spikes(
                             spikes["recording_id"].astype(str), spikes["unit_id"].astype(str), strict=True
                         )
                     ]
-                    return spikes.loc[keep_mask].copy(), int(len(dup_keys)), qm_path
+                    # The metrics table includes tiers and manually deleted units
+                    # that never reached the network input. Count only removals.
+                    removed = spikes.loc[~np.asarray(keep_mask), ["recording_id", "unit_id"]]
+                    return spikes.loc[keep_mask].copy(), len(removed.drop_duplicates()), qm_path
                 dup_ids = set(dup_rows["unit_id"].astype(str))
-                return spikes.loc[~spikes["unit_id"].astype(str).isin(dup_ids)].copy(), int(len(dup_ids)), qm_path
+                spike_ids = spikes["unit_id"].astype(str)
+                removed = spike_ids.isin(dup_ids)
+                return spikes.loc[~removed].copy(), int(spike_ids[removed].nunique()), qm_path
         return spikes, 0, qm_path
     except Exception as exc:
         import warnings
