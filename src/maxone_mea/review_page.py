@@ -225,26 +225,61 @@ function reasonText(reason){
  };
  return String(reason||"").split(";").map(code=>names[code]||code).join("，");
 }
-function overlay(u,title,series,single=[]){
+function overlay(u,title,series,single=[],marks=[]){
  const shown=series.filter(([y])=>Array.isArray(y)&&y.length===u.t.length);
  if(!shown.length)return "";
- const vals=[0,...shown.flatMap(([y])=>y),...single.flat()], top=Math.max(...vals),bot=Math.min(...vals);
+ const vals=[0,...shown.flatMap(([y])=>y),...single.flat(),...marks.map(m=>m[1])], top=Math.max(...vals),bot=Math.min(...vals);
  const pad=Math.max(.01,(top-bot)*.08),t0=u.t[0],t1=u.t.at(-1);
  const x=i=>48+282*(u.t[i]-t0)/(t1-t0||1), y=v=>12+78*(top+pad-v)/(top-bot+2*pad);
  let body=line(48,y(0),330,y(0))+line(48-282*t0/(t1-t0||1),12,48-282*t0/(t1-t0||1),90,"#a8bbd0","3 3");
  const trace=(a,c,b,o)=>'<polyline fill="none" stroke="'+c+'" stroke-width="'+b+'" stroke-opacity="'+o+'" stroke-linejoin="round" points="'+curve(a,x,y)+'"/>';
  for(const a of single)body+=trace(a,"#8396ac",.85,.48);
  for(const [a,c] of shown)body+=trace(a,c,1.65,.94);
+ for(const [sample,v] of marks)body+=circle(48+282*sample/(u.t.length-1),y(v),2.8,"#be4b19");
  body+=txt(44,19,fmt(top+pad,1),"end")+txt(44,91,fmt(bot-pad,1),"end")+txt(4,53,amp(u));
  body+=txt(48,105,fmt(t0,2))+txt(330,105,fmt(t1,2)+" ms","end");
  return '<div class="qc-plot"><b>'+esc(title)+'</b>'+svg(110,body,title)+shown.map(([,c,name])=>'<span style="color:'+c+'">━ '+esc(name)+'</span>').join('　')+'</div>';
+}
+const rpText={unavailable:"去重窗口未知",insufficient:"不应期证据不足",not_supported:"不应期未达目标",supported:"不应期达到模型目标"};
+function signedEvidence(u){
+ const {signed:a,halves:h,rp:r}=u.ev;
+ let s="";
+ if(a?.asymmetry!=null){
+  const marks=a.landmarks.map((x,i)=>[x,[a.pre,-a.depth,a.post][i]]);
+  s+=overlay(u,"原极性模板 · 前峰、负谷、后峰",[[a.trace,"#185fae","按开头 "+a.base_n+" 点均值校正基线"]],[],marks);
+  s+='<p>前峰 '+fmt(a.pre)+'　负谷 '+fmt(-a.depth)+'　后峰 '+fmt(a.post)+' '+amp(u)+'。负峰半宽 '+fmt(a.half_width_ms,3)+' ms，负谷至后峰 '+fmt(a.recovery_ms,3)+' ms。</p>';
+  s+='<p>不对称度 '+fmt(a.asymmetry,3)+'，按（后峰 − 前峰）/（后峰 + 前峰）计算。橙点为 10 倍插值估计。弱峰易受基线影响，峰序本身不能认定或排除 SUA。</p>';
+ }else if(a){
+  const why={edge_peak:"峰位在窗口边缘",unresolved_trough:"负谷不完整或与基线重叠",missing_positive_peak:"采样点未见两个高于基线的正峰",peak_in_baseline:"前峰位于基线估计区间",missing_crossing:"半高交点不完整",insufficient_baseline:"有效基线不足"};
+  s+='<p>原极性不对称度不可用，'+esc(why[a.reason]||"形态证据不足")+'。</p>';
+ }
+ if(h){
+  const [n,m]=h.counts;
+  if(h.first){
+   s+=overlay(u,"按记录时间等分 · 展示通道均值",[[h.first,"#185fae","前半程 "+n+" 条"],[h.last,"#b54220","后半程 "+m+" 条"]]);
+   s+='<p>波形相关系数 '+fmt(h.correlation,3)+'。后半程 / 前半程的均值波形峰峰值比 '+fmt(h.ptp_ratio)+'。未平移或翻转波形。</p>';
+  }else s+='<p>前后半程各有 '+n+'、'+m+' 条有效片段，每半程至少需 20 条才能比较。</p>';
+ }
+ if(r){
+  s+='<p><b>'+rpText[r.status]+'</b>。';
+  if(r.status==="unavailable")s+='无法从分选记录核对去重参数，未估算上界。';
+  else{
+   s+='去重窗口 '+fmt(r.dead_ms,3)+' ms。';
+   if(r.minimum!=null)s+='有效事件 '+r.n+' 次，即使零违规也至少需要 '+r.minimum+' 次。';
+   if(r.best!=null)s+='在 '+r.windows_ms.join(" / ")+' ms 内分别有 '+r.pairs.join(" / ")+' 对。最低污染上界'+(r.upper>1?'超过 100%，无有效约束':'为 '+fmt(100*r.upper,2)+'%')+'（'+r.windows_ms[r.best]+' ms）。';
+   s+='泊松模型按窗口数校正，联合置信水平 90%，目标上界 10%。这是模型筛查，不能解释为单神经元概率。';
+  }
+  s+='</p>';
+ }
+ return s;
 }
 function qualityEvidence(u){
  const e=u.ev||{},p=e.timing, blue="#185fae",red="#b54220",green="#00746d";
  if(e.mask_unavailable)return '<p class="notice">有效时段与原质量表不一致，已停用时间重合与片段对照。</p>';
  if(e.snr_channel==null)return '<p class="notice">此记录没有附加质控证据。</p>';
  let s='<p>有效时长 '+fmt(e.valid_s,2)+' s　严格级 '+e.strict_min+' 次对应约 '+fmt(e.floor_hz,3)+' Hz。70 µm 内另有 '+e.neighbors70+' 个有效通道。</p>';
- s+='<p>模板负峰 '+fmt(e.trough_ms,3)+' ms　负峰半宽 '+fmt(u.wfok?u.width:null,3)+' ms　谷后最高电压 / 谷深 '+fmt(u.wfok?e.post_ratio:null,2)+'。'+(e.positive_dominant?'正峰占优。':'')+'</p>';
+ s+='<p>模板负峰 '+fmt(e.trough_ms,3)+' ms　谷后最高电压 / 谷深（原零线） '+fmt(u.wfok?e.post_ratio:null,2)+'。'+(e.positive_dominant?'正峰占优。':'')+'</p>';
+ s+=signedEvidence(u);
  if(e.channel_diff)s+=overlay(u,"展示与分级通道 · 全模板",[[e.main_wave,blue,"展示 "+u.ch+" · "+fmt(e.display_snr)],[e.snr_wave,red,"SNR "+e.snr_channel+" · "+fmt(u.snr)]]);
  if(e.examples){
   s+=overlay(u,"单次片段 · 灰线 "+e.examples.length+" 条",[[e.sample_mean,blue,"有效抽样均值"],[e.median,red,"中位数"]],e.examples);
@@ -268,7 +303,7 @@ function qualityEvidence(u){
 function evidence(u){
  const e=u.ev||{};
  let html='<p>隔离距离 '+fmt(u.isolation)+'　L-ratio '+fmt(u.lratio,4)+'　幅度截断 '+fmt(u.cutoff,4)+'</p>';
- html+='<p>ISI 违规比 '+fmt(u.isi,4)+'　出现率 '+fmt(u.pres)+'　波谷至峰 '+fmt(u.wfok?u.ttp:null,3)+' ms</p>';
+ html+='<p>ISI 违规比 '+fmt(u.isi,4)+'　出现率 '+fmt(u.pres)+'　聚类用波谷至峰 '+fmt(u.wfok?u.ttp:null,3)+' ms，半宽 '+fmt(u.wfok?u.width:null,3)+' ms。聚类可校正极性。</p>';
  html+='<p>波形样本 '+u.nw+'　空间展宽 '+fmt(u.spread,1)+' µm　足迹通道 '+(u.fp_ch??'—')+'</p>';
  if(!u.wfok)html+='<p class="notice">形态指标不可用　'+esc(reasonText(u.reason))+'</p>';
  if(u.dup_partners)html+='<p class="notice">重复候选关联单元 '+esc(u.dup_partners)+'</p>';
@@ -284,6 +319,8 @@ function evidence(u){
   if(e.ccg)html+=bars(e.ccg,"互相关 CCG · 对照减当前",true);
   if(e.pc)html+='<p>联合 PCA　共享通道 '+esc(e.shared.join("、"))+'，每组 '+e.pc[0].length+' 条示例波形。</p>'+pca(e);
   else html+='<p>共同有效波形不足或存在掩码，未绘制联合 PCA。</p>';
+  if(e.agreement!=null)html+='<p>5 近邻同簇率 '+fmt(100*e.agreement,1)+'%。在同一批波形的前 6 个主成分内计算，仅描述这一对簇的分离程度。图中展示前两个主成分。</p>';
+  else if(e.signed)html+='<p>邻簇分离证据不足，需要共同有效的特征和每簇至少 20 条波形。</p>';
  }else html+='<p>没有可比较的局部簇，未绘制互相关和联合 PCA。</p>';
  return html;
 }
@@ -335,6 +372,8 @@ const categories=[
  ["pass","已保留",u=>decision(u.key)==="pass"],["delete","已排除",u=>decision(u.key)==="delete"],
  ["mua","KS · MUA",mua],["isi","ISI 提示",isiAlert],["invalid","形态异常",u=>!u.wfok],
  ["channels","SNR 通道不同",u=>u.ev?.channel_diff],["timing","邻簇重合",u=>u.ev?.timing?.alert],
+ ["leading","前峰较高",u=>u.ev?.signed?.asymmetry<0],["unresolved","前后峰未判定",u=>u.ev?.signed?.reason],
+ ["rpLow","不应期证据不足",u=>u.ev?.rp?.status==="insufficient"],["rpFail","不应期未达目标",u=>u.ev?.rp?.status==="not_supported"],
  ["offset","负峰偏移",u=>u.ev?.trough_offset||u.ev?.edge],["limited","低于严格级次数",u=>u.ev?.count_limited],
  ["short","短记录",u=>u.ev?.short_recording],["missing","幅度截断缺失",u=>u.cutoff==null],
  ["duplicates","疑似重复",u=>u.dup],["unchecked","配对未判定",u=>u.unchecked>0],
@@ -362,10 +401,11 @@ function card(u){
  '<div class="flex chips">'+tags+'</div>'+
  (e.channel_diff?'<div class="notice">展示通道 '+esc(u.ch)+' 的 SNR '+fmt(e.display_snr)+'　分级通道 '+esc(e.snr_channel)+' 的 SNR '+fmt(u.snr)+'</div>':'')+
  '<div class="wave">'+waveform(u)+'</div>'+isiChart(u)+
+ (e.signed?'<div class="sub">'+(e.signed.asymmetry==null?'前后峰未判定':'原极性不对称度 '+fmt(e.signed.asymmetry,2)+' · '+(e.signed.asymmetry<0?'前峰较高':e.signed.asymmetry>0?'后峰较高':'等高'))+(e.rp?'　'+rpText[e.rp.status]:'')+'</div>':'')+
  '<div class="kpis"><span title="'+esc(u.snr_basis)+'">SNR '+(e.snr_channel!=null?'· '+esc(e.snr_channel):'')+'<strong>'+fmt(u.snr)+'</strong></span>'+
  '<span>发放率 Hz<strong>'+fmt(u.rate)+'</strong></span><span>ISI 违规比<strong>'+fmt(u.isi,3)+'</strong></span>'+
  '<span>脉冲数<strong>'+u.n.toLocaleString("en-US")+'</strong></span></div>'+
- '<details class="evidence"><summary>单次波形 · 邻簇重合 · 滤波前后 · 空间与稳定性</summary></details>'+
+ '<details class="evidence"><summary>峰形与稳定性 · 不应期 · 单次波形 · 邻簇与滤波</summary></details>'+
  '<input class="note-input" placeholder="审核备注（可选）" aria-label="备注 #'+u.no+'">'+
  '<div class="actions"><button class="keep" data-act="pass">保留 <kbd>R</kbd></button>'+
  '<button class="drop" data-act="delete">排除 <kbd>E</kbd></button>'+

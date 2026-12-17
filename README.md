@@ -86,6 +86,17 @@ The `waveform_review` configuration controls prompts. The defaults highlight rec
 
 Keep each exported HTML, JSON, index and manifest together. An export with changed diagnostic evidence has a different fingerprint. Preserve older drafts and apply each CSV against the directory it came from. The companion `axonflow-agent review-qc --review-dir REVIEW_DIR` checks the files and summarizes evidence without changing manual decisions.
 
+#### Interpreting the additional SUA evidence
+
+The following comparisons adapt EphysFlow's review design to saved SpikeInterface analyzers. They affect only the offline review export. Neither the automatic tiers nor the downstream inclusion rules depend on them.
+
+- **Signed shape.** The display-channel template keeps its original polarity. The baseline is the mean of the first 0.3 ms (at least two pre-trigger samples). On a 10× cubic-spline grid, asymmetry is (post-peak − pre-peak) / (post-peak + pre-peak) using positive heights above baseline on either side of the negative trough. A negative value means a higher leading peak. Edge peaks, baseline overlap and extrema supported only by interpolation leave the measurement unresolved. Small peaks can depend strongly on baseline choice. Clustering can use a polarity-corrected waveform and different baseline.
+- **Stability.** Compare the mean traces, Pearson correlation and peak-to-peak ratio of the two halves of recording time. Each half needs 20 complete valid sampled snippets on the display channel. The traces retain their original timing.
+- **Separation.** The shared PCA panel uses the template comparison peer, which can differ from the timing peer. With 20–80 snippets per cluster, five-neighbor agreement measures the same-label fraction in up to six PCs. Ties share votes. This describes one balanced, in-sample comparison on shared unmasked contacts. It cannot rule out other competitors.
+- **Refractory evidence.** With a verified Kilosort4 duplicate window, the screen counts all forward pairs strictly inside 1, 1.5, 2 and 2.5 ms within each clean span. It excludes windows no longer than the duplicate window and adjusts exposure for dead time. It uses a one-sided Poisson bound with 90% family confidence and Bonferroni correction. The 10% target is an exploratory model assumption. Bursting and rate changes can violate the assumptions. The bound cannot establish single-neuron identity.
+
+The refractory result is `insufficient` when even zero pairs could not reach the target, `not_supported` when enough events were observed but the bound exceeds the target, and `supported` when the bound meets it. Unknown sorter settings yield `unavailable`. The original ISI panel still measures adjacent intervals. Inspect both statistics separately.
+
 ```bash
 mea resume ./my_study --review-csv ~/Downloads/manual_waveform_review.csv
 ```

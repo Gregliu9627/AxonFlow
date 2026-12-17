@@ -148,6 +148,7 @@ def _collect_recording_review_payload(
             )
         except Exception:
             footprints = {}
+        from ..review_diagnostics import saved_dead_ms
         from ..review_evidence import build_evidence
         from ..review_qc import native_recording
 
@@ -174,7 +175,8 @@ def _collect_recording_review_payload(
             if native is not None:
                 inputs.extend([prepared / "recording_metadata.json", prepared / "recording.dat"])
         pulse_path = _resolve_pulses_path(None, bad_intervals_path=bad_path, output_dir=sua_dir)
-        inputs.extend(p for p in (dup_path, bad_path, pulse_path) if p is not None and p.is_file())
+        provenance = sua_dir / "sorting_analyzer" / "sorting_provenance.json"
+        inputs.extend(p for p in (dup_path, bad_path, pulse_path, provenance) if p is not None and p.is_file())
         evidence = build_evidence(
             analyzer_obj, units, dup_pairs,
             read_table(bad_path) if bad_path.is_file() else None,
@@ -182,6 +184,7 @@ def _collect_recording_review_payload(
             saved.get("postprocessing", cfg.get("postprocessing", {})),
             review_config=review_config, curation=saved.get("curation", cfg.get("curation", {})),
             native=native,
+            dead_ms=saved_dead_ms(provenance, analyzer_fs) if analyzer_fs is not None else None,
         )
         analyzer_recording_id = str(units["recording_id"].iloc[0])
         source_metrics_hashes[analyzer_recording_id] = quality_sha256

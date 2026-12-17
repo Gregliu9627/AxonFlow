@@ -10,6 +10,7 @@ import pandas as pd
 
 from .intervals import mask_times_to_intervals, total_interval_duration
 from .postprocessing import merged_valid_intervals
+from . import review_diagnostics as diagnostics
 from . import review_qc as qc
 
 
@@ -64,7 +65,7 @@ def time_evidence(frames, fs, duration, intervals, sampled_frames, ptp):
     return out
 
 
-def joint_pca(a: np.ndarray, b: np.ndarray) -> list | None:
+def joint_pca(a: np.ndarray, b: np.ndarray, *, evidence: dict | None = None) -> list | None:
     """Fit both groups on identical contacts and samples. Keep a bounded, balanced display."""
     a = a[np.isfinite(a).all(axis=1)]
     b = b[np.isfinite(b).all(axis=1)]
@@ -76,6 +77,8 @@ def joint_pca(a: np.ndarray, b: np.ndarray) -> list | None:
     u, s, vt = np.linalg.svd(x, full_matrices=False)
     if len(s) < 2 or s[1] < 1e-9:
         return None
+    if evidence is not None:
+        evidence["agreement"] = diagnostics.neighbor_agreement(u[:, :6] * s[:6])
     signs = np.sign(vt[np.arange(2), np.abs(vt[:2]).argmax(axis=1)])
     return np.round((u[:, :2] * s[:2] * signs).reshape(2, n, 2), 4).tolist()
 
@@ -91,6 +94,7 @@ def build_evidence(
     review_config: dict | None = None,
     curation: dict | None = None,
     native=None,
+    dead_ms: float | None = None,
 ) -> dict[str, dict]:
     """One record at a time. Use the same analyzer as the displayed waveform."""
     if analyzer is None or analyzer.sorting.get_num_segments() != 1:
@@ -203,6 +207,7 @@ def build_evidence(
             )
         )
         data.update(qc.shape_evidence(templates[i, :, main], before, fs, cfg))
+        data["signed"] = diagnostics.signed_shape(templates[i, :, main], before, fs)
         data["neighbors70"] = (
             int(np.count_nonzero(np.linalg.norm(locations[:, :2] - locations[main, :2], axis=1) <= 70)) - 1
         )
@@ -217,6 +222,7 @@ def build_evidence(
             data["mask_unavailable"] = True
             continue
         wf = snippets(i)
+        data["rp"] = diagnostics.refractory(target, fs, iv, dead_ms)
         sampled = selected["sample_index"][selected["unit_index"] == i] if selected is not None else None
         elapsed = total_interval_duration(iv)
         data.update(
@@ -234,6 +240,7 @@ def build_evidence(
             keep &= np.isfinite(waves).all(axis=1)
             wave_frames, good_waves = sampled[keep], waves[keep]
             data.update(qc.snippet_evidence(good_waves, example_count))
+            data["halves"] = diagnostics.time_halves(good_waves, wave_frames, analyzer.get_num_samples() / 2)
             data.update(
                 qc.native_evidence(
                     native, main, wave_frames, good_waves, before, analyzer.return_in_uV, native_count
@@ -272,14 +279,20 @@ def build_evidence(
             data.update(peer=other, sim=round(score, 4), overlap=round(overlap, 4))
             if overlap > 0:
                 data["ccg"] = ccg.tolist()
-            # Only use matched waveform snippets when both units are fully observed.
-            if np.isclose(overlap, duration, rtol=0, atol=1e-7):
+            # A shared sparse contact can be masked even if both SNR contacts are clean.
+            shared_iv = merged_valid_intervals(
+                duration, bad_intervals, rec, channel_ids=tuple(ch[local[common]]), pulses=pulses
+            )
+            if np.isclose(overlap, duration, rtol=0, atol=1e-7) and np.isclose(
+                total_interval_duration(shared_iv), duration, rtol=0, atol=1e-7
+            ):
                 other_cols = [np.flatnonzero(peer_ch == local[k])[0] for k in common]
                 peer_wf = snippets(j)
                 if len(wf) and len(peer_wf):
                     data["pc"] = joint_pca(
                         wf[:, :, common].reshape(len(wf), -1),
                         peer_wf[:, :, other_cols].reshape(len(peer_wf), -1),
+                        evidence=data,
                     )
                     data["shared"] = ch[local[common]].tolist()
             break
