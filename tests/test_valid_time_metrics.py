@@ -83,6 +83,27 @@ def test_valid_noise_excludes_zeroed_spans() -> None:
     assert valid_noise == pytest.approx(np.ones(2), rel=0.15)
 
 
+@pytest.mark.parametrize("n_chunks, frames", [(1, 15), (4, 25), (3, 18)])
+def test_channel_major_mad_preserves_original_samples_and_exact_estimator(n_chunks, frames):
+    source = np.random.default_rng(1023).normal(size=(200, 9))
+    before = source.copy()
+    sampled = []
+
+    class Views(_FakeRecording):
+        def get_traces(self, start_frame, end_frame, **kwargs):
+            sampled.append(before[start_frame:end_frame])
+            return source[start_frame:end_frame]
+
+    noise = compute_valid_noise_levels(
+        Views(source, 1000), [(0.0, 0.09), (0.11, 0.2)],
+        num_chunks=n_chunks, chunk_duration_s=frames / 1000, seed=17,
+    )
+    all_samples = np.concatenate(sampled)
+    ref = 1.4826 * np.median(np.abs(all_samples - np.median(all_samples, axis=0)), axis=0)
+    np.testing.assert_array_equal(source, before)
+    np.testing.assert_array_equal(noise, ref)
+
+
 def test_valid_noise_refuses_a_fully_masked_recording() -> None:
     recording = _masked_recording(10.0, 1000.0, [(0.0, 10.0)])
     with pytest.raises(ValueError, match="no artifact-free time"):

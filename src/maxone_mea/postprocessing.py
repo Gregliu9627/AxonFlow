@@ -588,8 +588,10 @@ def compute_valid_noise_levels(
     picked_ranges = rng.choice(
         len(frame_ranges), size=max(1, int(num_chunks)), p=lengths / lengths.sum()
     )
-    chunks: list[np.ndarray] = []
-    for index in picked_ranges:
+    # A 20 x 1 s sample at 20 kHz on 905 channels already occupies 2.7 GiB.
+    # Keep one private, channel-major buffer so both median partitions can
+    # run in place. Never mutate views into the input recording.
+    for i, index in enumerate(picked_ranges):
         start, stop = frame_ranges[int(index)]
         offset = int(rng.integers(0, stop - start - chunk_frames + 1))
         traces = recording.get_traces(
@@ -597,10 +599,16 @@ def compute_valid_noise_levels(
             end_frame=start + offset + chunk_frames,
             return_in_uV=return_in_uV,
         )
-        chunks.append(np.asarray(traces, dtype=float))
-    data = np.concatenate(chunks, axis=0)
-    medians = np.median(data, axis=0)
-    return 1.4826 * np.median(np.abs(data - medians), axis=0)
+        if i == 0:
+            data = np.empty((traces.shape[1], len(picked_ranges) * chunk_frames), dtype=float)
+        data[:, i * chunk_frames : (i + 1) * chunk_frames] = traces.T
+        del traces
+    # Partitioning changes sample order within each channel, which leaves
+    # its median absolute deviation invariant.
+    medians = np.median(data, axis=1, overwrite_input=True)
+    data -= medians[:, None]
+    np.abs(data, out=data)
+    return 1.4826 * np.median(data, axis=1, overwrite_input=True)
 
 
 def presence_ratio_valid_time(
