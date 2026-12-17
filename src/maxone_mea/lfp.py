@@ -756,12 +756,23 @@ def build_lfp_recording(
     # the settling time of a sub-hertz high pass, so each independently filtered
     # window would start with an edge transient that inflates delta power (and
     # would show up as periodic seams in the chunked spectrogram).
+    from inspect import signature
+
+    margin_ms = float(config.get("filter_margin_ms", 2000.0))
+    if not 0 < freq_min < freq_max or not np.isfinite(margin_ms) or margin_ms <= 0:
+        raise ValueError("LFP requires 0 < freq_min_hz < freq_max_hz and a positive filter_margin_ms")
+    # SI 0.104 guards low cutoffs in its AP-oriented filter. Opt in only
+    # here, preserving the explicit LFP padding and SI's margin warnings.
+    lfp_options = {}
+    if "ignore_low_freq_error" in signature(spre.bandpass_filter).parameters:
+        lfp_options["ignore_low_freq_error"] = True
     recording = spre.bandpass_filter(
         recording,
         freq_min=freq_min,
         freq_max=freq_max,
         dtype="float32",
-        margin_ms=float(config.get("filter_margin_ms", 2000.0)),
+        margin_ms=margin_ms,
+        **lfp_options,
     )
 
     operator = config.get("reference")

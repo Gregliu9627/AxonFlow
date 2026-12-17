@@ -1605,6 +1605,29 @@ def _parameter_grid(config: Mapping[str, Any]) -> list[tuple[float, float]]:
     ]
 
 
+def _subject_folds(y: np.ndarray, groups: np.ndarray, n_splits: int, seed: int):
+    """Keep each subject intact and both classes present in every split."""
+    from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+
+    # StratifiedGroupKFold balances row counts heuristically. With small
+    # cohorts it can still put a whole class in one fold, even with enough
+    # subjects per class. Never fit a one-class model or discard held-out rows.
+    splitter = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    folds = list(splitter.split(y, y, groups))
+    if all(np.unique(y[t]).size == 2 for split in folds for t in split):
+        return folds
+    _, first, mapping = np.unique(groups, return_index=True, return_inverse=True)
+    labels = y[first]
+    if not np.array_equal(labels[mapping], y):
+        raise ValueError("Subject-level CV requires one class label per subject")
+    # Split the unique subjects, then restore all sibling slices together.
+    fallback = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return [
+        (np.flatnonzero(np.isin(mapping, train)), np.flatnonzero(np.isin(mapping, test)))
+        for train, test in fallback.split(first, labels)
+    ]
+
+
 def _best_parameters(
     x: pd.DataFrame,
     y: np.ndarray,
@@ -1614,7 +1637,6 @@ def _best_parameters(
     random_seed: int,
 ) -> tuple[float, float]:
     from sklearn.metrics import roc_auc_score
-    from sklearn.model_selection import StratifiedGroupKFold
 
     class_group_counts = [
         len(np.unique(groups[y == label])) for label in np.unique(y)
@@ -1626,14 +1648,12 @@ def _best_parameters(
     grid = _parameter_grid(config)
     if n_splits < 2:
         return grid[len(grid) // 2]
-    splitter = StratifiedGroupKFold(
-        n_splits=n_splits, shuffle=True, random_state=random_seed
-    )
+    splits = _subject_folds(y, groups, n_splits, random_seed)
     best: tuple[float, float] | None = None
     best_score = -np.inf
     for c_value, l1_ratio in grid:
         fold_scores = []
-        for train, validation in splitter.split(x, y, groups):
+        for train, validation in splits:
             model = _make_model_pipeline(
                 random_seed=random_seed,
                 c_value=c_value,
@@ -1641,8 +1661,7 @@ def _best_parameters(
             )
             model.fit(x.iloc[train], y[train])
             probability = model.predict_proba(x.iloc[validation])[:, 1]
-            if len(np.unique(y[validation])) == 2:
-                fold_scores.append(float(roc_auc_score(y[validation], probability)))
+            fold_scores.append(float(roc_auc_score(y[validation], probability)))
         score = float(np.mean(fold_scores)) if fold_scores else -np.inf
         if score > best_score:
             best_score = score
@@ -1965,7 +1984,6 @@ def fit_disease_signature(
         brier_score_loss,
         roc_auc_score,
     )
-    from sklearn.model_selection import StratifiedGroupKFold
 
     config = dict(config or {})
     healthy_group = str(plan["healthy_group"])
@@ -2041,16 +2059,13 @@ def fit_disease_signature(
     )
     if outer_splits < 2:
         raise ValueError("At least two subject groups per class are required for CV")
-    splitter = StratifiedGroupKFold(
-        n_splits=outer_splits, shuffle=True, random_state=random_seed
-    )
     probability = np.full(len(baseline), np.nan)
     fold_number = np.full(len(baseline), -1, dtype=int)
     outer_coefficients: list[np.ndarray] = []
     outer_fold_features: list[list[str]] = []
     subject_fold_models: dict[str, tuple[Any, list[str]]] = {}
     feature_positions = {feature: index for index, feature in enumerate(features)}
-    splits = list(splitter.split(x, y, subjects))
+    splits = _subject_folds(y, subjects, outer_splits, random_seed)
     for fold, (train, test) in enumerate(splits):
         # Re-derive feature eligibility from the outer-TRAIN rows only, so
         # the held-out animals never influence which columns the fold sees.
@@ -2251,14 +2266,7 @@ def fit_disease_signature(
     for repeat in range(permutation_repeats):
         shuffled = _permute_labels_by_subject(y, subjects, rng)
         shuffled_probability = np.full(len(y), np.nan)
-        permutation_splitter = StratifiedGroupKFold(
-            n_splits=outer_splits,
-            shuffle=True,
-            random_state=random_seed + repeat + 1,
-        )
-        permutation_splits = permutation_splitter.split(
-            x, shuffled, subjects
-        )
+        permutation_splits = _subject_folds(shuffled, subjects, outer_splits, random_seed + repeat + 1)
         for fold, (train, test) in enumerate(permutation_splits):
             # Replay the SAME nested CV as the observed statistic: re-derive
             # train-only feature eligibility and tune the hyperparameters

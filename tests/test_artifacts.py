@@ -98,6 +98,54 @@ def _saturated_recording() -> _FakeRecording:
     return _FakeRecording(traces, fs=1000.0)
 
 
+@pytest.mark.parametrize("adc_max, near", [(1023, 0), (65535, 4)])
+def test_narrow_adc_in_uint16_preserves_clipping_without_baseline_seeds(monkeypatch, adc_max, near):
+    # Idle ADC plateaus lie wholly inside the nominal 16-bit low-rail band.
+    traces = np.full((1000, 4), 512, dtype=np.uint16)
+    traces[492:509, 0] = 590  # an actual analog plateau straddles a scan boundary
+    traces[700:730, 1] = 0  # genuine digital saturation
+    rec = _FakeRecording(traces, fs=1000.0)
+    monkeypatch.setattr("maxone_mea.artifacts.load_recording", lambda *a, **kw: rec)
+    config = _scan_config(adc_max_count=adc_max, flat_top_min_s=0.008)
+    qc = _scan_channel_qc().assign(median_count=512)
+    _, candidates, summary = scan_artifacts("sample.nwb", qc, config)
+    assert summary["n_baselines_near_adc_rail"] == near
+    flat = candidates[candidates.reason == "flat_top_clipping"]
+    assert flat.channel_id.tolist() == ["0"]
+    assert flat.iloc[0].start_s == pytest.approx(0.492)
+    assert flat.iloc[0].stop_s == pytest.approx(0.509)
+    assert "saturation" in set(candidates.reason)
+
+
+@pytest.mark.parametrize("frames", [1, 10, 11, 12, 18, 22, 23, 40])
+def test_chunk_aligned_reads_preserve_exact_analysis_windows(frames):
+    from types import SimpleNamespace
+    from maxone_mea.artifacts import _scan_read_frames, _scan_windows
+
+    traces = np.arange(4 * frames, dtype=np.uint16).reshape(frames, 4)
+    reads = []
+
+    class Recording(_FakeRecording):
+        def get_traces(self, start_frame, end_frame, return_in_uV):
+            reads.append((start_frame, end_frame))
+            return traces[start_frame:end_frame]
+
+    rec = Recording(traces, 1000)
+    assert _scan_read_frames(rec, 5) == 5
+    dataset = SimpleNamespace(chunks=(11, 2), dtype=traces.dtype)
+    rec._recording_segments = [SimpleNamespace(electrical_series_data=dataset)]
+    windows = list(_scan_windows(rec, frames, 5, _scan_read_frames(rec, 5)))
+    assert reads == [(i, min(i + 11, frames)) for i in range(0, frames, 11)]
+    assert [i for i, _ in windows] == list(range(0, frames, 5))
+    for i, window in windows:
+        np.testing.assert_array_equal(window, traces[i : i + 5])
+    columns = [3, 0, 2]
+    routed = list(_scan_windows(rec, frames, 5, 11, columns))
+    np.testing.assert_array_equal(np.concatenate([w for _, w in routed]), traces[:, columns])
+    dataset.chunks = (100_000_000, 2)
+    assert _scan_read_frames(rec, 5) == 5
+
+
 def test_scan_summary_discloses_saturation_detection_enabled(monkeypatch) -> None:
     monkeypatch.setattr(
         "maxone_mea.artifacts.load_recording", lambda *args, **kwargs: _saturated_recording()

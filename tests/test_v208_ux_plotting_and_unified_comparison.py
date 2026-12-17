@@ -131,6 +131,15 @@ def _make_locked_cohort(tmp_path: Path) -> Path:
     return deriv
 
 
+def test_unlocked_sliding_pkpd_never_advertises_ready(tmp_path: Path) -> None:
+    deriv = _make_locked_cohort(tmp_path)
+    assert inspect_bundle_capabilities(deriv)["feasibility"]["sliding_pkpd"]["feasible"]
+    (deriv / "bundle_lock.json").unlink()
+    status = inspect_bundle_capabilities(deriv)["feasibility"]["sliding_pkpd"]
+    assert not status["feasible"] and not status["recommended_cli"]
+    assert "bundle_lock.json" in status["reason"] and "Ready" not in status["reason"]
+
+
 def test_v208_version_preflight_and_unified_comparison(tmp_path: Path) -> None:
     assert maxone_mea.__version__ == "2.0.8"
     assert axonflow.__version__ == "2.0.8"

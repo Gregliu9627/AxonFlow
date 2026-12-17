@@ -76,7 +76,12 @@ def analyze_sorting(
     compatible NumPy version. The project environment pins NumPy accordingly.
     """
     import spikeinterface as si
-    import spikeinterface.qualitymetrics as sqm
+    try:
+        from spikeinterface.metrics import quality as sqm
+    except ModuleNotFoundError as exc:
+        if exc.name != "spikeinterface.metrics":
+            raise
+        import spikeinterface.qualitymetrics as sqm
 
     postprocessing_config = postprocessing_config or {}
     n_jobs = int(postprocessing_config.get("n_jobs", 8))
@@ -354,28 +359,16 @@ def analyze_sorting(
     # Do not materialize the full N x N correlogram tensor before curation.
     # With ~2,000 candidates it is multi-GB and mostly consists of rejected
     # pairs; curated pairwise structure is handled by the network stage.
-    qm_params: dict[str, Any] = {}
-    if hasattr(sqm, "get_default_qm_params"):
-        default_qm = sqm.get_default_qm_params()
-        isi_key = (
-            "isi_violation"
-            if "isi_violation" in default_qm
-            else ("isi_violations" if "isi_violations" in default_qm else None)
-        )
-        if isi_key is not None:
-            isi_cfg = dict(default_qm.get(isi_key) or {})
-            if "isi_threshold_ms" in isi_cfg:
-                isi_cfg["isi_threshold_ms"] = float(
-                    postprocessing_config.get("isi_violations_threshold_ms", 1.5)
-                )
-            if "min_isi_ms" in isi_cfg:
-                isi_cfg["min_isi_ms"] = float(
-                    postprocessing_config.get("isi_violations_min_ms", 0.0)
-                )
-            qm_params[isi_key] = isi_cfg
+    # Both supported SI series accept metric_params. The qm_params alias
+    # was removed in 0.104. Keep the configured thresholds in the analyzer.
     metrics = sqm.compute_quality_metrics(
         analyzer,
-        qm_params=qm_params or None,
+        metric_params={
+            "isi_violation": {
+                "isi_threshold_ms": float(postprocessing_config.get("isi_violations_threshold_ms", 1.5)),
+                "min_isi_ms": float(postprocessing_config.get("isi_violations_min_ms", 0.0)),
+            }
+        },
         skip_pc_metrics=not bool(
             postprocessing_config.get("compute_principal_components", True)
         ),

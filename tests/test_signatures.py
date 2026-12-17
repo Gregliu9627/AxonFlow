@@ -188,6 +188,21 @@ def test_reversal_screen_distinguishes_ketamine_from_weak_candidate() -> None:
     )
 
 
+def test_single_class_group_folds_repaired_without_losing_subjects(monkeypatch):
+    from sklearn.model_selection import StratifiedGroupKFold
+    from maxone_mea.signatures import _subject_folds
+
+    groups = np.repeat(np.arange(6), [5, 1, 1, 3, 1, 2])
+    y = (groups >= 3).astype(int)
+    a, b = np.flatnonzero(y == 0), np.flatnonzero(y == 1)
+    monkeypatch.setattr(StratifiedGroupKFold, "split", lambda *args: iter([(a, b), (b, a)]))
+    folds = _subject_folds(y, groups, 2, seed=13)
+    np.testing.assert_array_equal(np.sort(np.concatenate([test for _, test in folds])), np.arange(len(y)))
+    for train, test in folds:
+        assert not set(groups[train]).intersection(groups[test])
+        assert set(y[train]) == set(y[test]) == {0, 1}
+
+
 def test_disease_axis_uses_grouped_cv_and_frozen_external_scoring() -> None:
     recordings, events, unit_features, network = _synthetic_signature_inputs(8)
     tables = build_phenotype_matrix(

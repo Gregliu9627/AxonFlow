@@ -40,6 +40,8 @@ Run a clean-room end-to-end stress test of **AxonFlow + AxonFlow-Agent** (GPU Ki
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb) ([`notebooks/AxonFlow_Colab_Stress_Test.ipynb`](notebooks/AxonFlow_Colab_Stress_Test.ipynb))
 
+The scorecard records package versions, ADC settings and masked intervals by reason. The DANDI 001132 preset uses the MaxWell 10-bit range even though the NWB container stores unsigned 16-bit counts. Unknown ADC ranges disable digital rail detection while retaining the analog flat-top check. For custom inputs, verify the hardware limits before using saturation counts. Keep the notebook and the source archives from the same transfer bundle.
+
 ---
 
 ## 2. Five-Step Quickstart for Wet-Lab Researchers

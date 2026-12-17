@@ -389,23 +389,30 @@ def inspect_bundle_capabilities(
     }
 
     pkpd_phase_flag = " --drug-phase all" if multi_dose or not complete_phases else ""
+    pkpd_blocker = ""
+    if bundle is None:
+        pkpd_blocker = "Requires a verified bundle_lock.json before sliding-window analysis."
+    elif not ready:
+        pkpd_blocker = "Requires at least one recording with curated SUA units."
+    elif not has_baseline_anchor:
+        pkpd_blocker = "Requires a declared baseline phase."
+    elif not drug_phases:
+        pkpd_blocker = "No drug phase detected in events.csv."
+    elif not unique_doses:
+        pkpd_blocker = "Requires distinct drug phases within each recording."
     feasibility["sliding_pkpd"] = {
-        "feasible": bool(ready and has_baseline_anchor and drug_phases and unique_doses),
-        "reason": (
+        "feasible": not pkpd_blocker,
+        "reason": pkpd_blocker or (
             f"Multi-dose cohort ({len(drug_phases)} drug phases: {', '.join(drug_phases)}); pass `--drug-phase all` or a single phase name."
             if multi_dose
-            else (
-                "Ready for 30 s sliding-window onset/plateau/washout kinetics."
-                if len(drug_phases) == 1
-                else "No drug phase detected in events.csv."
-            )
+            else "Ready for 30 s sliding-window onset/plateau/washout kinetics."
         ),
         "recommended_cli": (
             f"axonflow-agent sliding-pkpd --derivatives {deriv_arg} --output-dir {output_arg}/pkpd"
             f"{pkpd_phase_flag}"
             + (f" --vehicle-arm {shlex.quote(vehicle_guess)}" if vehicle_guess else "")
             + min_n_flag
-        ),
+        ) if not pkpd_blocker else "",
     }
 
     has_spatial_pairs = any(n >= 2 for n in curated_sua_by_rec.values())

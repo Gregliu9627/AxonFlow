@@ -601,9 +601,51 @@ def _expand_flat_seeds(step_flat: np.ndarray, flat_seed: np.ndarray) -> np.ndarr
         # avoiding a Python loop over millions of unseeded ADC plateaus.
         seeds = np.flatnonzero(flat_seed[:, ch] & step_flat[:, ch])
         runs = np.unique(np.searchsorted(edges[1::2], seeds, side="right"))
-        for idx in runs:
-            out[edges[2 * idx]:edges[2 * idx + 1], ch] = True
+        # Mark the two boundaries of every occupied run at once, even when
+        # quantization produces thousands of adjacent plateaus per channel.
+        changes = np.zeros(len(step_flat) + 1, dtype=np.int32)
+        changes[edges[2 * runs]] = 1
+        changes[edges[2 * runs + 1]] = -1
+        out[:, ch] = np.cumsum(changes[:-1], dtype=np.int32) > 0
     return out
+
+
+def _scan_read_frames(recording, scan_frames):
+    """Use an NWB chunk as a read-ahead hint, without changing analysis windows."""
+    segments = getattr(recording, "_recording_segments", ())
+    if len(segments) == 1:
+        data = getattr(segments[0], "electrical_series_data", None)
+        chunks = getattr(data, "chunks", None)
+        if chunks and chunks[0] > scan_frames:
+            # Bound the additional input buffer even for very wide arrays.
+            size = int(chunks[0]) * recording.get_num_channels() * np.dtype(data.dtype).itemsize
+            if size <= 192 * 1024**2:
+                return int(chunks[0])
+    return scan_frames
+
+
+def _scan_windows(source, stop_frame, scan_frames, read_frames, columns=None):
+    """Read each storage block once. Join only the windows straddling two blocks."""
+    tail = None
+    for start in range(0, stop_frame, read_frames):
+        block = source.get_traces(
+            start_frame=start, end_frame=min(start + read_frames, stop_frame), return_in_uV=False
+        )
+        if columns is not None:
+            block = block[:, columns]
+        offset = 0
+        if tail is not None:
+            offset = min(scan_frames - len(tail), len(block))
+            yield start - len(tail), np.concatenate((tail, block[:offset]))
+            tail = None
+        while offset + scan_frames <= len(block):
+            yield start + offset, block[offset : offset + scan_frames]
+            offset += scan_frames
+        if offset < len(block):
+            tail = block[offset:].copy()
+        del block
+    if tail is not None:
+        yield stop_frame - len(tail), tail
 
 
 def scan_artifacts(
@@ -779,13 +821,20 @@ def scan_artifacts(
     if scan_all:
         scan_chunk_frames = min(scan_chunk_frames, max(1, 16_000_000 // len(all_ids)))
     voltage_hpf_frames = 0
-    for chunk_start in range(0, stop_frame, scan_chunk_frames):
-        chunk_stop = min(stop_frame, chunk_start + scan_chunk_frames)
-        raw = (routed if scan_all else selected).get_traces(
-            start_frame=chunk_start,
-            end_frame=chunk_stop,
-            return_in_uV=False,
-        )
+    read_frames = _scan_read_frames(recording, scan_chunk_frames)
+    baseline_near_rail = np.zeros(len(all_ids), dtype=bool)
+    scan_source = routed if scan_all else selected
+    columns = None
+    if read_frames > scan_chunk_frames and scan_source.get_num_channels() * 2 >= recording.get_num_channels():
+        # HDF5 fancy indexing on a dense, reordered selection can cost much
+        # more than one contiguous read. Preserve QC order in memory.
+        by_id = {str(ch): i for i, ch in enumerate(recording.channel_ids)}
+        columns = [by_id[str(ch)] for ch in scan_source.channel_ids]
+        scan_source = recording
+    for chunk_start, raw in _scan_windows(
+        scan_source, stop_frame, scan_chunk_frames, read_frames, columns
+    ):
+        chunk_stop = chunk_start + len(raw)
         if rms_reference is not None and (not use_hpf_rms or len(raw) >= 64):
             keep_rms = np.ones(len(raw), dtype=bool)
             if exempt_frame_spans:
@@ -874,9 +923,21 @@ def scan_artifacts(
             # trigger flat_top_clipping on fast local excursion above HPF MAD OR proximity to ADC rails.
             high_excursion = local_excursion >= (flat_top_amp_sigma * all_noise[None, :])
             del local_excursion
+            if all_medians is not None and high_excursion.any():
+                # A real large pulse also shifts the moving mean on either
+                # side of it. Do not grow those shoulders across an idle
+                # baseline plateau. Use the independent QC baseline only.
+                delta = np.subtract(raw_f, all_medians, dtype=np.float32)
+                high_excursion &= ~(np.abs(delta, out=delta) < all_noise)
+                del delta
             if saturation_detection_enabled:
                 rail_margin = max(16.0, 0.02 * (adc_max - adc_min))
-                near_rail = (raw_f <= (adc_min + rail_margin)) | (raw_f >= (adc_max - rail_margin))
+                low, high = adc_min + rail_margin, adc_max - rail_margin
+                # Storage width can exceed the ADC resolution. A rail band
+                # containing the channel baseline cannot by itself establish
+                # clipping. Keep fast excursions and exact digital rail hits.
+                baseline_near_rail |= (ch_med <= low) | (ch_med >= high)
+                near_rail = ((raw_f <= low) & (ch_med > low)) | ((raw_f >= high) & (ch_med < high))
                 high_excursion |= near_rail
                 del near_rail
             elif len(raw_f) < fast_win:
@@ -1091,6 +1152,9 @@ def scan_artifacts(
         "additional_local_bad_duration_s": masked_seconds - shared_seconds,
         "additional_local_bad_fraction": (masked_seconds - shared_seconds) / scan_stop_s if scan_stop_s else 0.0,
         "rms_scan_window_s": scan_chunk_frames / fs,
+        "scan_read_frames": read_frames,
+        "scan_dense_read": columns is not None,
+        "n_baselines_near_adc_rail": int(baseline_near_rail.sum()),
         "common_median_sd_count": float(common_median_sd),
         "n_adc_resolution_limited_bins": n_limited,
         "voltage_scan_hpf_hz": voltage_hpf_hz,
