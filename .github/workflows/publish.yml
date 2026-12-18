@@ -1,0 +1,88 @@
+name: Publish to PyPI
+
+# To publish a new GitHub Release, review its hashes and update this manifest on main.
+# Use Run workflow on main to retry the same release after configuring PyPI.
+on:
+  push:
+    branches: [main]
+    paths: [.github/pypi-release.json]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pypi-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Gregliu9627/AxonFlow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify the two GitHub Release distributions
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest=.github/pypi-release.json
+          version=$(jq -er .version "$manifest")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          wheel="axonflow_mea-${version}-py3-none-any.whl"
+          sdist="axonflow_mea-${version}.tar.gz"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version"
+          mkdir dist
+          for filename in "$wheel" "$sdist"; do
+            curl --fail --location --silent --show-error --retry 3 "$url/$filename" -o "dist/$filename"
+          done
+          printf '%s  %s\n' "$(jq -er .wheel_sha256 "$manifest")" "dist/$wheel" \
+            "$(jq -er .sdist_sha256 "$manifest")" "dist/$sdist" | sha256sum --check --strict
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: verified-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/axonflow-mea/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: verified-distributions
+          path: dist/
+      - name: Publish using PyPI Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          attestations: true
+          skip-existing: true
+      - name: Check the published hashes, including any files already on PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in dist/*.whl dist/*.tar.gz; do
+            name=${file##*/}
+            version=${name#axonflow_mea-}
+            version=${version%.tar.gz}
+            version=${version%-py3-none-any.whl}
+            url="https://pypi.org/pypi/axonflow-mea/$version/json"
+            sha=$(sha256sum "$file" | cut -d ' ' -f1)
+            for attempt in {1..12}; do
+              if curl --fail --silent --show-error "$url" | jq -e --arg name "$name" --arg sha "$sha" \
+                'any(.urls[]; .filename == $name and .digests.sha256 == $sha and .yanked == false)' >/dev/null; then
+                echo "Verified $name"
+                break
+              fi
+              if [[ "$attempt" == 12 ]]; then exit 1; fi
+              sleep 5
+            done
+          done
