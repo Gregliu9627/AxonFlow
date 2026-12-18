@@ -59,6 +59,9 @@ sorting = [
   "mountainsort5==0.5.8",
 ]
 dev = [
+  # The packaging tests run pip wheel --no-build-isolation.
+  "setuptools>=69",
+  "wheel",
   "pytest>=8",
   "ruff>=0.6",
 ]

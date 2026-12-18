@@ -1,6 +1,6 @@
 # AxonFlow Output Files & Custom Downstream Analysis Guide
 
-**Applies to**: `axonflow-mea` (`AxonFlow`) v2.0.8+ and companion `axonflow-agent` v2.0.8+ · [Back to README](../README.md) · [28-Chapter Learning Manual](parts/front.md)
+**Applies to**: `axonflow-mea` (`AxonFlow`) v2.0.9+ and companion `axonflow-agent` v2.0.9+ · [Back to README](../README.md) · [28-Chapter Learning Manual](parts/front.md)
 
 This guide explains every table, JSON summary, and report produced under `<project>/derivatives/` once upstream processing completes, and shows how wet-lab and computational researchers can freely build custom downstream analyses in **Excel / GraphPad Prism**, **Python (`axonflow.downstream`)**, **R**, **MATLAB**, or via **natural-language prompts in `axonflow-agent`**.
 
@@ -369,7 +369,7 @@ waveforms = parquetread(fullfile(recDir, "sua", "unit_waveform_features.parquet"
 
 ### Workflow D: Natural-Language Custom Analyses & Automated Contract Validation (`axonflow-agent`)
 
-If you also install the companion package (`pip install "axonflow-agent==2.0.8"` and `axonflow-agent install-skill`), you can describe bespoke analyses in plain language to your AI coding assistant (Antigravity, Claude Code, Codex CLI, Cursor), or run the preflight inspector and 5 built-in playbooks directly offline:
+If you also install the companion package (`pip install "axonflow-mea @ https://github.com/Gregliu9627/AxonFlow/archive/refs/tags/v2.0.9.zip" "axonflow-agent @ https://github.com/Gregliu9627/AxonFlow-Agent/archive/refs/tags/v2.0.9.zip"` and `axonflow-agent install-skill`), you can describe bespoke analyses in plain language to your AI coding assistant (Antigravity, Claude Code, Codex CLI, Cursor), or run the preflight inspector and 5 built-in playbooks directly offline:
 
 ```bash
 # Inspect groups, replicate counts N, phases, SUA/LFP readiness & pre-filled commands

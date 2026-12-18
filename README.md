@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb)
 
-**Version 2.0.8** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
+**Version 2.0.9** · [Changelog](https://github.com/Gregliu9627/AxonFlow/blob/main/CHANGELOG.md) · [Output Files & Custom Downstream Guide](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/OUTPUT_DATA_GUIDE.md) · [28-Chapter Learning Manual Source](https://github.com/Gregliu9627/AxonFlow/blob/main/docs/parts/front.md)
 
 **AxonFlow** is a standalone, reproducible scientific toolkit for extracellular **MaxWell MaxOne / MaxTwo high-density microelectrode array (HD-MEA)** ex vivo slice pharmacology and evoked-response experiments, with explicit SpikeInterface `input.reader` extensibility (`nwb_recording`, `mcsraw`, `biocam`, `openephys`, etc.) across multi-platform extracellular recordings.
 
@@ -16,7 +16,9 @@ No manual authoring of dozens of YAML configs or memorizing 23 low-level pipelin
 
 ## 1. Installation & Environment Health Check
 
-### Option 1: Install directly from PyPI (recommended for standard & downstream analysis)
+### Option 1: Install a specific release or the latest PyPI package
+For the GitHub v2.0.9 release, install the tagged source with `pip install "axonflow-mea @ https://github.com/Gregliu9627/AxonFlow/archive/refs/tags/v2.0.9.zip"`. Add `[sorting]` after the package name for GPU or CPU sorting. The commands below install the version currently available on PyPI.
+
 ```bash
 pip install axonflow-mea
 
@@ -39,6 +41,8 @@ mea doctor --dir ./my_study
 Run a clean-room end-to-end stress test of **AxonFlow + AxonFlow-Agent** (GPU Kilosort4 / CPU MountainSort5, native MaxWell `.raw.h5` guardrails, full `pytest` suites, `review-qc`, playbooks, and validator) on automatically downloaded public real HD-MEA datasets (DANDI `001132` human hippocampal slices on MaxWell HD-MEA, GIN MaxOne/MaxTwo `.raw.h5`, DANDI `000618` SpikeForest 600 s / Kampff ground truth, or DANDI `000223` primary cortical HD-MEA):
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Gregliu9627/AxonFlow/blob/main/notebooks/AxonFlow_Colab_Stress_Test.ipynb) ([`notebooks/AxonFlow_Colab_Stress_Test.ipynb`](notebooks/AxonFlow_Colab_Stress_Test.ipynb))
+
+Select `INSTALL_SOURCE = "github_main"` to test both v2.0.9 tags. The default `google_drive` mode reproduces the earlier pinned transfer bundle. Section 8 waits for a review CSV by default. The unattended benchmark records its bypass in the bundle and scorecard.
 
 The scorecard records package versions, ADC settings and masked intervals by reason. The DANDI 001132 preset uses the MaxWell 10-bit range even though the NWB container stores unsigned 16-bit counts. Unknown ADC ranges disable digital rail detection while retaining the analog flat-top check. For custom inputs, verify the hardware limits before using saturation counts. Keep the notebook and the source archives from the same transfer bundle.
 

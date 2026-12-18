@@ -3,6 +3,7 @@ include VERSION
 include CHANGELOG.md
 include README.md
 include environment.yml
+include notebooks/AxonFlow_Colab_Stress_Test.ipynb
 recursive-include configs *.yaml
 recursive-include templates *.yaml
 recursive-include scripts *.py

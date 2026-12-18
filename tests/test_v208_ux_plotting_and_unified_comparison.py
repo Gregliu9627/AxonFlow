@@ -141,9 +141,9 @@ def test_unlocked_sliding_pkpd_never_advertises_ready(tmp_path: Path) -> None:
 
 
 def test_v208_version_preflight_and_unified_comparison(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.8"
-    assert axonflow.__version__ == "2.0.8"
-    assert axonflow_mea.__version__ == "2.0.8"
+    assert maxone_mea.__version__ == "2.0.9"
+    assert axonflow.__version__ == "2.0.9"
+    assert axonflow_mea.__version__ == "2.0.9"
 
     deriv = _make_locked_cohort(tmp_path)
 

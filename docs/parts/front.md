@@ -3,7 +3,7 @@
   <h1>AxonFlow (maxone-mea-analysis)<br>From Raw HD-MEA Recordings to Defensible Pharmacological Conclusions</h1>
   <div class="subtitle">An English Learning Manual Organized by Data Flow, Scientific Reasoning, and Decision Points</div>
   <div class="rule"></div>
-  <div class="meta">Applicable Version: AxonFlow v2.0.8 (PyPI: `axonflow-mea` · Canonical MEA Bundle + 23-stage registry + Human CLI `mea`)<br>
+  <div class="meta">Applicable Version: AxonFlow v2.0.9 (PyPI: `axonflow-mea` · Canonical MEA Bundle + 23-stage registry + Human CLI `mea`)<br>
 Core Entry Points: `mea` (`init / precheck / upstream / resume / analyze / report`) and `maxone_mea.bundled_workflows.run_mea_pipeline`<br>
 Artifact Layout: `derivatives/recordings/&lt;recording_id&gt;/...`, `derivatives/group/&lt;sorter&gt;/...`, `derivatives/bundle_lock.json`, and `derivatives/recipes/`<br>
 Coverage: Excel protocol contracts, closed-loop QC and long-duration drift auditing, artifact and stimulation blanking, vendor MUA, Kilosort4 SUA, manual waveform review, Canonical Bundle, standard pharmacology paradigms, and reversible-phenotype drug screening<br>

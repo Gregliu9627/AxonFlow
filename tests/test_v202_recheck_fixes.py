@@ -156,7 +156,7 @@ def _write_archived_cohort(
 #    Partial Scan Gate (`full_recording_scanned=False` Blocked in Freeze & Upstream)
 # --------------------------------------------------------------------------- #
 def test_empty_bad_intervals_schema_freezes_and_partial_scan_is_blocked(tmp_path: Path) -> None:
-    assert maxone_mea.__version__ == "2.0.8"
+    assert maxone_mea.__version__ == "2.0.9"
     runner = CliRunner()
 
     raw_dir = tmp_path / "raw_clean"

@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.0.9
+
+- Support SpikeInterface 0.103 and 0.104 quality metrics with explicit ISI parameters. Permit low cutoffs in the LFP path while retaining acquisition and AP frequency checks.
+- Use the known 10-bit MaxWell ADC range for the DANDI 001132 Colab preset. Prevent baseline plateaus from triggering widespread clipping masks. Read dense NWB channels in storage blocks and reuse memory for valid-time noise estimation.
+- Add mask-aware waveform review with signed morphology, single-spike examples, stability, neighbor and refractory evidence. Keep manual decisions separate from automated diagnostics.
+- Keep subjects intact when small stratified folds lose a class. Report the missing bundle lock consistently during downstream preflight.
+- Add a Colab benchmark with native MaxWell checks, manual review by default, explicit bypass reporting and a negative control that checks for a stale bundle hash.
+
 ## 2.0.8
 
 - **Publication Plotting Engine & Multi-Panel Recipe Dashboards**:
